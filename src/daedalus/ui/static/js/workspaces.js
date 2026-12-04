@@ -77,8 +77,13 @@ export function bindLightboxEvents() {
 let workerModalFeedback = null; // { kind: "error" | "success" | "info", text: string }
 let workerFormDraft = { label: "", url: "", token: "" };
 let workerActionBusy = false;
+let onWorkerPoolUpdated = () => {};
 
-export function applyWorkerPoolPayload(payload, { preserveDraft = true } = {}) {
+export function configureWorkerPoolCallbacks({ poolUpdated } = {}) {
+  if (poolUpdated) onWorkerPoolUpdated = poolUpdated;
+}
+
+export function applyWorkerPoolPayload(payload, { preserveDraft = true, notify = true } = {}) {
   if (!payload) return;
   if (payload.worker_status) {
     state.workerStatus = payload.worker_status;
@@ -94,6 +99,9 @@ export function applyWorkerPoolPayload(payload, { preserveDraft = true } = {}) {
   const modal = document.getElementById("worker-modal");
   if (modal && !modal.hidden) {
     renderWorkerModalBody({ preserveDraft });
+  }
+  if (notify) {
+    onWorkerPoolUpdated();
   }
 }
 
@@ -309,7 +317,7 @@ function renderWorkerModalBody({ preserveDraft = true } = {}) {
           id="worker-label-input"
           class="field-input"
           type="text"
-          placeholder="Optional label (e.g. Colab T4 #1)"
+          placeholder="Optional label (e.g. Remote GPU Worker #1)"
           value="${escapeHtml(workerFormDraft.label)}"
           autocomplete="off"
         />
@@ -337,6 +345,24 @@ function renderWorkerModalBody({ preserveDraft = true } = {}) {
       workerModalFeedback = {
         kind: "error",
         text: "Both Worker URL and bearer token are required.",
+      };
+      renderWorkerModalBody();
+      return;
+    }
+
+    // Validate http:// or https:// URL client-side to avoid noisy HTTP 400 console errors
+    let parsedUrl = null;
+    if (/^https?:\/\//i.test(urlVal) && !/\s/.test(urlVal)) {
+      try {
+        parsedUrl = new URL(urlVal);
+      } catch {
+        parsedUrl = null;
+      }
+    }
+    if (!parsedUrl || !parsedUrl.hostname || parsedUrl.search || parsedUrl.hash) {
+      workerModalFeedback = {
+        kind: "error",
+        text: "Worker URL must be a valid http:// or https:// base URL (e.g. https://xxxx.trycloudflare.com).",
       };
       renderWorkerModalBody();
       return;

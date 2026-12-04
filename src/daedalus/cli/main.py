@@ -363,6 +363,9 @@ def _handle_lora_centroid(args: argparse.Namespace) -> int:
     try:
         centroid = build_style_centroid(
             images_dir=args.images_dir,
+            dataset_id=args.dataset_id,
+            split=args.split,
+            image_column=args.image_column,
             sample_count=args.sample_count,
             model_name=args.model_name,
             pretrained=args.pretrained,
@@ -383,6 +386,13 @@ def _handle_lora_centroid(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_centroid_base_dir(registry_path: Path) -> Path:
+    parent = registry_path.resolve().parent
+    if parent.name == "configs" and parent.parent.is_dir():
+        return parent.parent
+    return parent
+
+
 def _handle_benchmark(args: argparse.Namespace) -> int:
     from daedalus.evaluation import (
         BenchmarkRunOutcome,
@@ -392,7 +402,9 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         OpenClipScorer,
         RemoteWorkerClipScorer,
         aggregate_benchmark_scores,
+        find_missing_suite_centroids,
         format_benchmark_ranking_table,
+        load_suite_centroids,
         resolve_benchmark_slots,
         run_benchmark_stream,
         save_benchmark_outcome,
@@ -401,7 +413,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         InferenceAdapter,
         InferenceError,
         MockAdapter,
-        RemoteColabAdapter,
+        RemoteWorkerAdapter,
         SdxlCudaAdapter,
         WorkerPoolEntry,
         WorkerPoolState,
@@ -472,8 +484,19 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             entries=tuple(WorkerPoolEntry(endpoint=ep) for ep in endpoints),
             active_worker_id=endpoints[0].worker_id,
         )
-        adapter = RemoteColabAdapter(pool)
-        scorer = RemoteWorkerClipScorer(pool)
+        remote_adapter: RemoteWorkerAdapter | None = None
+        remote_scorer: RemoteWorkerClipScorer | None = None
+
+        def _sync_remote_pool(new_state: WorkerPoolState) -> None:
+            if remote_adapter is not None:
+                remote_adapter.set_pool_state(new_state)
+            if remote_scorer is not None:
+                remote_scorer.set_pool_state(new_state)
+
+        remote_adapter = RemoteWorkerAdapter(pool, on_state_change=_sync_remote_pool)
+        remote_scorer = RemoteWorkerClipScorer(pool, on_state_change=_sync_remote_pool)
+        adapter = remote_adapter
+        scorer = remote_scorer
     else:
         primary_base = registry.base_models[0] if registry.base_models else None
         adapter = SdxlCudaAdapter(base_model=primary_base)
@@ -485,8 +508,18 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         else bench_cfg
     )
 
+    centroid_base_dir = _resolve_centroid_base_dir(Path(args.registry))
+
     try:
         slots = resolve_benchmark_slots(effective_cfg, registry)
+        loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+        missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
+        if missing_centroids:
+            print(
+                "NOTE: Style CLIP centroid file(s) missing for adapter(s): "
+                f"{', '.join(missing_centroids)}",
+                file=sys.stderr,
+            )
         cells = []
         for event in run_benchmark_stream(
             bench_cfg,
@@ -494,6 +527,8 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             adapter,
             scorer,
             max_prompts=args.max_prompts,
+            centroids=loaded_centroids,
+            centroid_base_dir=centroid_base_dir,
         ):
             cell = event.cell
             cells.append(cell)
@@ -518,6 +553,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             execution_mode=mode,
             scorer_model=scorer_model,
             created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            missing_centroid_adapters=missing_centroids,
         )
         record = save_benchmark_outcome(outcome, runs_dir=args.runs_dir)
     except (EvaluationError, InferenceError, RunPersistenceError, OSError) as exc:
@@ -748,9 +784,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     lora_centroid = lora_sub.add_parser(
         "centroid",
-        help="Precompute a reference CLIP style centroid from dataset images.",
+        help="Precompute a CLIP style centroid from local images or a Hugging Face dataset.",
     )
-    lora_centroid.add_argument("--images-dir", required=True, metavar="PATH")
+    centroid_src = lora_centroid.add_mutually_exclusive_group(required=True)
+    centroid_src.add_argument(
+        "--images-dir",
+        default=None,
+        metavar="PATH",
+        help="Directory of local reference images (.png, .jpg, .jpeg, .webp).",
+    )
+    centroid_src.add_argument(
+        "--dataset-id",
+        default=None,
+        metavar="HF_ID",
+        help="Hugging Face dataset ID (e.g. lambdalabs/pokemon-blip-captions).",
+    )
+    lora_centroid.add_argument(
+        "--split",
+        default="train",
+        help="Hugging Face dataset split (used with --dataset-id, default: train).",
+    )
+    lora_centroid.add_argument(
+        "--image-column",
+        default="image",
+        help="Image column name in the Hugging Face dataset (default: image).",
+    )
     lora_centroid.add_argument("--output", required=True, metavar="PATH")
     lora_centroid.add_argument("--sample-count", type=int, default=DEFAULT_CENTROID_SAMPLES)
     lora_centroid.add_argument("--model-name", default=DEFAULT_CLIP_MODEL)

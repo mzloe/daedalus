@@ -11,6 +11,7 @@ import { escapeHtml, showToast, state } from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 const BLIND_LABELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"];
+const MAX_COMPARISON_SLOTS = 6;
 
 let onComparisonSaved = () => {};
 let onOpenWorkerModal = () => {};
@@ -71,6 +72,14 @@ function getAnonymousLabel(session, displayIdx) {
 function setCompareNotice(notice) {
   compareNotice = notice;
   renderCompareNotice();
+}
+
+export function handleCompareWorkerPoolUpdated() {
+  const hasRemoteWorkers =
+    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
+  if (hasRemoteWorkers && compareNotice?.isUnavailableNotice) {
+    setCompareNotice(null);
+  }
 }
 
 export function renderCompareNotice() {
@@ -159,6 +168,12 @@ export function renderSlotBar() {
 
   if (countEl) {
     countEl.textContent = `${state.slots.length} slot${state.slots.length === 1 ? "" : "s"}`;
+  }
+  const addBtn = document.getElementById("add-slot-btn");
+  if (addBtn) {
+    const atMax = state.slots.length >= MAX_COMPARISON_SLOTS;
+    addBtn.disabled = atMax;
+    addBtn.title = atMax ? `Maximum ${MAX_COMPARISON_SLOTS} Slots` : "Add Comparison Slot";
   }
   if (regPill) {
     const c = state.counts;
@@ -330,6 +345,10 @@ function openSlotEditor(slotIndex, anchorEl) {
 }
 
 export function addComparisonSlot() {
+  if (state.slots.length >= MAX_COMPARISON_SLOTS) {
+    showToast(`Maximum ${MAX_COMPARISON_SLOTS} Slots per Comparison.`);
+    return;
+  }
   const primaryBase = state.registry.base_models[0]?.id || "sdxl-base-1.0";
   const compatible = state.registry.style_adapters.filter((a) => a.base_model_id === primaryBase);
   const usedAdapters = new Set(
@@ -497,16 +516,25 @@ export function resetCompareToHero() {
 
 export function reloadRunIntoCompare(runDetail) {
   const rp = runDetail.reloaded_params;
+  const rawSeed = Number(rp.seed ?? 42);
+  const rawSteps = Number(rp.steps ?? 25);
+  const rawCfg = Number(rp.guidance_scale ?? 7.5);
+  const rawRes = Number(rp.resolution ?? 768);
+
   state.params.prompt = rp.prompt || "";
   state.params.negative_prompt = rp.negative_prompt || "";
-  state.params.seed = Number(rp.seed ?? 42);
-  state.params.steps = Number(rp.steps ?? 25);
-  state.params.guidance_scale = Number(rp.guidance_scale ?? 7.5);
-  state.params.resolution = Number(rp.resolution ?? 768);
+  state.params.seed = Number.isFinite(rawSeed) ? Math.max(0, Math.round(rawSeed)) : 42;
+  state.params.steps = Number.isFinite(rawSteps)
+    ? Math.min(50, Math.max(10, Math.round(rawSteps)))
+    : 25;
+  state.params.guidance_scale = Number.isFinite(rawCfg)
+    ? Math.min(15, Math.max(1, rawCfg))
+    : 7.5;
+  state.params.resolution = Number.isFinite(rawRes) && rawRes >= 1024 ? 1024 : 768;
   state.params.capture_strip = Boolean(rp.capture_strip);
 
   if (rp.slots && rp.slots.length > 0) {
-    state.slots = rp.slots.map((s, idx) => ({
+    state.slots = rp.slots.slice(0, MAX_COMPARISON_SLOTS).map((s, idx) => ({
       slot_index: idx,
       label: s.label,
       base_model_id: s.base_model_id,
@@ -601,6 +629,7 @@ async function submitComparisonRun() {
         "Live SDXL Comparisons are unavailable in Local CPU mode. Attach a remote GPU Worker " +
         "in Worker Pool or launch with 'daedalus ui --mock' for instant zero-GPU mode.",
       showWorkerAction: true,
+      isUnavailableNotice: true,
     });
     return;
   }
@@ -647,6 +676,7 @@ async function submitComparisonRun() {
         title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
         detail: err.detail || err.message,
         showWorkerAction: true,
+        isUnavailableNotice: true,
       });
     } else {
       setCompareNotice({

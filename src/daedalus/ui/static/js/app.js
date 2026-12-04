@@ -7,6 +7,7 @@ import { fetchBootstrap } from "./api.js";
 import {
   bindBenchmarkEvents,
   configureBenchmarkCallbacks,
+  handleBenchmarkWorkerPoolUpdated,
   loadBenchmarkSuites,
   renderBenchmarkWorkspace,
 } from "./benchmark.js";
@@ -14,6 +15,7 @@ import {
   bindCompareEvents,
   closeSlotEditor,
   configureCompareCallbacks,
+  handleCompareWorkerPoolUpdated,
   renderCompareView,
   renderSlotBar,
   renderStarterChips,
@@ -43,6 +45,7 @@ import {
   bindWorkerModalEvents,
   closeLightbox,
   closeWorkerModal,
+  configureWorkerPoolCallbacks,
   openWorkerModal,
   refreshWorkerPool,
   renderWorkerStatusButton,
@@ -141,10 +144,13 @@ function renderSidebarRecentRuns() {
 function bindGlobalEvents() {
   // Sidebar collapse toggle
   const sidebar = document.getElementById("sidebar");
+  const appShell = document.getElementById("app-shell");
   const toggleBtn = document.getElementById("sidebar-toggle");
   toggleBtn?.addEventListener("click", () => {
     state.sidebarCollapsed = !state.sidebarCollapsed;
     sidebar?.classList.toggle("is-collapsed", state.sidebarCollapsed);
+    appShell?.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    document.body.classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
     toggleBtn.setAttribute("aria-expanded", String(!state.sidebarCollapsed));
     toggleBtn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
     // Resize Plotly chart cleanly after sidebar transition
@@ -268,7 +274,9 @@ async function init() {
     navigateToCompare: () => setActiveView("compare"),
     runsListUpdated: () => {
       renderSidebarRecentRuns();
-      renderBenchmarkWorkspace();
+      if (!state.benchmark.cells.length && !state.benchmark.running) {
+        renderBenchmarkWorkspace();
+      }
     },
   });
 
@@ -285,13 +293,20 @@ async function init() {
     workerPoolChanged: refreshWorkerPool,
   });
 
+  configureWorkerPoolCallbacks({
+    poolUpdated: () => {
+      handleCompareWorkerPoolUpdated();
+      handleBenchmarkWorkerPoolUpdated();
+    },
+  });
+
   try {
     const boot = await fetchBootstrap();
     state.mode = boot.mode || "local";
     state.version = boot.version || "0.1.0";
     state.workerStatus = boot.worker_status || state.workerStatus;
     if (boot.worker_pool) {
-      applyWorkerPoolPayload(boot.worker_pool);
+      applyWorkerPoolPayload(boot.worker_pool, { notify: false });
     }
     state.registry = boot.registry || state.registry;
     state.counts = boot.counts || state.counts;

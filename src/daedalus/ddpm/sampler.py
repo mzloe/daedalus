@@ -25,7 +25,7 @@ from daedalus.runs import (
     RunRecord,
     RunSlotConfig,
     RunSlotOutput,
-    generate_run_id,
+    allocate_unique_run_id,
     save_run,
 )
 
@@ -318,20 +318,21 @@ def compare_checkpoints_and_save_run(
     first_meta = results[0].checkpoint_meta
     now = datetime.now(UTC)
     epochs_label = " vs ".join(f"E{r.checkpoint_meta.epoch}" for r in results)
+    unique_datasets = list(dict.fromkeys(r.checkpoint_meta.dataset for r in results))
+    datasets_label = " + ".join(format_dataset_label(ds) for ds in unique_datasets)
     resolved_title = (
         title.strip()
         if title and title.strip()
-        else f"Scratch DDPM {format_dataset_label(first_meta.dataset)} ({epochs_label})"
+        else f"Scratch DDPM {datasets_label} ({epochs_label})"
     )
-    run_id = generate_run_id("ddpm", created_at=now, slug=f"{first_meta.dataset}-{epochs_label}")
-
-    # Guarantee unique run_id if two comparisons finish within the same second
     base_runs_dir = Path(runs_dir)
-    if (base_runs_dir / run_id).exists():
-        suffix = 2
-        while (base_runs_dir / f"{run_id}-{suffix}").exists():
-            suffix += 1
-        run_id = f"{run_id}-{suffix}"
+    slug_datasets = "-".join(unique_datasets)
+    run_id = allocate_unique_run_id(
+        base_runs_dir,
+        "ddpm",
+        created_at=now,
+        slug=f"{slug_datasets}-{epochs_label}",
+    )
 
     prompt_desc = (
         f"Unconditional {first_meta.in_channels}x{first_meta.image_size}x{first_meta.image_size} "

@@ -22,8 +22,12 @@ from daedalus.evaluation import (
     ClipScorer,
     EvaluationError,
     MockClipScorer,
+    OpenClipScorer,
     RemoteWorkerClipScorer,
     aggregate_benchmark_scores,
+    find_missing_suite_centroids,
+    load_suite_centroids,
+    probe_openclip_availability,
     resolve_benchmark_slots,
     run_benchmark_stream,
     save_benchmark_outcome,
@@ -31,11 +35,16 @@ from daedalus.evaluation import (
 from daedalus.inference import (
     InferenceAdapter,
     InferenceError,
+    MissingGpuRuntimeError,
     MockAdapter,
-    RemoteColabAdapter,
+    RemoteWorkerAdapter,
+    SdxlCudaAdapter,
     SlotGenerator,
     WorkerFailoverEvent,
+    WorkerPoolState,
+    probe_cuda_sdxl_availability,
 )
+from daedalus.lora.errors import MissingGpuDependenciesError
 from daedalus.registry import (
     BenchmarkConfig,
     ConfigValidationError,
@@ -183,28 +192,48 @@ def serialize_aggregates(
     ]
 
 
+def _resolve_centroid_base_dir(config: StudioConfig) -> Path:
+    parent = config.registry_path.resolve().parent
+    if parent.name == "configs" and parent.parent.is_dir():
+        return parent.parent
+    return parent
+
+
 def _resolve_benchmark_backends(
     config: StudioConfig,
+    registry: Registry,
     *,
     override_adapter: InferenceAdapter | SlotGenerator | None,
     override_scorer: ClipScorer | None,
     worker_pool: WorkerPoolStore | None,
+    gpu_cache: list[tuple[SdxlCudaAdapter, OpenClipScorer] | None] | None = None,
     failover_sink: list[WorkerFailoverEvent] | None = None,
 ) -> tuple[InferenceAdapter | SlotGenerator | None, ClipScorer | None, str, str | None]:
     if override_adapter is not None and override_scorer is not None:
         return override_adapter, override_scorer, config.mode, None
     if worker_pool is not None and worker_pool.state.entries:
-        remote_adapter = RemoteColabAdapter(
-            worker_pool.state,
+        remote_adapter: RemoteWorkerAdapter | None = None
+        remote_scorer: RemoteWorkerClipScorer | None = None
+
+        def _sync_pool_state(new_state: WorkerPoolState) -> None:
+            worker_pool.set_state(new_state)
+            if remote_adapter is not None:
+                remote_adapter.set_pool_state(new_state)
+            if remote_scorer is not None:
+                remote_scorer.set_pool_state(new_state)
+
+        initial_state = worker_pool.state
+        remote_adapter = RemoteWorkerAdapter(
+            initial_state,
             client_factory=worker_pool.client_factory,
             on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=worker_pool.set_state,
+            on_state_change=_sync_pool_state,
         )
         remote_scorer = RemoteWorkerClipScorer(
-            worker_pool.state,
+            initial_state,
             client_factory=worker_pool.client_factory,
             on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=worker_pool.set_state,
+            on_state_change=_sync_pool_state,
         )
         return remote_adapter, remote_scorer, "remote", None
     if config.mode == "mock":
@@ -229,15 +258,29 @@ def _resolve_benchmark_backends(
                 "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
             ),
         )
-    return (
-        None,
-        None,
-        "gpu",
-        (
-            "Local GPU CLIP Benchmarks require a local CUDA worker or remote Worker Pool endpoint. "
-            "Attach a Worker in Worker Pool or launch with 'daedalus ui --mock'."
-        ),
-    )
+    cuda_ok, cuda_reason = probe_cuda_sdxl_availability()
+    if not cuda_ok:
+        return None, None, "gpu", cuda_reason
+    clip_ok, clip_reason = probe_openclip_availability()
+    if not clip_ok:
+        return None, None, "gpu", clip_reason
+    try:
+        if gpu_cache is not None and gpu_cache[0] is not None:
+            cached_adapter, cached_scorer = gpu_cache[0]
+            return cached_adapter, cached_scorer, "gpu", None
+        primary_base = registry.base_models[0] if registry.base_models else None
+        gpu_adapter = SdxlCudaAdapter(base_model=primary_base)
+        gpu_scorer = OpenClipScorer()
+        if gpu_cache is not None:
+            gpu_cache[0] = (gpu_adapter, gpu_scorer)
+        return gpu_adapter, gpu_scorer, "gpu", None
+    except (
+        MissingGpuRuntimeError,
+        MissingGpuDependenciesError,
+        InferenceError,
+        EvaluationError,
+    ) as exc:
+        return None, None, "gpu", str(exc)
 
 
 def create_benchmark_router(
@@ -250,6 +293,7 @@ def create_benchmark_router(
 ) -> APIRouter:
     """Create the FastAPI router mounted at `/api/benchmark`."""
     router = APIRouter(tags=["benchmark"])
+    gpu_backend_cache: list[tuple[SdxlCudaAdapter, OpenClipScorer] | None] = [None]
 
     @router.get("/suites")
     def api_list_suites() -> dict[str, object]:
@@ -257,9 +301,11 @@ def create_benchmark_router(
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
             _resolve_benchmark_backends(
                 config,
+                registry,
                 override_adapter=adapter,
                 override_scorer=scorer,
                 worker_pool=worker_pool,
+                gpu_cache=gpu_backend_cache,
             )
         )
         return {
@@ -326,9 +372,11 @@ def create_benchmark_router(
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
             _resolve_benchmark_backends(
                 config,
+                registry,
                 override_adapter=adapter,
                 override_scorer=scorer,
                 worker_pool=worker_pool,
+                gpu_cache=gpu_backend_cache,
                 failover_sink=failover_events,
             )
         )
@@ -346,6 +394,9 @@ def create_benchmark_router(
             else bench_cfg
         )
         slots = resolve_benchmark_slots(effective_cfg, registry)
+        centroid_base_dir = _resolve_centroid_base_dir(config)
+        loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+        missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
         total_prompts = len(effective_cfg.prompts)
         total_slots = len(slots)
         total_cells = total_prompts * total_slots
@@ -360,6 +411,7 @@ def create_benchmark_router(
                     "total_prompts": total_prompts,
                     "total_slots": total_slots,
                     "total_cells": total_cells,
+                    "missing_centroid_adapters": list(missing_centroids),
                 }
             )
 
@@ -372,6 +424,8 @@ def create_benchmark_router(
                     resolved_adapter,
                     resolved_scorer,
                     max_prompts=max_prompts,
+                    centroids=loaded_centroids,
+                    centroid_base_dir=centroid_base_dir,
                 ):
                     while emitted_failovers < len(failover_events):
                         fo = failover_events[emitted_failovers]
@@ -430,6 +484,7 @@ def create_benchmark_router(
                     execution_mode=effective_mode,
                     scorer_model=scorer_model,
                     created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    missing_centroid_adapters=missing_centroids,
                 )
                 saved_record = save_benchmark_outcome(
                     outcome,
@@ -441,6 +496,7 @@ def create_benchmark_router(
                         "event": "benchmark_saved",
                         "run_id": saved_record.manifest.run_id,
                         "scorer_model": scorer_model,
+                        "missing_centroid_adapters": list(missing_centroids),
                         "aggregates": serialize_aggregates(final_aggs),
                         "run": serialize_run_detail(saved_record),
                         "summary": serialize_run_summary(saved_record),

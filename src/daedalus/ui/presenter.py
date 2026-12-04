@@ -90,7 +90,7 @@ def resolve_worker_status(mode: ExecutionMode) -> WorkerPoolStatus:
         label="Local CPU",
         detail=(
             "Offline-ready — Scratch DDPM & Runs Gallery active; "
-            "connect a Colab Worker for SDXL inference"
+            "connect a remote Worker for SDXL inference"
         ),
         active_workers=0,
     )

@@ -32,7 +32,7 @@ from daedalus.runs import (
     RunRecord,
     RunSlotConfig,
     RunSlotOutput,
-    generate_run_id,
+    allocate_unique_run_id,
     save_run,
     update_run_blind_state,
 )
@@ -81,22 +81,6 @@ def run_comparison(
         execution_mode=execution_mode,
         created_at=timestamp,
     )
-
-
-def _allocate_unique_run_id(
-    runs_dir: Path,
-    *,
-    created_dt: datetime,
-    slug: str,
-) -> str:
-    base_id = generate_run_id("comparison", created_at=created_dt, slug=slug)
-    if not (runs_dir / base_id).exists():
-        return base_id
-    for suffix in range(2, 1000):
-        candidate = f"{base_id}-{suffix}"
-        if not (runs_dir / candidate).exists():
-            return candidate
-    raise InferenceError(f"Could not allocate a unique run_id in {runs_dir}")
 
 
 def comparison_outcome_to_manifest(
@@ -178,9 +162,10 @@ def save_comparison_outcome(
         except ValueError:
             created_dt = datetime.now(UTC)
 
-    resolved_run_id = run_id or _allocate_unique_run_id(
+    resolved_run_id = run_id or allocate_unique_run_id(
         runs_path,
-        created_dt=created_dt,
+        "comparison",
+        created_at=created_dt,
         slug=outcome.plan.title,
     )
     manifest = comparison_outcome_to_manifest(outcome, run_id=resolved_run_id, notes=notes)

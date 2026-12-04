@@ -5,15 +5,17 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 from PIL import Image
 
 from daedalus.inference import (
+    ALLOWED_RESOLUTIONS,
     AdapterWeight,
     ComparisonOutcome,
     ComparisonPlan,
@@ -21,17 +23,22 @@ from daedalus.inference import (
     ComparisonValidationError,
     InferenceAdapter,
     InferenceError,
+    MissingGpuRuntimeError,
     MockAdapter,
-    RemoteColabAdapter,
+    RemoteWorkerAdapter,
+    ResolutionPreset,
+    SdxlCudaAdapter,
     SlotGenerationResult,
     SlotGenerator,
     SlotSpec,
     WorkerFailoverEvent,
     persist_blind_decision,
     plan_comparison,
+    probe_cuda_sdxl_availability,
     run_comparison_stream,
     save_comparison_outcome,
 )
+from daedalus.lora.errors import MissingGpuDependenciesError
 from daedalus.registry import Registry
 from daedalus.runs import (
     RunPersistenceError,
@@ -109,13 +116,13 @@ def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
 
     prompt = raw.get("prompt", "")
     negative_prompt = raw.get("negative_prompt", "")
-    seed = raw.get("seed", 42)
-    steps = raw.get("steps", 25)
-    guidance_scale = raw.get("guidance_scale", 7.5)
-    resolution = raw.get("resolution", 768)
+    seed_raw = raw.get("seed", 42)
+    steps_raw = raw.get("steps", 25)
+    guidance_raw = raw.get("guidance_scale", 7.5)
+    resolution_raw = raw.get("resolution", 768)
     capture_strip = raw.get("capture_strip", False)
     blind_mode = raw.get("blind_mode", False)
-    blind_seed = raw.get("blind_seed")
+    blind_seed_raw = raw.get("blind_seed")
     title = raw.get("title")
 
     if not isinstance(capture_strip, bool):
@@ -128,17 +135,44 @@ def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
         raise ComparisonValidationError("prompt must be a string.")
     if not isinstance(negative_prompt, str):
         raise ComparisonValidationError("negative_prompt must be a string.")
+    if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or seed_raw < 0:
+        raise ComparisonValidationError("seed must be an integer >= 0.")
+    if isinstance(steps_raw, bool) or not isinstance(steps_raw, int) or not (1 <= steps_raw <= 150):
+        raise ComparisonValidationError("steps must be an integer between 1 and 150.")
+    if (
+        isinstance(guidance_raw, bool)
+        or not isinstance(guidance_raw, (int, float))
+        or not math.isfinite(float(guidance_raw))
+        or not (0.0 <= float(guidance_raw) <= 30.0)
+    ):
+        raise ComparisonValidationError(
+            "guidance_scale must be a finite number between 0.0 and 30.0."
+        )
+    if (
+        isinstance(resolution_raw, bool)
+        or not isinstance(resolution_raw, int)
+        or resolution_raw not in ALLOWED_RESOLUTIONS
+    ):
+        raise ComparisonValidationError(
+            "resolution must be 768 or 1024 (Fast 768px or HD 1024px preset)."
+        )
+    if blind_seed_raw is not None and (
+        isinstance(blind_seed_raw, bool) or not isinstance(blind_seed_raw, int)
+    ):
+        raise ComparisonValidationError("blind_seed must be an integer or null.")
+
+    resolution = cast(ResolutionPreset, resolution_raw)
 
     return ComparisonRequest(
         prompt=prompt,
         negative_prompt=negative_prompt,
-        seed=seed,  # validated inside plan_comparison
-        steps=steps,
-        guidance_scale=guidance_scale,
+        seed=seed_raw,
+        steps=steps_raw,
+        guidance_scale=float(guidance_raw),
         resolution=resolution,
         capture_strip=capture_strip,
         blind_mode=blind_mode,
-        blind_seed=blind_seed,
+        blind_seed=blind_seed_raw,
         title=title,
         slots=tuple(parsed_slots),
     )
@@ -146,15 +180,17 @@ def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
 
 def _resolve_adapter(
     config: StudioConfig,
+    registry: Registry,
     override_adapter: InferenceAdapter | SlotGenerator | None,
     worker_pool: WorkerPoolStore | None,
     *,
+    gpu_cache: list[SdxlCudaAdapter | None] | None = None,
     failover_sink: list[WorkerFailoverEvent] | None = None,
 ) -> tuple[InferenceAdapter | SlotGenerator | None, str, str | None]:
     if override_adapter is not None:
         return override_adapter, config.mode, None
     if worker_pool is not None and worker_pool.state.entries:
-        remote = RemoteColabAdapter(
+        remote = RemoteWorkerAdapter(
             worker_pool.state,
             client_factory=worker_pool.client_factory,
             on_failover=(failover_sink.append if failover_sink is not None else None),
@@ -181,14 +217,19 @@ def _resolve_adapter(
                 "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
             ),
         )
-    return (
-        None,
-        "gpu",
-        (
-            "Local GPU SDXL adapter requires a local CUDA worker or remote Worker Pool endpoint. "
-            "Attach a Worker in Worker Pool or launch with 'daedalus ui --mock'."
-        ),
-    )
+    available, reason = probe_cuda_sdxl_availability()
+    if not available:
+        return None, "gpu", reason
+    try:
+        if gpu_cache is not None and gpu_cache[0] is not None:
+            return gpu_cache[0], "gpu", None
+        primary_base = registry.base_models[0] if registry.base_models else None
+        gpu_adapter = SdxlCudaAdapter(base_model=primary_base)
+        if gpu_cache is not None:
+            gpu_cache[0] = gpu_adapter
+        return gpu_adapter, "gpu", None
+    except (MissingGpuRuntimeError, MissingGpuDependenciesError, InferenceError) as exc:
+        return None, "gpu", str(exc)
 
 
 def _serialize_plan(
@@ -245,6 +286,7 @@ def create_compare_router(
 ) -> APIRouter:
     """Create the FastAPI router mounted at `/api/compare`."""
     router = APIRouter(tags=["compare"])
+    gpu_adapter_cache: list[SdxlCudaAdapter | None] = [None]
 
     @router.post("/plan")
     def api_compare_plan(
@@ -258,8 +300,10 @@ def create_compare_router(
 
         resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
             config,
+            registry,
             adapter,
             worker_pool,
+            gpu_cache=gpu_adapter_cache,
         )
         return _serialize_plan(
             plan,
@@ -281,8 +325,10 @@ def create_compare_router(
         failover_events: list[WorkerFailoverEvent] = []
         resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
             config,
+            registry,
             adapter,
             worker_pool,
+            gpu_cache=gpu_adapter_cache,
             failover_sink=failover_events,
         )
         if resolved_adapter is None:

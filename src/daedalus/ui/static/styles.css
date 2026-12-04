@@ -496,12 +496,8 @@ button {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.header-slot-wrap::-webkit-scrollbar {
-  display: none;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .header-micro-label {
@@ -518,6 +514,14 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.header-slot-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .slot-pill {
@@ -563,13 +567,19 @@ button {
   color: var(--text-secondary);
   font-size: 12px;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background var(--transition), color var(--transition), border-color var(--transition);
 }
 
-.slot-add-btn:hover {
+.slot-add-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.05);
   border-color: var(--accent-border);
   color: var(--text-primary);
+}
+
+.slot-add-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .header-right-meta {
@@ -607,14 +617,26 @@ button {
   border: 1px solid var(--border-subtle);
   padding: 3px 10px;
   border-radius: var(--radius-pill);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Gallery Header Controls */
-.gallery-toolbar-left,
+.gallery-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
 .gallery-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .segmented-group {
@@ -666,7 +688,9 @@ button {
   border-radius: var(--radius-sm);
   padding: 0 10px;
   height: 32px;
-  width: 220px;
+  min-width: 110px;
+  max-width: 220px;
+  flex: 1 1 130px;
   transition: border-color var(--transition);
 }
 
@@ -704,6 +728,8 @@ button {
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background var(--transition), color var(--transition), border-color var(--transition);
 }
 
@@ -1238,6 +1264,7 @@ button {
 .arena-pane-body.is-image,
 .arena-pane-body.is-loading {
   padding: 0;
+  min-height: 0;
   background: var(--bg-obsidian);
 }
 
@@ -2656,13 +2683,21 @@ button {
 /* Toasts */
 .toast-container {
   position: fixed;
-  top: 64px;
-  right: 20px;
+  bottom: 18px;
+  left: 268px;
+  top: auto;
+  right: auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
   z-index: 120;
   pointer-events: none;
+  transition: left 180ms ease;
+}
+
+body.sidebar-collapsed .toast-container,
+.app-shell.sidebar-collapsed ~ .toast-container {
+  left: 76px;
 }
 
 .toast {
@@ -2674,12 +2709,34 @@ button {
   color: var(--text-primary);
   box-shadow: var(--shadow-popover);
   pointer-events: auto;
+  cursor: pointer;
   animation: toast-in 180ms ease;
 }
 
 @keyframes toast-in {
-  from { opacity: 0; transform: translateY(-8px); }
+  from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 1180px) {
+  .workspace-header {
+    padding: 0 14px;
+  }
+  #header-gallery-bar {
+    gap: 8px;
+  }
+  #header-gallery-bar .gallery-toolbar-left,
+  #header-gallery-bar .gallery-toolbar-right {
+    gap: 6px;
+  }
+  #header-gallery-bar .seg-btn {
+    padding: 4px 7px;
+    font-size: 11.5px;
+  }
+  #header-gallery-bar .header-action-btn {
+    padding: 0 9px;
+    font-size: 12px;
+  }
 }
 
 @media (max-width: 960px) {
@@ -2687,7 +2744,7 @@ button {
     padding: 0 12px;
   }
   .search-field {
-    width: 150px;
+    min-width: 96px;
   }
   .field-grid-2 {
     grid-template-columns: 1fr;
@@ -3095,6 +3152,12 @@ button {
   gap: 6px;
   flex-wrap: nowrap;
   overflow: hidden;
+  min-width: 0;
+}
+
+.benchmark-header-pills .header-status-pill {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .benchmark-run-btn {
@@ -3172,7 +3235,7 @@ button {
 }
 
 .benchmark-progress-fill.is-complete {
-  background: var(--status-green);
+  background: var(--green);
 }
 
 .benchmark-overview {
@@ -3376,11 +3439,14 @@ button {
   line-height: 1.4;
 }
 
+@media (max-width: 1220px) {
+  .benchmark-header-pills {
+    display: none;
+  }
+}
+
 @media (max-width: 960px) {
   .benchmark-workspace {
     padding: 16px;
-  }
-  .benchmark-header-pills {
-    display: none;
   }
 }

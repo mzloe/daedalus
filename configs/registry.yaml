@@ -6,7 +6,7 @@ base_models:
     name: Stable Diffusion XL 1.0 Base
     architecture: sdxl
     default_resolution: 1024
-    description: Pretrained SDXL 1.0 foundation canvas with fp16-safe VAE.
+    description: Pretrained SDXL 1.0 base-model canvas with fp16-safe VAE.
     source:
       kind: huggingface
       location: stabilityai/stable-diffusion-xl-base-1.0
@@ -20,7 +20,7 @@ style_adapters:
     base_model_id: sdxl-base-1.0
     trigger_word: pokemon style illustration
     default_strength: 0.8
-    centroid_path: artifacts/centroids/pokemon_clip_centroid.npy
+    centroid_path: artifacts/centroids/pokemon_clip_centroid.json
     description: SDXL 1.0 Style Adapter fine-tuned on captioned Pokemon artwork.
     source:
       kind: gdrive
@@ -31,7 +31,7 @@ style_adapters:
     base_model_id: sdxl-base-1.0
     trigger_word: league champion splash art
     default_strength: 0.8
-    centroid_path: artifacts/centroids/lol_splash_clip_centroid.npy
+    centroid_path: artifacts/centroids/lol_splash_clip_centroid.json
     description: SDXL 1.0 Style Adapter fine-tuned on Riot Data Dragon champion splash arts.
     source:
       kind: local
@@ -42,7 +42,7 @@ style_adapters:
     base_model_id: sdxl-base-1.0
     trigger_word: anime cel shading style
     default_strength: 0.75
-    centroid_path: artifacts/centroids/anime_clip_centroid.npy
+    centroid_path: artifacts/centroids/anime_clip_centroid.json
     description: Optional stretch-goal Anime Style Adapter hosted on Hugging Face Hub.
     source:
       kind: huggingface

@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -29,6 +29,8 @@ SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg",
 FloatArray = npt.NDArray[np.float32]
 FloatMatrix = npt.NDArray[np.float32] | npt.NDArray[np.float64]
 ImageEmbedder = Callable[[Sequence[Path]], FloatMatrix]
+PilImageEmbedder = Callable[[Sequence[Image.Image]], FloatMatrix]
+HfDatasetLoader = Callable[[str, str], Sequence[Mapping[str, Any]]]
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,18 @@ def list_image_files(images_dir: Path | str) -> tuple[Path, ...]:
     return tuple(found)
 
 
+def _select_evenly_spaced_indices(total: int, sample_count: int) -> tuple[int, ...]:
+    if sample_count < 1:
+        raise LoraPipelineError(f"sample_count must be >= 1, got {sample_count}")
+    if total < 1:
+        raise LoraPipelineError("At least one reference image is required")
+    if total <= sample_count:
+        return tuple(range(total))
+    if sample_count == 1:
+        return (0,)
+    return tuple(round(i * (total - 1) / (sample_count - 1)) for i in range(sample_count))
+
+
 def select_reference_images(
     image_paths: Sequence[Path],
     sample_count: int = DEFAULT_CENTROID_SAMPLES,
@@ -76,15 +90,61 @@ def select_reference_images(
         raise LoraPipelineError("At least one reference image path is required")
 
     sorted_paths = sorted(image_paths, key=lambda p: p.as_posix())
-    total = len(sorted_paths)
-    if total <= sample_count:
-        return tuple(sorted_paths)
-    if sample_count == 1:
-        return (sorted_paths[0],)
-
-    # Evenly spaced integer indices spanning [0, total - 1] deterministically.
-    indices = [round(i * (total - 1) / (sample_count - 1)) for i in range(sample_count)]
+    indices = _select_evenly_spaced_indices(len(sorted_paths), sample_count)
     return tuple(sorted_paths[idx] for idx in indices)
+
+
+def load_hf_reference_images(
+    dataset_id: str,
+    *,
+    split: str = "train",
+    image_column: str = "image",
+    sample_count: int = DEFAULT_CENTROID_SAMPLES,
+    dataset_loader: HfDatasetLoader | None = None,
+) -> tuple[tuple[str, Image.Image], ...]:
+    """Deterministically sample up to `sample_count` RGB images from a Hugging Face dataset."""
+    cleaned_id = dataset_id.strip()
+    if not cleaned_id:
+        raise LoraPipelineError("dataset_id must be a non-empty Hugging Face dataset identifier")
+    cleaned_split = split.strip() or "train"
+    cleaned_col = image_column.strip() or "image"
+    if sample_count < 1:
+        raise LoraPipelineError(f"sample_count must be >= 1, got {sample_count}")
+
+    dataset: Sequence[Mapping[str, Any]]
+    if dataset_loader is not None:
+        dataset = dataset_loader(cleaned_id, cleaned_split)
+    else:
+        try:
+            datasets_mod = importlib.import_module("datasets")
+        except ImportError as exc:
+            raise MissingGpuDependenciesError(
+                ("datasets",),
+                action=f"load Hugging Face dataset '{cleaned_id}' for CLIP style centroid",
+            ) from exc
+        dataset = datasets_mod.load_dataset(cleaned_id, split=cleaned_split)
+
+    total = len(dataset)
+    if total < 1:
+        raise LoraPipelineError(
+            f"Hugging Face dataset '{cleaned_id}' (split='{cleaned_split}') contains zero rows"
+        )
+
+    indices = _select_evenly_spaced_indices(total, sample_count)
+    selected: list[tuple[str, Image.Image]] = []
+    for idx in indices:
+        row = dataset[idx]
+        if not isinstance(row, Mapping) or cleaned_col not in row:
+            raise LoraPipelineError(
+                f"Dataset '{cleaned_id}' row {idx} is missing image column '{cleaned_col}'"
+            )
+        raw_image = row[cleaned_col]
+        if not isinstance(raw_image, Image.Image):
+            raise LoraPipelineError(
+                f"Dataset '{cleaned_id}' row {idx} column '{cleaned_col}' did not yield a PIL Image"
+            )
+        selected.append((f"{cleaned_id}:{cleaned_split}[{idx}]", raw_image.convert("RGB")))
+    return tuple(selected)
 
 
 def compute_normalized_centroid(
@@ -122,26 +182,21 @@ def compute_normalized_centroid(
     return centroid, centroid_norm, mean_cosine, std_cosine
 
 
-def embed_images_mock(
-    image_paths: Sequence[Path],
+def embed_pil_images_mock(
+    images: Sequence[Image.Image],
     *,
     dim: int = 512,
 ) -> FloatArray:
-    """Deterministic zero-GPU mock CLIP image embedder seeded from real RGB image bytes."""
+    """Deterministic zero-GPU mock CLIP image embedder seeded from real RGB PIL image bytes."""
     if dim < 1:
         raise LoraPipelineError(f"Mock embedding dim must be >= 1, got {dim}")
-    if not image_paths:
+    if not images:
         raise LoraPipelineError("At least one image is required for mock CLIP embedding")
 
     rows: list[FloatArray] = []
-    for path in image_paths:
-        try:
-            with Image.open(path) as img:
-                thumb = img.convert("RGB").resize((32, 32))
-                pixel_bytes = thumb.tobytes()
-        except (UnidentifiedImageError, OSError) as exc:
-            raise LoraPipelineError(f"Cannot read image '{path}' for CLIP centroid: {exc}") from exc
-
+    for img in images:
+        thumb = img.convert("RGB").resize((32, 32))
+        pixel_bytes = thumb.tobytes()
         digest = hashlib.sha256(pixel_bytes).digest()
         seed = int.from_bytes(digest[:8], byteorder="big", signed=False)
         rng = np.random.default_rng(seed)
@@ -155,16 +210,38 @@ def embed_images_mock(
     return np.stack(rows, axis=0).astype(np.float32)
 
 
-def embed_images_openclip(
+def embed_images_mock(
     image_paths: Sequence[Path],
+    *,
+    dim: int = 512,
+) -> FloatArray:
+    """Deterministic zero-GPU mock CLIP image embedder seeded from real RGB image bytes."""
+    if dim < 1:
+        raise LoraPipelineError(f"Mock embedding dim must be >= 1, got {dim}")
+    if not image_paths:
+        raise LoraPipelineError("At least one image is required for mock CLIP embedding")
+
+    loaded: list[Image.Image] = []
+    for path in image_paths:
+        try:
+            with Image.open(path) as img:
+                loaded.append(img.convert("RGB").copy())
+        except (UnidentifiedImageError, OSError) as exc:
+            raise LoraPipelineError(f"Cannot read image '{path}' for CLIP centroid: {exc}") from exc
+
+    return embed_pil_images_mock(loaded, dim=dim)
+
+
+def embed_pil_images_openclip(
+    images: Sequence[Image.Image],
     *,
     model_name: str = DEFAULT_CLIP_MODEL,
     pretrained: str = DEFAULT_CLIP_PRETRAINED,
     device: str | None = None,
     batch_size: int = 16,
 ) -> FloatArray:
-    """Encode reference images with OpenCLIP (lazy `[gpu]` dependency)."""
-    if not image_paths:
+    """Encode in-memory RGB PIL images with OpenCLIP (lazy `[gpu]` dependency)."""
+    if not images:
         raise LoraPipelineError("At least one image is required for OpenCLIP embedding")
     try:
         import torch
@@ -185,17 +262,10 @@ def embed_images_openclip(
     model.eval()
 
     chunks: list[FloatArray] = []
-    for start in range(0, len(image_paths), max(1, batch_size)):
-        batch_paths = image_paths[start : start + max(1, batch_size)]
-        tensors = []
-        for path in batch_paths:
-            try:
-                with Image.open(path) as img:
-                    tensors.append(preprocess(img.convert("RGB")))
-            except (UnidentifiedImageError, OSError) as exc:
-                raise LoraPipelineError(
-                    f"Cannot read image '{path}' for OpenCLIP centroid: {exc}"
-                ) from exc
+    step = max(1, batch_size)
+    for start in range(0, len(images), step):
+        batch_imgs = images[start : start + step]
+        tensors = [preprocess(img.convert("RGB")) for img in batch_imgs]
         batch_tensor = torch.stack(tensors, dim=0).to(resolved_device)
         with torch.no_grad():
             features = model.encode_image(batch_tensor)
@@ -205,17 +275,125 @@ def embed_images_openclip(
     return np.concatenate(chunks, axis=0).astype(np.float32)
 
 
-def build_style_centroid(
-    images_dir: Path | str,
+def embed_images_openclip(
+    image_paths: Sequence[Path],
     *,
-    sample_count: int = DEFAULT_CENTROID_SAMPLES,
-    embedder: ImageEmbedder | None = None,
+    model_name: str = DEFAULT_CLIP_MODEL,
+    pretrained: str = DEFAULT_CLIP_PRETRAINED,
+    device: str | None = None,
+    batch_size: int = 16,
+) -> FloatArray:
+    """Encode reference images on disk with OpenCLIP (lazy `[gpu]` dependency)."""
+    if not image_paths:
+        raise LoraPipelineError("At least one image is required for OpenCLIP embedding")
+
+    loaded: list[Image.Image] = []
+    for path in image_paths:
+        try:
+            with Image.open(path) as img:
+                loaded.append(img.convert("RGB").copy())
+        except (UnidentifiedImageError, OSError) as exc:
+            raise LoraPipelineError(
+                f"Cannot read image '{path}' for OpenCLIP centroid: {exc}"
+            ) from exc
+
+    return embed_pil_images_openclip(
+        loaded,
+        model_name=model_name,
+        pretrained=pretrained,
+        device=device,
+        batch_size=batch_size,
+    )
+
+
+def build_style_centroid_from_images(
+    named_images: Sequence[tuple[str, Image.Image]],
+    *,
+    embedder: PilImageEmbedder | None = None,
     model_name: str = DEFAULT_CLIP_MODEL,
     pretrained: str = DEFAULT_CLIP_PRETRAINED,
     mock: bool = False,
     mock_dim: int = 512,
 ) -> StyleCentroid:
-    """Select reference images from `images_dir` and compute their L2-normalized CLIP centroid."""
+    """Compute an L2-normalized CLIP style centroid directly from labeled PIL images."""
+    if not named_images:
+        raise LoraPipelineError("At least one reference image is required to build a centroid")
+
+    labels = tuple(label for label, _ in named_images)
+    images = [img for _, img in named_images]
+
+    resolved_model = model_name
+    resolved_pretrained = pretrained
+    raw_embeddings: FloatMatrix
+    if embedder is not None:
+        raw_embeddings = embedder(images)
+    elif mock:
+        resolved_model = f"mock-clip-{mock_dim}"
+        resolved_pretrained = "deterministic-pixel-hash"
+        raw_embeddings = embed_pil_images_mock(images, dim=mock_dim)
+    else:
+        raw_embeddings = embed_pil_images_openclip(
+            images,
+            model_name=model_name,
+            pretrained=pretrained,
+        )
+
+    centroid_vec, norm, mean_cos, std_cos = compute_normalized_centroid(raw_embeddings)
+    return StyleCentroid(
+        model_name=resolved_model,
+        pretrained=resolved_pretrained,
+        embedding_dim=int(centroid_vec.shape[0]),
+        sample_count=len(named_images),
+        norm=norm,
+        mean_cosine_to_centroid=mean_cos,
+        std_cosine_to_centroid=std_cos,
+        image_files=labels,
+        vector=tuple(float(x) for x in centroid_vec.tolist()),
+    )
+
+
+def build_style_centroid(
+    images_dir: Path | str | None = None,
+    *,
+    dataset_id: str | None = None,
+    split: str = "train",
+    image_column: str = "image",
+    dataset_loader: HfDatasetLoader | None = None,
+    sample_count: int = DEFAULT_CENTROID_SAMPLES,
+    embedder: ImageEmbedder | None = None,
+    pil_embedder: PilImageEmbedder | None = None,
+    model_name: str = DEFAULT_CLIP_MODEL,
+    pretrained: str = DEFAULT_CLIP_PRETRAINED,
+    mock: bool = False,
+    mock_dim: int = 512,
+) -> StyleCentroid:
+    """Select reference images from a local directory or HF dataset and compute their centroid."""
+    has_dir = images_dir is not None and str(images_dir).strip() != ""
+    has_ds = dataset_id is not None and dataset_id.strip() != ""
+    if has_dir == has_ds:
+        raise LoraPipelineError(
+            "Provide exactly one of `images_dir` or `dataset_id` to build a style centroid"
+        )
+
+    if has_ds:
+        assert dataset_id is not None
+        named_images = load_hf_reference_images(
+            dataset_id,
+            split=split,
+            image_column=image_column,
+            sample_count=sample_count,
+            dataset_loader=dataset_loader,
+        )
+        return build_style_centroid_from_images(
+            named_images,
+            embedder=pil_embedder,
+            model_name=model_name,
+            pretrained=pretrained,
+            mock=mock,
+            mock_dim=mock_dim,
+        )
+
+    assert images_dir is not None
     all_images = list_image_files(images_dir)
     selected = select_reference_images(all_images, sample_count=sample_count)
 

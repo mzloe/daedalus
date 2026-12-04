@@ -672,5 +672,156 @@ def test_studio_benchmark_api_and_offline_plotly_bundle(tmp_path: Path) -> None:
     assert unavail_resp.status_code == 503
     assert "Worker" in unavail_resp.json()["detail"]
 
+    # GPU mode without local [gpu]/CUDA returns clear HTTP 503
+    gpu_app = create_studio_app(
+        StudioConfig(
+            mode="gpu",
+            registry_path=Path("configs/registry.yaml"),
+            runs_dir=tmp_path / "gpu_runs",
+            showcase_dir=tmp_path / "gpu_runs/showcase",
+        )
+    )
+    gpu_client = TestClient(gpu_app)
+    gpu_suites = gpu_client.get("/api/benchmark/suites").json()
+    assert gpu_suites["mode"] == "gpu"
+    assert gpu_suites["execution_available"] is False
+    assert gpu_client.post("/api/benchmark/run", json={"suite_id": suite["id"]}).status_code == 503
+
+
+def test_remote_benchmark_shares_failover_pool_state_and_tracks_missing_centroids(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from daedalus.inference import (
+        WorkerEndpoint,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        create_worker_app,
+    )
+    from daedalus.ui import StudioConfig, create_studio_app
+    from daedalus.ui.routers.workers import WorkerPoolStore
+
+    registry = _make_registry(None)
+    bench_cfg = _make_benchmark_config()
+
+    # Write suite + registry to tmp_path so Benchmark router discovers them
+    reg_path = tmp_path / "configs" / "registry.yaml"
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.write_text(
+        Path("configs/registry.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    suite_path = tmp_path / "configs" / "benchmark_mini.yaml"
+    suite_path.write_text(
+        Path("configs/benchmark_styles.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    worker2_app = create_worker_app(
+        registry=registry,
+        token="tok-2",
+        mock=True,
+        worker_label="backup-worker",
+    )
+    worker2_client = TestClient(worker2_app)
+    w1_hits: list[str] = []
+    w2_hits: list[str] = []
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "w1.local":
+            w1_hits.append(request.url.path)
+            raise httpx.ConnectError("Worker 1 down", request=request)
+        w2_hits.append(request.url.path)
+        res = worker2_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    pool_state = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(endpoint=WorkerEndpoint("w1", "http://w1.local", "tok-1", "W1")),
+            WorkerPoolEntry(endpoint=WorkerEndpoint("w2", "http://w2.local", "tok-2", "W2")),
+        ),
+        active_worker_id="w1",
+    )
+    store = WorkerPoolStore(
+        initial_state=pool_state,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(_dispatch),
+            timeout=timeout,
+        ),
+    )
+
+    app = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=reg_path,
+            runs_dir=tmp_path / "runs",
+            showcase_dir=tmp_path / "runs/showcase",
+        ),
+        registry=registry,
+        worker_pool=store,
+    )
+    client = TestClient(app)
+    resp = client.post("/api/benchmark/run", json={"suite_id": "benchmark_mini", "max_prompts": 1})
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    assert events[-1]["event"] == "benchmark_saved"
+    # Worker 1 was hit ONCE during first /v1/generate, then deprioritized before /v1/score
+    assert w1_hits == ["/v1/generate"]
+    assert "/v1/score" in w2_hits
+    assert store.state.active_worker_id == "w2"
+
+    # Missing centroid adapters recorded in outcome & manifest metadata
+    assert set(events[0]["missing_centroid_adapters"]) == {
+        "pokemon-sdxl-lora",
+        "lol-splash-sdxl-lora",
+    }
+    saved_run = events[-1]["run"]
+    assert "pokemon-sdxl-lora" in saved_run["parameters"]["extra"]["missing_centroid_adapters"]
+
+    # Strength > 1.0 rejected consistently on /v1/score
+    from daedalus.evaluation.worker_routes import parse_score_request_payload
+    from daedalus.inference.worker import encode_image_base64_png
+
+    sample_b64 = encode_image_base64_png(Image.new("RGB", (16, 16), (10, 20, 30)))
+    with pytest.raises(EvaluationError, match=r"\[0\.0, 1\.0\]"):
+        parse_score_request_payload(
+            {
+                "image_png_base64": sample_b64,
+                "prompt": "test",
+                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
+            },
+            registry,
+        )
+
+    # Also verify RemoteWorkerClipScorer sets WorkerFailoverEvent.slot_index = None (never -1)
+    score_failovers: list[WorkerFailoverEvent] = []
+    scorer = RemoteWorkerClipScorer(
+        pool_state,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(_dispatch),
+            timeout=timeout,
+        ),
+        on_failover=score_failovers.append,
+    )
+    _ = scorer.score(
+        ClipScoreRequest(
+            image=Image.new("RGB", (16, 16), (10, 20, 30)),
+            prompt=bench_cfg.prompts[0].prompt,
+        )
+    )
+    assert len(score_failovers) == 1
+    assert score_failovers[0].slot_index is None
+
 
 

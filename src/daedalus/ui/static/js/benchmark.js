@@ -83,6 +83,26 @@ function getSelectedSuite() {
   return b.suites.find((s) => s.id === b.selectedSuiteId) || b.suites[0];
 }
 
+export function handleBenchmarkWorkerPoolUpdated() {
+  const b = state.benchmark;
+  const hasRemoteWorkers =
+    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
+  if (hasRemoteWorkers) {
+    b.executionAvailable = true;
+    b.unavailableReason = null;
+    b.mode = "remote";
+    if (b.error && b.error.toLowerCase().includes("worker")) {
+      b.error = null;
+    }
+    renderNoticeBanner();
+    renderBenchmarkHeader();
+    renderOverview();
+  }
+  if (b.loaded && !b.running) {
+    loadBenchmarkSuites();
+  }
+}
+
 export async function loadBenchmarkSuites() {
   try {
     const payload = await fetchBenchmarkSuites();
@@ -95,7 +115,9 @@ export async function loadBenchmarkSuites() {
       b.selectedSuiteId = b.suites.length ? b.suites[0].id : null;
     }
     b.loaded = true;
-    renderBenchmarkWorkspace();
+    renderBenchmarkHeader();
+    renderNoticeBanner();
+    renderOverview();
     // Warm up offline Plotly bundle in background when user enters Benchmark view
     if (state.view === "benchmark") {
       ensurePlotlyLoaded().catch(() => {});
@@ -157,7 +179,7 @@ function renderNoticeBanner() {
 
   if (b.error) {
     banner.hidden = false;
-    banner.className = "compare-notice is-error";
+    banner.className = "compare-notice notice-error";
     banner.innerHTML = `
       <span class="compare-notice-text">${escapeHtml(b.error)}</span>
       <div class="compare-notice-actions">
@@ -338,7 +360,7 @@ function renderOverview() {
 
     <div class="card-grid-2">
       <div class="info-card">
-        <div class="info-card-title">Candidate Slots (${suite.slots_count})</div>
+        <div class="info-card-title">Benchmark Slots (${suite.slots_count})</div>
         <p class="info-card-desc">Evaluated on identical seeds per prompt for fair Pareto comparison.</p>
         <div class="benchmark-slot-list">${slotCardsHtml}</div>
       </div>
@@ -409,6 +431,7 @@ async function renderPlotlyChart() {
           type: "scatter",
           mode: "markers",
           name: `${agg.slot_label} (prompts)`,
+          legendgroup: String(agg.slot_index),
           showlegend: false,
           x: slotCells.map((c) => c.clip_text_score),
           y: slotCells.map((c) => c.clip_style_score),
@@ -429,6 +452,7 @@ async function renderPlotlyChart() {
         type: "scatter",
         mode: "markers",
         name: `#${agg.rank} ${agg.slot_label} (n=${agg.sample_count})`,
+        legendgroup: String(agg.slot_index),
         x: [agg.mean_clip_text],
         y: [agg.mean_clip_style],
         error_x: {
@@ -520,6 +544,7 @@ async function renderPlotlyChart() {
         y: 1.15,
         xanchor: "left",
         yanchor: "bottom",
+        groupclick: "togglegroup",
         bgcolor: "rgba(0,0,0,0)",
         font: { size: 11.5, color: "#eceef4" },
       },
@@ -742,6 +767,21 @@ export async function startBenchmarkRun() {
   const suite = getSelectedSuite();
   if (!suite) {
     showToast("Select a valid Benchmark suite first.");
+    return;
+  }
+
+  // Avoid triggering an expected HTTP 503 console error when execution is unavailable
+  const hasRemoteWorkers =
+    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
+  if (!b.executionAvailable && state.mode !== "mock" && !hasRemoteWorkers) {
+    b.error = null;
+    if (!b.unavailableReason) {
+      b.unavailableReason =
+        "Live CLIP Benchmarks are unavailable in Local CPU mode with no remote Workers. " +
+        "Attach a remote GPU Worker in Worker Pool or launch with 'daedalus ui --mock'.";
+    }
+    renderNoticeBanner();
+    showToast("Attach a remote GPU Worker in Worker Pool or launch with --mock.");
     return;
   }
 

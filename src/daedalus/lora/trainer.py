@@ -14,6 +14,7 @@ import json
 import random
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from daedalus.lora.datasets import (
     DatasetPreset,
@@ -244,6 +245,23 @@ def write_training_plan(plan: LoraTrainingPlan) -> Path:
     return plan.plan_output_path
 
 
+def cast_trainable_params_to_fp32(model: Any) -> list[Any]:
+    """Cast all trainable parameters (e.g. PEFT LoRA weights) to float32 for FP16 GradScaler.
+
+    Frozen base weights remain in their lower precision (fp16/bf16) while trainable LoRA
+    master weights are promoted to float32 so `torch.amp.GradScaler.unscale_(optimizer)`
+    never raises `ValueError: Attempting to unscale FP16 gradients` on CUDA T4.
+    """
+    import torch
+
+    trainable: list[Any] = []
+    for param in model.parameters():
+        if param.requires_grad:
+            param.data = param.data.to(torch.float32)
+            trainable.append(param)
+    return trainable
+
+
 def _check_gpu_training_imports(config: LoraConfig) -> dict[str, object]:
     required = [
         ("diffusers", "diffusers"),
@@ -358,7 +376,7 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
         target_modules=list(plan.target_modules),
     )
     unet = peft_mod.get_peft_model(unet, lora_config)
-    trainable_params = [param for param in unet.parameters() if param.requires_grad]
+    trainable_params = cast_trainable_params_to_fp32(unet)
 
     if plan.use_8bit_adam:
         bnb_mod = importlib.import_module("bitsandbytes")

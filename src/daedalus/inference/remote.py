@@ -92,14 +92,14 @@ class WorkerPoolState:
 
 @dataclass(frozen=True)
 class WorkerFailoverEvent:
-    """Immutable notice emitted whenever Slot dispatch fails over to a backup Worker."""
+    """Immutable notice emitted whenever Worker dispatch fails over to a backup Worker."""
 
-    slot_index: int
     from_worker_id: str
     from_worker_label: str
     to_worker_id: str
     to_worker_label: str
     reason: str
+    slot_index: int | None = None
 
 
 class WorkerPoolExhaustedError(InferenceError):
@@ -482,7 +482,7 @@ def probe_worker_health(
     )
 
 
-class RemoteColabAdapter:
+class RemoteWorkerAdapter:
     """InferenceAdapter dispatching one short HTTP POST per Slot across a failover Worker pool."""
 
     def __init__(
@@ -521,6 +521,10 @@ class RemoteColabAdapter:
     @property
     def pool_state(self) -> WorkerPoolState:
         return self._pool_state
+
+    def set_pool_state(self, new_state: WorkerPoolState) -> None:
+        """Synchronize the adapter's pool snapshot from a shared coordinator or peer client."""
+        self._pool_state = new_state
 
     @property
     def label(self) -> str:
@@ -752,3 +756,7 @@ class RemoteColabAdapter:
                     reason=reason,
                 )
             )
+
+
+# Backwards-compatible alias for earlier code/tests referencing RemoteColabAdapter.
+RemoteColabAdapter = RemoteWorkerAdapter

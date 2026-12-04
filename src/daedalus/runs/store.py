@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
 
 from daedalus.runs.codec import (
     benchmark_rows_to_csv,
+    generate_run_id,
     manifest_to_dict,
     parse_manifest,
     sort_runs_newest_first,
@@ -19,6 +21,7 @@ from daedalus.runs.codec import (
 )
 from daedalus.runs.records import (
     RunBlindState,
+    RunKind,
     RunManifest,
     RunOrigin,
     RunPersistenceError,
@@ -28,6 +31,25 @@ from daedalus.runs.records import (
 MANIFEST_FILENAME = "manifest.json"
 DEFAULT_BENCHMARK_CSV_RELPATH = "benchmark/scores.csv"
 DEFAULT_BENCHMARK_JSON_RELPATH = "benchmark/scores.json"
+
+
+def allocate_unique_run_id(
+    runs_dir: Path | str,
+    kind: RunKind,
+    *,
+    created_at: datetime | None = None,
+    slug: str | None = None,
+) -> str:
+    """Allocate a filesystem-unique Run ID under `runs_dir`, suffixing on same-second collisions."""
+    base_dir = Path(runs_dir)
+    base_id = generate_run_id(kind, created_at=created_at, slug=slug)
+    if not (base_dir / base_id).exists():
+        return base_id
+    for suffix in range(2, 1000):
+        candidate = f"{base_id}-{suffix}"
+        if not (base_dir / candidate).exists():
+            return candidate
+    raise RunPersistenceError(f"Could not allocate a unique {kind} run_id in {base_dir}")
 
 
 def resolve_run_asset(record: RunRecord, relpath: str) -> Path:

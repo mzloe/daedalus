@@ -47,7 +47,7 @@ from daedalus.runs import (
     RunRecord,
     RunSlotConfig,
     RunSlotOutput,
-    generate_run_id,
+    allocate_unique_run_id,
     resolve_run_asset,
     save_run,
 )
@@ -85,6 +85,24 @@ def load_suite_centroids(
                 ) from exc
             loaded[adapter.id] = centroid.vector
     return loaded
+
+
+def find_missing_suite_centroids(
+    slots: Sequence[ResolvedSlot],
+    loaded_centroids: Mapping[str, Sequence[float]],
+) -> tuple[str, ...]:
+    """Return ordered unique Style Adapter IDs in `slots` lacking a loaded CLIP centroid."""
+    missing: list[str] = []
+    seen: set[str] = set()
+    for slot in slots:
+        for resolved_adapter in slot.adapters:
+            aid = resolved_adapter.adapter.id
+            if aid in seen:
+                continue
+            seen.add(aid)
+            if aid not in loaded_centroids:
+                missing.append(aid)
+    return tuple(missing)
 
 
 def _resolve_slot_style_target(
@@ -254,6 +272,11 @@ def run_benchmark(
         else config
     )
     slots = resolve_benchmark_slots(effective_config, registry)
+    resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+    if centroids is not None:
+        for aid, vec in centroids.items():
+            resolved_centroids[aid] = tuple(float(x) for x in vec)
+    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
     cells = tuple(
         event.cell
         for event in run_benchmark_stream(
@@ -262,7 +285,7 @@ def run_benchmark(
             adapter,
             scorer,
             max_prompts=max_prompts,
-            centroids=centroids,
+            centroids=resolved_centroids,
             centroid_base_dir=centroid_base_dir,
         )
     )
@@ -277,23 +300,8 @@ def run_benchmark(
         execution_mode=execution_mode,
         scorer_model=scorer_model,
         created_at=timestamp,
+        missing_centroid_adapters=missing_centroids,
     )
-
-
-def _allocate_unique_benchmark_run_id(
-    runs_dir: Path,
-    *,
-    created_dt: datetime,
-    slug: str,
-) -> str:
-    base_id = generate_run_id("benchmark", created_at=created_dt, slug=slug)
-    if not (runs_dir / base_id).exists():
-        return base_id
-    for suffix in range(2, 1000):
-        candidate = f"{base_id}-{suffix}"
-        if not (runs_dir / candidate).exists():
-            return candidate
-    raise EvaluationError(f"Could not allocate a unique Benchmark run_id in {runs_dir}")
 
 
 def _cell_image_relpath(cell: BenchmarkCellResult) -> str:
@@ -397,6 +405,12 @@ def benchmark_outcome_to_manifest(
                 ("scorer_model", outcome.scorer_model),
                 ("prompts_count", str(len(cfg.prompts))),
                 ("slots_count", str(len(outcome.slots))),
+                (
+                    "missing_centroid_adapters",
+                    ",".join(outcome.missing_centroid_adapters)
+                    if outcome.missing_centroid_adapters
+                    else "none",
+                ),
             ),
         ),
         slots=tuple(slot_outputs),
@@ -429,9 +443,10 @@ def save_benchmark_outcome(
         except ValueError:
             created_dt = datetime.now(UTC)
 
-    resolved_run_id = run_id or _allocate_unique_benchmark_run_id(
+    resolved_run_id = run_id or allocate_unique_run_id(
         runs_path,
-        created_dt=created_dt,
+        "benchmark",
+        created_at=created_dt,
         slug=outcome.config.name,
     )
     manifest = benchmark_outcome_to_manifest(

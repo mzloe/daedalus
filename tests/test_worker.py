@@ -515,3 +515,5 @@ def test_colab_worker_notebook_is_valid_nbformat_4() -> None:
     assert '"tunnel"' in joined_source and '"--url"' in joined_source
     assert "trycloudflare.com" in joined_source
     assert ".[gpu]" in joined_source
+    assert "threading.Thread" in joined_source
+    assert "daemon=True" in joined_source

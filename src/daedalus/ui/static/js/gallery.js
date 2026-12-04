@@ -164,6 +164,7 @@ export function closeRunInspector() {
 
 function renderRunInspector(detail) {
   const headerBlock = document.getElementById("inspector-header-block");
+  const reloadBtn = document.getElementById("gallery-reload-btn");
   const slotGrid = document.getElementById("run-slot-grid");
   const stripsSection = document.getElementById("run-strips-section");
   const stripsRoot = document.getElementById("run-strips");
@@ -178,6 +179,9 @@ function renderRunInspector(detail) {
   const manifestPre = document.getElementById("run-manifest-pre");
 
   const p = detail.parameters;
+  if (reloadBtn) {
+    reloadBtn.hidden = detail.kind === "ddpm";
+  }
   const originLabel = detail.origin === "showcase" ? "Showcase" : "Local";
   const originClass = detail.origin === "showcase" ? "badge-showcase" : "badge-local";
 
@@ -476,7 +480,7 @@ export function bindGalleryEvents() {
   document.getElementById("inspector-back-btn")?.addEventListener("click", closeRunInspector);
 
   document.getElementById("gallery-reload-btn")?.addEventListener("click", () => {
-    if (!state.selectedRun) return;
+    if (!state.selectedRun || state.selectedRun.kind === "ddpm") return;
     reloadRunIntoCompare(state.selectedRun);
     onNavigateToCompare();
     showToast(`Reloaded "${state.selectedRun.title}" into Compare.`);

@@ -647,3 +647,33 @@ def test_api_compare_plan_stream_run_blind_reveal_and_local_cpu_notice(tmp_path:
     assert "--mock" in detail
     assert "Worker" in detail
 
+    # 3. Strict HTTP boundary narrowing in /api/compare/plan & /run rejects invalid types with 400
+    for bad_field in (
+        {"seed": True},
+        {"seed": -5},
+        {"steps": "25"},
+        {"steps": 0},
+        {"guidance_scale": True},
+        {"guidance_scale": 99.0},
+        {"resolution": 512},
+        {"blind_seed": False},
+        {"capture_strip": "yes"},
+    ):
+        resp = client.post("/api/compare/plan", json={**payload, **bad_field})
+        assert resp.status_code == 400, f"Expected 400 for {bad_field}, got {resp.status_code}"
+
+    # 4. --mode gpu without CUDA/[gpu] returns clear 503 and reports execution_available=False
+    gpu_client, _ = _make_studio_client(tmp_path / "gpu_mode", mode="gpu")
+    gpu_plan = gpu_client.post("/api/compare/plan", json=payload).json()
+    assert gpu_plan["mode"] == "gpu"
+    assert gpu_plan["execution_available"] is False
+    assert gpu_plan["unavailable_reason"]
+    gpu_run = gpu_client.post("/api/compare/run", json=payload)
+    assert gpu_run.status_code == 503
+
+
+def test_remote_worker_adapter_alias_exported() -> None:
+    from daedalus.inference import RemoteColabAdapter, RemoteWorkerAdapter
+
+    assert RemoteWorkerAdapter is RemoteColabAdapter
+

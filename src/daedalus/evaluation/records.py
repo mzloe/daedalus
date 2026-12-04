@@ -120,6 +120,7 @@ class BenchmarkRunOutcome:
     execution_mode: str = "mock"
     scorer_model: str = "mock-clip-ViT-B-32"
     created_at: str = ""
+    missing_centroid_adapters: tuple[str, ...] = ()
 
 
 @runtime_checkable

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -184,6 +185,18 @@ class MockClipScorer:
         )
 
 
+def probe_openclip_availability() -> tuple[bool, str | None]:
+    """Check whether `[gpu]` OpenCLIP dependency is installed locally."""
+    if importlib.util.find_spec("open_clip") is None:
+        return (
+            False,
+            "Local GPU CLIP scoring requires `[gpu]` package 'open-clip-torch'. "
+            "Install with `uv sync --extra gpu`, attach a remote GPU Worker in Worker Pool, "
+            "or launch with 'daedalus ui --mock'.",
+        )
+    return True, None
+
+
 class OpenClipScorer:
     """Lazy `[gpu]` OpenCLIP scorer computing real L2-normalized CLIP cosine similarities."""
 
@@ -328,6 +341,10 @@ class RemoteWorkerClipScorer:
     @property
     def pool_state(self) -> WorkerPoolState:
         return self._pool_state
+
+    def set_pool_state(self, new_state: WorkerPoolState) -> None:
+        """Synchronize the scorer's pool snapshot from a shared coordinator or peer adapter."""
+        self._pool_state = new_state
 
     @property
     def model_name(self) -> str:
@@ -542,7 +559,7 @@ class RemoteWorkerClipScorer:
         if next_endpoint is not None and self._on_failover is not None:
             self._on_failover(
                 WorkerFailoverEvent(
-                    slot_index=-1,
+                    slot_index=None,
                     from_worker_id=endpoint.worker_id,
                     from_worker_label=endpoint.label,
                     to_worker_id=next_endpoint.worker_id,

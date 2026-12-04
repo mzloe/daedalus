@@ -148,7 +148,7 @@ def resolve_live_worker_status(
             label="Workers Offline",
             detail=(
                 f"{total} remote Worker(s) configured, 0 healthy — "
-                "re-test or attach a fresh Colab tunnel URL."
+                "re-test or attach a fresh Remote Worker URL."
             ),
             active_workers=0,
         )
@@ -157,7 +157,10 @@ def resolve_live_worker_status(
         return WorkerPoolStatus(
             kind="local_cpu",
             label="Local CPU",
-            detail="No remote GPU Worker attached yet — open Worker Pool to add a Colab URL.",
+            detail=(
+                "No remote GPU Worker attached yet — "
+                "open Worker Pool to add a Remote Worker URL."
+            ),
             active_workers=0,
         )
     return resolve_worker_status(mode)

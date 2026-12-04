@@ -570,3 +570,62 @@ def test_stage1_colab_notebook_is_valid_nbformat4() -> None:
     joined_sources = "\n".join("".join(cell.get("source", [])) for cell in data["cells"])
     assert "daedalus ddpm train" in joined_sources
     assert "ddpm_{DATASET}.yaml" in joined_sources
+    assert "CHECKPOINT_DIR" in joined_sources
+    assert 'Path("checkpoints/ddpm_pixel_sprites")' not in joined_sources
+
+
+def test_cross_dataset_ddpm_comparison_title_lists_all_datasets(tmp_path: Path) -> None:
+    from daedalus.ddpm import (
+        ScratchCheckpointMeta,
+        compare_checkpoints_and_save_run,
+        save_scratch_checkpoint,
+    )
+
+    fashion_ckpt = tmp_path / "fashion_e1.pt"
+    sprites_ckpt = tmp_path / "sprites_e1.pt"
+
+    m1 = DdpmUNet(in_channels=1, base_channels=8)
+    save_scratch_checkpoint(
+        fashion_ckpt,
+        model=m1,
+        meta=ScratchCheckpointMeta(
+            name="Fashion E1",
+            dataset="fashion_mnist",
+            epoch=1,
+            in_channels=1,
+            image_size=16,
+            noise_schedule="cosine",
+            timesteps=20,
+            base_channels=8,
+            loss=0.1,
+        ),
+    )
+    m2 = DdpmUNet(in_channels=3, base_channels=8)
+    save_scratch_checkpoint(
+        sprites_ckpt,
+        model=m2,
+        meta=ScratchCheckpointMeta(
+            name="Sprites E1",
+            dataset="pixel_sprites",
+            epoch=1,
+            in_channels=3,
+            image_size=16,
+            noise_schedule="cosine",
+            timesteps=20,
+            base_channels=8,
+            loss=0.1,
+        ),
+    )
+
+    record, _ = compare_checkpoints_and_save_run(
+        [
+            ("fashion-e1", "Fashion E1", fashion_ckpt),
+            ("sprites-e1", "Sprites E1", sprites_ckpt),
+        ],
+        runs_dir=tmp_path / "runs",
+        ddim_steps=4,
+        seed=7,
+        grid_size="1x1",
+        capture_strip=False,
+    )
+    assert record.manifest.title == "Scratch DDPM Fashion-MNIST + Pixel Sprites (E1 vs E1)"

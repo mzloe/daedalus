@@ -559,3 +559,98 @@ def test_colab_stage2_notebooks_are_valid_thin_cli_launchers() -> None:
         assert "daedalus lora centroid" in joined_source
         assert "git clone" in joined_source
         assert ".[gpu]" in joined_source
+        assert ".json" in joined_source
+
+
+def test_cast_trainable_params_to_fp32_promotes_only_trainable_weights() -> None:
+    import torch
+
+    from daedalus.lora import cast_trainable_params_to_fp32
+
+    class _ToyPeftNet(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = torch.nn.Linear(4, 4, bias=False).to(torch.float16)
+            self.base.requires_grad_(False)
+            self.lora_a = torch.nn.Linear(4, 2, bias=False).to(torch.float16)
+            self.lora_b = torch.nn.Linear(2, 4, bias=False).to(torch.float16)
+
+    net = _ToyPeftNet()
+    trainable = cast_trainable_params_to_fp32(net)
+    assert len(trainable) == 2
+    assert all(p.dtype == torch.float32 for p in trainable)
+    assert net.base.weight.dtype == torch.float16
+
+
+def test_build_style_centroid_from_hf_dataset_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from daedalus.lora import load_hf_reference_images
+
+    fake_rows: list[dict[str, object]] = [
+        {"image": Image.new("RGB", (32, 32), (20 * i, 80, 200 - 10 * i))}
+        for i in range(10)
+    ]
+
+    def _loader(dataset_id: str, split: str) -> list[dict[str, object]]:
+        assert dataset_id == "lambdalabs/pokemon-blip-captions"
+        assert split == "train"
+        return fake_rows
+
+    refs = load_hf_reference_images(
+        "lambdalabs/pokemon-blip-captions",
+        sample_count=4,
+        dataset_loader=_loader,
+    )
+    assert len(refs) == 4
+    assert refs[0][0] == "lambdalabs/pokemon-blip-captions:train[0]"
+    assert refs[-1][0] == "lambdalabs/pokemon-blip-captions:train[9]"
+
+    centroid = build_style_centroid(
+        dataset_id="lambdalabs/pokemon-blip-captions",
+        sample_count=4,
+        dataset_loader=_loader,
+        mock=True,
+        mock_dim=64,
+    )
+    assert centroid.sample_count == 4
+    assert centroid.embedding_dim == 64
+    assert centroid.norm == pytest.approx(1.0, abs=1e-6)
+
+    # CLI --dataset-id path with mocked datasets.load_dataset
+    fake_datasets_mod = SimpleNamespace(
+        load_dataset=lambda ds_id, split="train": fake_rows
+    )
+    monkeypatch.setattr(
+        "daedalus.lora.centroid.importlib.import_module",
+        lambda name: fake_datasets_mod if name == "datasets" else __import__(name),
+    )
+    out_path = tmp_path / "pokemon_clip_centroid.json"
+    rc = cli_main(
+        [
+            "lora",
+            "centroid",
+            "--dataset-id",
+            "lambdalabs/pokemon-blip-captions",
+            "--output",
+            str(out_path),
+            "--sample-count",
+            "4",
+            "--mock",
+            "--dim",
+            "64",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert out_path.is_file()
+    loaded = load_centroid(out_path)
+    assert loaded.sample_count == 4
+    assert loaded.vector == pytest.approx(centroid.vector, abs=1e-6)

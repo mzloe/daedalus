@@ -378,7 +378,7 @@ def _parse_style_adapter(
     base_model_id = _req_str(mapping, "base_model_id", path, issues)
     trigger_word = _opt_str(mapping, "trigger_word", path, issues)
     default_strength = _opt_float(
-        mapping, "default_strength", path, issues, default=0.8, minimum=0.0, maximum=2.0
+        mapping, "default_strength", path, issues, default=0.8, minimum=0.0, maximum=1.0
     )
     centroid_path = _opt_str(mapping, "centroid_path", path, issues)
     description = _opt_text(mapping, "description", path, issues, default="")
@@ -987,7 +987,7 @@ def _parse_benchmark_adapter_ref(
     if mapping is None:
         return None
     adapter_id = _req_str(mapping, "adapter_id", path, issues)
-    strength = _req_float(mapping, "strength", path, issues, minimum=0.0, maximum=2.0)
+    strength = _req_float(mapping, "strength", path, issues, minimum=0.0, maximum=1.0)
     if adapter_id is None or strength is None:
         return None
     return BenchmarkAdapterRef(adapter_id=adapter_id, strength=strength)

@@ -9,6 +9,7 @@ are imported lazily only when instantiating a real CUDA pipeline.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -187,6 +188,37 @@ def config_from_base_model(
         device=device,
         use_fp16=use_fp16,
     )
+
+
+def probe_cuda_sdxl_availability() -> tuple[bool, str | None]:
+    """Check whether `[gpu]` SDXL dependencies and a CUDA device are available locally."""
+    missing = [
+        package_label
+        for module_name, package_label in _REQUIRED_GPU_PACKAGES
+        if importlib.util.find_spec(module_name) is None
+    ]
+    if missing:
+        joined = ", ".join(missing)
+        return (
+            False,
+            f"Local GPU SDXL inference requires `[gpu]` packages ({joined}). "
+            "Install with `uv sync --extra gpu` on a CUDA machine, attach a Worker in "
+            "Worker Pool, or launch with 'daedalus ui --mock'.",
+        )
+    try:
+        torch_mod = importlib.import_module("torch")
+        if not torch_mod.cuda.is_available():
+            return (
+                False,
+                "CUDA GPU is not available on this machine for local SDXL inference. "
+                "Attach a remote GPU Worker in Worker Pool or launch with 'daedalus ui --mock'.",
+            )
+    except Exception as exc:
+        return (
+            False,
+            f"Cannot initialize CUDA runtime for local SDXL inference: {exc}",
+        )
+    return True, None
 
 
 def _import_gpu_runtime() -> dict[str, Any]:

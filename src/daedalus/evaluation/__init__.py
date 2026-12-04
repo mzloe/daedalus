@@ -2,6 +2,7 @@
 
 from daedalus.evaluation.engine import (
     benchmark_outcome_to_manifest,
+    find_missing_suite_centroids,
     load_suite_centroids,
     run_benchmark,
     run_benchmark_stream,
@@ -30,6 +31,7 @@ from daedalus.evaluation.scorers import (
     MockClipScorer,
     OpenClipScorer,
     RemoteWorkerClipScorer,
+    probe_openclip_availability,
 )
 from daedalus.evaluation.worker_routes import (
     create_score_router,
@@ -58,10 +60,12 @@ __all__ = [
     "combine_weighted_centroids",
     "cosine_similarity",
     "create_score_router",
+    "find_missing_suite_centroids",
     "format_benchmark_ranking_table",
     "load_suite_centroids",
     "parse_score_request_payload",
     "parse_score_result_payload",
+    "probe_openclip_availability",
     "resolve_benchmark_slots",
     "run_benchmark",
     "run_benchmark_stream",

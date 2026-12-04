@@ -140,10 +140,10 @@ def parse_score_request_payload(
             isinstance(strength, bool)
             or not isinstance(strength, (int, float))
             or not math.isfinite(float(strength))
-            or not (0.0 <= float(strength) <= 2.0)
+            or not (0.0 <= float(strength) <= 1.0)
         ):
             raise EvaluationError(
-                f"adapters[{idx}].strength must be a finite number in [0.0, 2.0]."
+                f"adapters[{idx}].strength must be a finite number in [0.0, 1.0]."
             )
         adapter_ids.append(aid.strip())
         adapter_strengths.append(float(strength))

@@ -133,6 +133,8 @@ export function showToast(message) {
   const toast = document.createElement("div");
   toast.className = "toast";
   toast.textContent = message;
+  toast.title = "Click to dismiss";
+  toast.addEventListener("click", () => toast.remove());
   container.appendChild(toast);
   window.setTimeout(() => {
     toast.style.opacity = "0";
