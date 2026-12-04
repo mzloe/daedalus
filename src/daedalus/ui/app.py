@@ -32,6 +32,7 @@ from daedalus.ui.presenter import (
     serialize_run_summary,
 )
 from daedalus.ui.records import StudioConfig, StudioExtensionSlot
+from daedalus.ui.routers.compare import create_compare_router
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -187,11 +188,17 @@ def create_studio_app(
             )
         return FileResponse(resolved_asset)
 
-    # Mount clean extension hooks for Tickets #5 (ddpm), #6 (compare), #7 (workers), #8 (benchmark)
+    # Mount default routers and clean extension hooks for Tickets #5 (ddpm), #6 (compare),
+    # #7 (workers), #8 (benchmark). Explicit extension_routers take precedence.
+    mounted_routers: dict[StudioExtensionSlot, APIRouter] = {
+        "compare": create_compare_router(config, resolved_registry),
+    }
     if extension_routers:
-        for slot_name, router in extension_routers.items():
-            prefix = STUDIO_EXTENSION_PREFIXES[slot_name]
-            app.include_router(router, prefix=prefix)
+        mounted_routers.update(extension_routers)
+
+    for slot_name, router in mounted_routers.items():
+        prefix = STUDIO_EXTENSION_PREFIXES[slot_name]
+        app.include_router(router, prefix=prefix)
 
     return app
 

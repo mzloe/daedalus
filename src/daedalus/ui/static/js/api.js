@@ -41,3 +41,94 @@ export async function fetchHealth() {
   }
   return res.json();
 }
+
+async function _readErrorDetail(res, fallback) {
+  try {
+    const data = await res.json();
+    if (data && typeof data.detail === "string" && data.detail.trim()) {
+      return data.detail.trim();
+    }
+  } catch {
+    // Fall back to plain text / status
+  }
+  return `${fallback} (${res.status})`;
+}
+
+/**
+ * Execute a live N-way Comparison and stream NDJSON per-Slot progress events.
+ */
+export async function streamComparisonRun(payload, { onEvent, signal } = {}) {
+  const res = await fetch("/api/compare/run", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/x-ndjson",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Comparison request failed");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+
+  if (!res.body) {
+    const text = await res.text();
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (onEvent) onEvent(JSON.parse(trimmed));
+    }
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIdx = buffer.indexOf("\n");
+    while (newlineIdx !== -1) {
+      const line = buffer.slice(0, newlineIdx).trim();
+      buffer = buffer.slice(newlineIdx + 1);
+      if (line && onEvent) {
+        onEvent(JSON.parse(line));
+      }
+      newlineIdx = buffer.indexOf("\n");
+    }
+  }
+
+  const trailing = buffer.trim();
+  if (trailing && onEvent) {
+    onEvent(JSON.parse(trailing));
+  }
+}
+
+/**
+ * Persist a Blind Mode winner vote, Tie, or Reveal action to manifest.json on disk.
+ */
+export async function updateComparisonBlind(runId, payload) {
+  const res = await fetch(`/api/compare/${encodeURIComponent(runId)}/blind`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Failed to update Blind Mode state");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}

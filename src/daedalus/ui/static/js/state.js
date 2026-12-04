@@ -42,6 +42,7 @@ export const state = {
     blind_mode: false,
   },
   compareSession: null, // null -> clean hero state; object -> docked arena state
+  compareRunning: false,
 
   // Runs Gallery state
   allRuns: [],
@@ -84,6 +85,10 @@ export function formatShortTimestamp(isoString) {
 export function showToast(message) {
   const container = document.getElementById("toast-container");
   if (!container) return;
+  // Keep at most 1 toast visible so rapid updates never stack over content.
+  while (container.children.length >= 1) {
+    container.firstElementChild?.remove();
+  }
   const toast = document.createElement("div");
   toast.className = "toast";
   toast.textContent = message;
@@ -92,5 +97,5 @@ export function showToast(message) {
     toast.style.opacity = "0";
     toast.style.transition = "opacity 180ms ease";
     window.setTimeout(() => toast.remove(), 200);
-  }, 3200);
+  }, 2600);
 }

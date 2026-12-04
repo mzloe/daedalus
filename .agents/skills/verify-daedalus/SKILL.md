@@ -52,13 +52,18 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py doctor \
 Drive the Studio UI via Playwright against system `/usr/bin/chromium` (`executable_path="/usr/bin/chromium"`), targeting stable HTML IDs (ADR-0004):
 
 ```bash
+# Gallery, Shell, Inspector, Reload & Disk Refresh:
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery \
+  --state-dir "$VERIFY_DIR"
+
+# Live N-way Compare (3-Slot blend, denoising strips, Blind Mode vote/reveal & persistence; requires --mode mock):
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-compare \
   --state-dir "$VERIFY_DIR"
 ```
 
 Key stable handles:
 - Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-comparison`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-modal`, `#workspace-header`, `#workspace-canvas`
-- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#slot-editor-popover`, `#compare-feed`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
+- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#slot-editor-popover`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
 - Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
 
 ## Evidence
@@ -82,7 +87,7 @@ Confirm after cleanup that `$VERIFY_DIR/proof/report.json` and all `.png` screen
 
 ## Helpers
 
-- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-gallery`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
+- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-gallery`, `drive-compare`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
 
 ## Feature Map
 
