@@ -303,7 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ui
     ui_parser = subparsers.add_parser(
         "ui",
-        help="Launch the local dark-slate Gradio studio workbench.",
+        help="Launch the local Daedalus Studio web workbench.",
     )
     ui_parser.add_argument(
         "--mode",

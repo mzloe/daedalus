@@ -1,19 +1,18 @@
 # Runs Gallery
 
-Runs Gallery lets a user browse persisted local and committed showcase Runs completely offline, filter by source/kind/search, inspect output images, denoising strips, CLIP Benchmark tables, and manifest metadata, refresh new runs from disk, and reload any Run's parameters into active Studio state and Compare controls.
+Runs Gallery lets a user browse persisted local and committed showcase Runs completely offline in a visual thumbnail grid, filter by origin/kind/search, inspect full-bleed Slot outputs with Lightbox zoom, wide non-clipped denoising strips, CLIP Benchmark tables, and collapsed Manifest JSON, refresh new runs from disk, and reload any Run into Compare.
 
 ## Sub-features
 
-- `gallery-list-newest` lists local and showcase Runs unified in newest-first order with live count status.
-- `gallery-filter-origin` filters Runs between `All`, `Local`, and `Showcase`.
-- `gallery-filter-kind` filters Runs between `All`, `Comparison`, `Benchmark`, and `DDPM`.
-- `gallery-preview-assets` previews Slot PNG images, optional denoising strips, Benchmark score tables, and collapsed Manifest JSON.
-- `gallery-reload-params` copies the selected Run's prompt, negative prompt, seed, steps, CFG scale, resolution, and strip toggle into visible reloaded-parameter feedback, Studio state, and Compare controls.
-- `gallery-disk-refresh` discovers newly persisted Runs on disk when clicking `Refresh Runs`.
+- `gallery-visual-grid` lists local and showcase Runs newest-first in `#gallery-grid` with diptych/single thumbnails, origin/kind badges, prompt excerpts, and live count status (`#gallery-count-status`).
+- `gallery-filters` filters Runs via `#gallery-origin-filter` (`All | Local | Showcase`), `#gallery-kind-filter` (`All | Comparison | Benchmark | DDPM`), and `#gallery-search`.
+- `gallery-run-inspector` displays full Run parameters, side-by-side Slot output cards (`#run-slot-grid`), click-to-zoom `#lightbox-modal`, wide non-clipped denoising progression strips (`#run-strips`), CLIP Benchmark bars & tables (`#run-benchmark-section`), and collapsed Manifest JSON (`#run-manifest-details`).
+- `gallery-reload-into-compare` copies the inspected Run's prompt, negative prompt, seed, steps, CFG scale, resolution, strip toggle, and Slots into Compare and switches directly to the docked Compare Arena (`#gallery-reload-btn`).
+- `gallery-disk-refresh` discovers newly persisted Runs on disk when clicking `#gallery-refresh-btn`, updating both `#gallery-grid` and `#sidebar-recent-runs`.
 
 ## How to get to it (user POV)
 
-- Launch `daedalus ui` and click the `Runs Gallery` tab in the top studio tab bar.
+- Click `Runs Gallery` (`#nav-gallery`) in the left sidebar, or click any entry in `Recent Runs` (`#sidebar-recent-runs`) to jump straight to its Run Inspector.
 
 ## Driving it with verify_daedalus.py
 
@@ -22,15 +21,14 @@ Preconditions:
 - Daedalus Studio is launched with `--seed` and `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` reports `healthy: true` with 3 seeded Runs (2 local, 1 showcase).
 
 - **Run full gallery journey.** Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery --state-dir "$VERIFY_DIR"`. Exit code is `0` and `$VERIFY_DIR/proof/report.json` reports `"passed": true` with zero `console_errors` and zero `page_errors`.
-- **Confirm newest-first initial load.** Harness clicks ARIA tab `"Runs Gallery"`. `#gallery-canvas-header` displays `Scratch DDPM Epoch 15 vs Epoch 50` (newest timestamp), `#gallery-count-status` shows 3 Runs, and all `#gallery-slot-images img` report `naturalWidth > 0`. Captured in `02_runs_gallery_initial.png`.
-- **Filter Showcase + inspect denoising strips.** Harness selects `Showcase` in `#gallery-filter-origin`. `#gallery-canvas-header` updates to `Flame Fox: Base vs Pokemon Adapter` with `Showcase` and `Blind Revealed` badges, and `#gallery-denoising-strips img` loads non-zero width images. Captured in `03_runs_gallery_showcase_strip.png`.
-- **Reload Parameters.** Harness clicks `#gallery-reload-params-btn`. `#gallery-reloaded-panel [data-reloaded-run-id]` displays `20261203_140000_comparison_flame-fox` and the reloaded prompt/seed/steps/CFG/resolution. Captured in `04_runs_gallery_reloaded_params.png`.
-- **Confirm Compare controls synced.** Harness clicks ARIA tab `"Compare"` and expands `#compare-advanced-accordion`. `#compare-prompt textarea` holds the reloaded fox prompt and `#compare-seed input` equals `2026`. Captured in `05_compare_with_reloaded_params.png`.
-- **Inspect Benchmark scores.** Harness returns to `Runs Gallery`, sets Origin to `All` and Kind to `Benchmark`. `#gallery-benchmark-summary-table` becomes visible and displays `0.3211` and `0.4348`. Captured in `06_runs_gallery_benchmark_scores.png`.
-- **Verify live disk refresh.** Harness writes a 4th Run directly via `save_run()` into `$VERIFY_DIR/runs`, resets Kind to `All`, and clicks `#gallery-refresh-btn`. `#gallery-canvas-header` updates to `Live Disk Refresh Verification` and disk checks confirm `manifest.json`, PNGs, and `benchmark/scores.csv` exist. Captured in `07_runs_gallery_after_disk_refresh.png`.
+- **Confirm newest-first visual grid.** Captured in `04_runs_gallery_grid.png`.
+- **Filter Showcase + inspect strips + Lightbox.** Captured in `05_run_inspector_showcase_strips.png` and `06_run_inspector_lightbox.png`.
+- **Reload into Compare.** Captured in `07_compare_reloaded_arena.png`.
+- **Inspect Benchmark CLIP scores.** Captured in `08_run_inspector_benchmark_scores.png`.
+- **Verify live disk refresh.** Writes a 4th Run directly via `save_run()`, clicks `#gallery-refresh-btn`, confirms 4 Runs appear in `#gallery-grid` and `#sidebar-recent-runs`, and verifies disk artifacts (`manifest.json`, PNGs, `benchmark/scores.csv`). Captured in `09_runs_gallery_after_disk_refresh.png`.
 
 ## Gotchas
 
-- Gradio 6 requires `allowed_paths` to include the resolved `--runs-dir` and `--showcase-dir` or gallery images will fail to serve from `/tmp/...`. `launch_studio` configures both automatically.
+- `/api/runs/{run_id}/assets/{asset_path:path}` resolves assets exclusively through `resolve_run_asset`, rejecting path traversal attempts with HTTP `400`.
 - `runs/showcase` is nested inside `runs/` by default; `list_runs` excludes the resolved showcase directory when scanning local runs so showcase entries are never double-counted.
-- Always visually inspect every screenshot in `$VERIFY_DIR/proof/` after the automated run passes; DOM checks do not catch clipped labels or low contrast.
+- Always visually inspect every screenshot in `$VERIFY_DIR/proof/` after the automated run passes; DOM checks do not catch subtle typography, alignment, or contrast issues.

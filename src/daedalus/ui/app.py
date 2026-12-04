@@ -1,87 +1,207 @@
-"""Top-level Daedalus Studio Gradio Blocks assembler and launcher."""
+"""Thin FastAPI application factory and launcher for Daedalus Studio."""
 
 from __future__ import annotations
 
-import gradio as gr
+import inspect
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal, cast
 
+import uvicorn
+from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from daedalus import __version__
 from daedalus.registry import Registry, load_registry
-from daedalus.runs import list_runs
-from daedalus.ui.records import StudioConfig
-from daedalus.ui.tabs import (
-    build_benchmark_tab,
-    build_compare_tab,
-    build_runs_gallery_tab,
-    build_scratch_ddpm_tab,
-    build_studio_header,
+from daedalus.runs import (
+    RunOrigin,
+    RunPersistenceError,
+    filter_runs,
+    list_runs,
+    resolve_run_asset,
+    validate_run_id,
 )
-from daedalus.ui.theme import FORCE_DARK_JS, STUDIO_CSS, build_studio_theme
+from daedalus.ui.presenter import (
+    build_bootstrap_payload,
+    build_health_payload,
+    find_run_by_id,
+    normalize_kind_filter,
+    normalize_origin_filter,
+    serialize_run_detail,
+    serialize_run_summary,
+)
+from daedalus.ui.records import StudioConfig, StudioExtensionSlot
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+STUDIO_EXTENSION_PREFIXES: dict[StudioExtensionSlot, str] = {
+    "ddpm": "/api/ddpm",
+    "compare": "/api/compare",
+    "workers": "/api/workers",
+    "benchmark": "/api/benchmark",
+}
 
 
-def build_studio_app(config: StudioConfig, registry: Registry) -> gr.Blocks:
-    """Assemble the Daedalus dark-slate Studio Gradio Blocks application."""
-    initial_runs = list_runs(runs_dir=config.runs_dir, showcase_dir=config.showcase_dir)
-    showcase_count = sum(1 for r in initial_runs if r.origin == "showcase")
+def _build_fastapi_instance() -> FastAPI:
+    kwargs: dict[str, Any] = {
+        "title": "Daedalus Studio",
+        "version": __version__,
+    }
+    init_params = inspect.signature(FastAPI.__init__).parameters
+    if "telemetry" in init_params:
+        kwargs["telemetry"] = {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "operation_spans": False,
+        }
+    return FastAPI(**kwargs)
 
-    with gr.Blocks(
-        title="Daedalus Studio",
-        fill_width=True,
-        analytics_enabled=False,
-    ) as demo:
-        reloaded_params_state = gr.State(value=None)
 
-        build_studio_header(
+def _validate_origin_param(origin: str | None) -> RunOrigin | None:
+    if origin is None or not origin.strip():
+        return None
+    cleaned = origin.strip().lower()
+    if cleaned not in {"local", "showcase"}:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid origin '{origin}': expected 'local' or 'showcase'.",
+        )
+    return cast(Literal["local", "showcase"], cleaned)
+
+
+def create_studio_app(
+    config: StudioConfig,
+    registry: Registry | None = None,
+    *,
+    extension_routers: Mapping[StudioExtensionSlot, APIRouter] | None = None,
+) -> FastAPI:
+    """Create the thin FastAPI application serving Daedalus Studio UI and Run APIs."""
+    resolved_registry = (
+        registry if registry is not None else load_registry(config.registry_path)
+    )
+    app = _build_fastapi_instance()
+    app.state.studio_config = config
+    app.state.registry = resolved_registry
+    app.state.extension_prefixes = dict(STUDIO_EXTENSION_PREFIXES)
+
+    def _load_current_runs() -> tuple[Any, ...]:
+        return list_runs(runs_dir=config.runs_dir, showcase_dir=config.showcase_dir)
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="studio-static")
+
+    @app.get("/", include_in_schema=False)
+    def serve_index() -> FileResponse:
+        index_path = STATIC_DIR / "index.html"
+        if not index_path.is_file():
+            raise HTTPException(status_code=500, detail="Studio index.html asset missing.")
+        return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, object]:
+        runs = _load_current_runs()
+        return build_health_payload(config, version=__version__, runs_count=len(runs))
+
+    @app.get("/api/bootstrap")
+    def api_bootstrap() -> dict[str, object]:
+        runs = _load_current_runs()
+        return build_bootstrap_payload(
             config,
-            registry,
-            runs_count=len(initial_runs),
-            showcase_count=showcase_count,
+            resolved_registry,
+            runs,
+            version=__version__,
         )
 
-        with gr.Tabs(elem_id="studio-tabs", selected="compare"):
-            with gr.Tab("Compare", id="compare", elem_id="tab-compare"):
-                compare_controls = build_compare_tab(config, registry)
+    @app.get("/api/runs")
+    def api_list_runs(
+        origin: str = Query(default=""),
+        kind: str = Query(default=""),
+        search: str = Query(default=""),
+    ) -> dict[str, object]:
+        try:
+            origin_filter = normalize_origin_filter(origin)
+            kind_filter = normalize_kind_filter(kind)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            with gr.Tab("Benchmark", id="benchmark", elem_id="tab-benchmark"):
-                build_benchmark_tab(config)
+        all_runs = _load_current_runs()
+        filtered = filter_runs(
+            all_runs,
+            origin=origin_filter,
+            kind=kind_filter,
+            query=search,
+        )
+        return {
+            "runs": [serialize_run_summary(rec) for rec in filtered],
+            "total_count": len(all_runs),
+            "filtered_count": len(filtered),
+            "local_count": sum(1 for r in all_runs if r.origin == "local"),
+            "showcase_count": sum(1 for r in all_runs if r.origin == "showcase"),
+        }
 
-            with gr.Tab("Scratch DDPM", id="scratch-ddpm", elem_id="tab-scratch-ddpm"):
-                build_scratch_ddpm_tab(registry)
+    @app.get("/api/runs/{run_id}")
+    def api_get_run(
+        run_id: str,
+        origin: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        try:
+            safe_run_id = validate_run_id(run_id)
+        except RunPersistenceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-            with gr.Tab("Runs Gallery", id="runs-gallery", elem_id="tab-runs-gallery"):
-                build_runs_gallery_tab(
-                    config,
-                    compare_controls=compare_controls,
-                    reloaded_params_state=reloaded_params_state,
-                )
+        origin_filter = _validate_origin_param(origin)
+        runs = _load_current_runs()
+        record = find_run_by_id(runs, safe_run_id, origin=origin_filter)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Run '{safe_run_id}' not found.")
+        return serialize_run_detail(record)
 
-    assert isinstance(demo, gr.Blocks)
-    return demo
+    @app.get("/api/runs/{run_id}/assets/{asset_path:path}")
+    def api_get_run_asset(
+        run_id: str,
+        asset_path: str,
+        origin: str | None = Query(default=None),
+    ) -> FileResponse:
+        try:
+            safe_run_id = validate_run_id(run_id)
+        except RunPersistenceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        origin_filter = _validate_origin_param(origin)
+        runs = _load_current_runs()
+        record = find_run_by_id(runs, safe_run_id, origin=origin_filter)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Run '{safe_run_id}' not found.")
+
+        try:
+            resolved_asset = resolve_run_asset(record, asset_path)
+        except RunPersistenceError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not resolved_asset.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Asset '{asset_path}' not found in Run '{safe_run_id}'.",
+            )
+        return FileResponse(resolved_asset)
+
+    # Mount clean extension hooks for Tickets #5 (ddpm), #6 (compare), #7 (workers), #8 (benchmark)
+    if extension_routers:
+        for slot_name, router in extension_routers.items():
+            prefix = STUDIO_EXTENSION_PREFIXES[slot_name]
+            app.include_router(router, prefix=prefix)
+
+    return app
 
 
 def launch_studio(config: StudioConfig) -> None:
-    """Validate registry, assemble Daedalus Studio, and start the local Gradio server."""
-    registry = load_registry(config.registry_path)
-    demo = build_studio_app(config, registry)
-
-    allowed_paths = [
-        str(config.runs_dir.resolve()),
-        str(config.showcase_dir.resolve()),
-    ]
-    demo.launch(
-        server_name=config.host,
-        server_port=config.port,
-        theme=build_studio_theme(),
-        css=STUDIO_CSS,
-        js=FORCE_DARK_JS,
-        allowed_paths=allowed_paths,
-        footer_links=[],
-        app_kwargs={
-            "telemetry": {
-                "tracing": False,
-                "metrics": False,
-                "logs": False,
-                "operation_spans": False,
-            }
-        },
-        show_error=True,
-        inbrowser=False,
+    """Validate registry, build the FastAPI Studio app, and start Uvicorn."""
+    app = create_studio_app(config)
+    uvicorn.run(
+        app,
+        host=config.host,
+        port=config.port,
+        log_level="info",
     )

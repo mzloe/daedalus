@@ -1,13 +1,13 @@
-# Studio Shell & Worker Pool Header
+# Studio Shell & Worker Pool
 
-The Studio Shell frames all Daedalus workflows in a dark-slate two-column layout (30% left control rail, 70% right visual canvas) beneath a compact Worker Pool status header, with progressive disclosure keeping technical parameters tucked inside collapsed Advanced Settings accordions.
+The Studio Shell frames all Daedalus workflows as a full-bleed FastAPI web application: a collapsible `252px` deep-obsidian left sidebar (`#sidebar`), a slim `52px` context-aware top bar (`#workspace-header`), and a dominant dark charcoal canvas (`#workspace-canvas`, ~82% of desktop width) with a pinned bottom Worker Pool status button (`#worker-status-btn`) opening `#worker-modal`.
 
 ## Sub-features
 
-- `shell-header-status` displays brand identity, registry/run counts, and the active Worker Pool status pill (`Local CPU`, `Mock`, `Connected`, or `Local GPU`).
-- `shell-two-column-ratio` renders the left control rail (~30% width) side-by-side with the right visual canvas (~70% width) on desktop viewports (`1440x900`).
-- `shell-progressive-disclosure` keeps `Advanced Settings` and `Worker Pool Connection` accordions collapsed on initial load.
-- `shell-tabs` switches cleanly across `Compare`, `Benchmark`, `Scratch DDPM`, and `Runs Gallery`.
+- `shell-sidebar-navigation` switches cleanly across `Compare` (`#nav-compare`), `Benchmark` (`#nav-benchmark`), `Scratch DDPM` (`#nav-ddpm`), and `Runs Gallery` (`#nav-gallery`), with `+ New Comparison` (`#nav-new-comparison`) resetting Compare to hero state and `#sidebar-toggle` collapsing the sidebar.
+- `shell-recent-runs` lists recent local and showcase Runs in `#sidebar-recent-runs`; clicking any entry opens that Run directly inside `#run-inspector`.
+- `shell-worker-modal` displays the live Worker Pool mode dot/label (`Local CPU`, `Mock`, `Connected`, `Local GPU`) in `#worker-status-btn` and opens `#worker-modal` for endpoint inspection.
+- `shell-full-bleed-proportions` holds sidebar width ~252px and visual canvas >= 78% of desktop viewport (`1440x900`).
 
 ## How to get to it (user POV)
 
@@ -19,9 +19,8 @@ Preconditions:
 
 - Daedalus Studio is launched and `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` reports `healthy: true`.
 
-- **Verify header & layout.** Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery --state-dir "$VERIFY_DIR"`. `#studio-header` renders `"Daedalus Studio"` and the active status pill, `#compare-control-rail` and `#compare-visual-canvas` share the same horizontal row (`delta y < 20px`) with rail width ratio between `0.22` and `0.38`, and `#compare-seed` is hidden until `#compare-advanced-accordion` is opened. Captured in `01_studio_compare_initial.png`.
+- **Verify shell geometry & Worker modal.** Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery --state-dir "$VERIFY_DIR"`. Verify `01_compare_hero_initial.png` shows the obsidian sidebar (~252px), slim top header, and dominant center canvas (>= 78% width), and `03_worker_pool_modal.png` shows `#worker-modal` cleanly opened from `#worker-status-btn`.
 
 ## Gotchas
 
-- Headless Chromium defaults to `prefers-color-scheme: light` unless dark mode is enforced; Daedalus forces dark-slate styling via both `FORCE_DARK_JS` and CSS custom properties so visual captures match the real dark-slate experience.
-- Remote Worker Pool HTTP health checks and failover buttons wire into `#header-worker-pool-accordion` in Ticket #7.
+- Remote Worker Pool HTTP registration, bearer-token authentication, and live health polling wire into `/api/workers` and `#worker-modal` in Ticket #7.

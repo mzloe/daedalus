@@ -8,6 +8,7 @@ from typing import Literal
 
 ExecutionMode = Literal["gpu", "remote", "local", "mock"]
 WorkerStatusKind = Literal["local_cpu", "mock", "connected", "local_gpu"]
+StudioExtensionSlot = Literal["ddpm", "compare", "workers", "benchmark"]
 
 
 @dataclass(frozen=True)
@@ -24,12 +25,30 @@ class StudioConfig:
 
 @dataclass(frozen=True)
 class WorkerPoolStatus:
-    """Compact header status indicator for the Worker Pool."""
+    """Compact status indicator for the Worker Pool."""
 
     kind: WorkerStatusKind
     label: str
     detail: str
     active_workers: int = 0
+
+
+@dataclass(frozen=True)
+class SlotAdapterDraft:
+    """Weighted Style Adapter reference inside a UI Comparison Slot draft."""
+
+    adapter_id: str
+    strength: float
+
+
+@dataclass(frozen=True)
+class DefaultSlotSpec:
+    """Default Comparison Slot seeded from the validated Registry."""
+
+    slot_index: int
+    label: str
+    base_model_id: str
+    adapters: tuple[SlotAdapterDraft, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,19 +66,3 @@ class ReloadedRunParams:
     resolution: int
     capture_strip: bool
     slot_labels: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class RunGalleryPreview:
-    """Pure view-model representing a selected Run in the Runs Gallery canvas."""
-
-    header_html: str
-    meta_html: str
-    slot_gallery_items: tuple[tuple[str, str], ...]
-    strip_gallery_items: tuple[tuple[str, str], ...]
-    has_strips: bool
-    benchmark_summary_rows: tuple[tuple[object, ...], ...]
-    benchmark_detail_rows: tuple[tuple[object, ...], ...]
-    has_benchmark: bool
-    details_markdown: str
-    manifest_json: str

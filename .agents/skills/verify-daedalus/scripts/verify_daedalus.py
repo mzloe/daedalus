@@ -393,15 +393,15 @@ def _wait_for_ready(
                 f"Daedalus Studio exited early with code {exit_code}.\nLog output:\n{tail}"
             )
         try:
-            with urllib.request.urlopen(f"{url}/config", timeout=2.0) as resp:
+            with urllib.request.urlopen(f"{url}/api/health", timeout=2.0) as resp:
                 if resp.status == 200:
                     payload = json.loads(resp.read().decode("utf-8"))
                     with urllib.request.urlopen(url, timeout=2.0) as root_resp:
-                        if root_resp.status == 200:
+                        if root_resp.status == 200 and payload.get("status") == "ok":
                             return dict(payload)
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
             last_err = str(exc)
-        time.sleep(0.3)
+        time.sleep(0.25)
     raise RuntimeError(
         f"Daedalus Studio did not become ready at {url} within {timeout_s}s: {last_err}"
     )
@@ -472,9 +472,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
     state_file.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
 
     try:
-        config_data = _wait_for_ready(url, proc=proc, log_path=log_path, timeout_s=args.timeout)
+        health_data = _wait_for_ready(url, proc=proc, log_path=log_path, timeout_s=args.timeout)
     except Exception:
-        # Clean up our failed launch process immediately so no port is leaked.
         with contextlib.suppress(ProcessLookupError):
             os.kill(proc.pid, signal.SIGTERM)
         log_file.close()
@@ -487,7 +486,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
                 "status": "ready",
                 "pid": proc.pid,
                 "url": url,
-                "title": config_data.get("title"),
+                "title": health_data.get("title"),
+                "mode": health_data.get("mode"),
+                "runs_count": health_data.get("runs_count"),
                 "runs_dir": str(runs_dir),
                 "showcase_dir": str(showcase_dir),
                 "proof_dir": str(proof_dir),
@@ -538,10 +539,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        with urllib.request.urlopen(f"{url}/config", timeout=3.0) as resp:
-            cfg = json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(f"{url}/api/health", timeout=3.0) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
             checks["http_status"] = resp.status
-            checks["app_title"] = cfg.get("title")
+            checks["api_status"] = health.get("status")
+            checks["app_title"] = health.get("title")
+            checks["api_runs_count"] = health.get("runs_count")
     except Exception as exc:
         checks["http_error"] = str(exc)
         print(json.dumps({"healthy": False, "checks": checks}, indent=2))
@@ -556,6 +559,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         checks["pid_alive"]
         and checks["chromium_present"]
         and checks.get("http_status") == 200
+        and checks.get("api_status") == "ok"
         and checks.get("app_title") == "Daedalus Studio"
     )
     print(json.dumps({"healthy": healthy, "checks": checks}, indent=2))
@@ -597,135 +601,205 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
         page.on("console", _on_console)
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-        # 1. Load Studio UI & verify top header + 30/70 Compare layout
-        page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        page.locator("#studio-header").wait_for(state="visible", timeout=20000)
-        page.locator("#compare-control-rail").wait_for(state="visible", timeout=15000)
-        page.locator("#compare-visual-canvas").wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(500)
+        # 1. Initial Compare Hero State & Full-Bleed Shell Geometry
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#sidebar").wait_for(state="visible", timeout=15000)
+        page.locator("#composer-box").wait_for(state="visible", timeout=15000)
+        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
+        page.locator("#sidebar-recent-runs .recent-run-item").first.wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(300)
 
-        header_text = page.locator("#studio-header").inner_text()
-        rail_box = page.locator("#compare-control-rail").bounding_box()
-        canvas_box = page.locator("#compare-visual-canvas").bounding_box()
-        assert rail_box is not None and canvas_box is not None
-        rail_ratio = rail_box["width"] / (rail_box["width"] + canvas_box["width"])
-        assertions["header_contains_daedalus"] = "Daedalus Studio" in header_text
-        assertions["compare_two_column_side_by_side"] = abs(rail_box["y"] - canvas_box["y"]) < 20
-        assertions["compare_rail_width_ratio"] = round(rail_ratio, 3)
-        assertions["compare_advanced_collapsed_initially"] = not page.locator(
-            "#compare-seed"
+        sidebar_box = page.locator("#sidebar").bounding_box()
+        canvas_box = page.locator("#workspace-canvas").bounding_box()
+        assert sidebar_box is not None and canvas_box is not None
+        canvas_ratio = canvas_box["width"] / (sidebar_box["width"] + canvas_box["width"])
+
+        assertions["sidebar_width_px"] = round(sidebar_box["width"], 1)
+        assertions["canvas_width_ratio"] = round(canvas_ratio, 3)
+        assertions["initial_slot_pills_count"] = page.locator(
+            "#header-slot-bar .slot-pill"
+        ).count()
+        assertions["recent_runs_count_initial"] = page.locator(
+            "#sidebar-recent-runs .recent-run-item"
+        ).count()
+        assertions["settings_popover_collapsed_initially"] = not page.locator(
+            "#composer-settings-popover"
         ).is_visible()
 
-        shot_1 = proof_dir / "01_studio_compare_initial.png"
-        page.screenshot(path=str(shot_1), full_page=True)
+        shot_1 = proof_dir / "01_compare_hero_initial.png"
+        page.screenshot(path=str(shot_1))
         screenshots.append(str(shot_1))
 
-        # 2. Switch to Runs Gallery tab & verify initial newest run preview
-        page.get_by_role("tab", name="Runs Gallery").click()
-        page.locator("#gallery-canvas-header").wait_for(state="visible", timeout=15000)
-        page.locator("#gallery-slot-images img").first.wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(500)
+        # 2. Blind Mode Toggle + Parameters Popover (progressive disclosure)
+        page.locator("#composer-blind-toggle").click()
+        page.locator("#composer-settings-btn").click()
+        page.locator("#composer-settings-popover").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
 
-        initial_header_text = page.locator("#gallery-canvas-header").inner_text()
-        initial_count_text = page.locator("#gallery-count-status").inner_text()
-        assertions["gallery_initial_run_is_newest"] = (
-            "Scratch DDPM Epoch 15 vs Epoch 50" in initial_header_text
+        blind_hero_pressed = page.locator("#composer-blind-toggle").get_attribute("aria-pressed")
+        blind_pill_pressed = page.locator("#composer-blind-pill").get_attribute("aria-pressed")
+        pop_box = page.locator("#composer-settings-popover").bounding_box()
+        assert pop_box is not None
+        assertions["blind_toggle_synced"] = (
+            blind_hero_pressed == "true" and blind_pill_pressed == "true"
         )
-        assertions["gallery_initial_count_status"] = initial_count_text.strip()
-        assertions["gallery_initial_images_loaded"] = page.evaluate(
+        assertions["settings_popover_in_viewport"] = (
+            pop_box["y"] >= 0 and pop_box["y"] + pop_box["height"] <= 900
+        )
+
+        shot_2 = proof_dir / "02_compare_blind_and_params_popover.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Close settings popover via Escape and turn Blind Mode back off before modal
+        page.keyboard.press("Escape")
+        page.locator("#composer-blind-toggle").click()
+        page.wait_for_timeout(150)
+
+        # 3. Worker Pool Modal from pinned sidebar footer
+        page.locator("#worker-status-btn").click()
+        page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        worker_modal_text = page.locator("#worker-modal").inner_text()
+        assertions["worker_modal_opens_cleanly"] = (
+            "Worker Pool" in worker_modal_text and "Local CPU" in worker_modal_text
+        )
+
+        shot_3 = proof_dir / "03_worker_pool_modal.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+
+        page.locator("#worker-modal-close").click()
+        page.wait_for_timeout(150)
+
+        # 4. Runs Gallery Visual Grid (newest-first)
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-grid .run-card").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(300)
+
+        first_card_title = (
+            page.locator("#gallery-grid .run-card .run-card-title").first.inner_text()
+        )
+        gallery_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["gallery_initial_run_is_newest"] = (
+            "Scratch DDPM Epoch 15 vs Epoch 50" in first_card_title
+        )
+        assertions["gallery_initial_count_status"] = gallery_count_text.strip()
+        assertions["gallery_grid_images_loaded"] = page.evaluate(
             """() => {
-                const imgs = Array.from(document.querySelectorAll('#gallery-slot-images img'));
-                return imgs.length > 0 && imgs.every(i => i.complete && i.naturalWidth > 0);
+                const imgs = Array.from(document.querySelectorAll('#gallery-grid img'));
+                return imgs.length >= 3 && imgs.every(i => i.complete && i.naturalWidth > 0);
             }"""
         )
 
-        shot_2 = proof_dir / "02_runs_gallery_initial.png"
-        page.screenshot(path=str(shot_2), full_page=True)
-        screenshots.append(str(shot_2))
+        shot_4 = proof_dir / "04_runs_gallery_grid.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
 
-        # 3. Filter Origin -> Showcase and confirm showcase run + denoising strips render
-        page.locator("#gallery-filter-origin").get_by_text("Showcase", exact=True).click()
-        page.locator("#gallery-canvas-header").get_by_text(
+        # 5. Filter Origin -> Showcase & open Run Inspector with wide Denoising Strips
+        page.locator("#gallery-origin-filter").get_by_text("Showcase", exact=True).click()
+        page.locator("#gallery-grid .run-card").get_by_text(
             "Flame Fox: Base vs Pokemon Adapter"
-        ).wait_for(state="visible", timeout=15000)
-        page.locator("#gallery-denoising-strips img").first.wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(400)
+        ).wait_for(state="visible", timeout=10000)
+        page.locator("#gallery-grid .run-card").first.click()
+        page.locator("#run-inspector").wait_for(state="visible", timeout=15000)
+        page.locator("#run-strips img").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(350)
 
-        showcase_count_text = page.locator("#gallery-count-status").inner_text()
-        assertions["showcase_filter_count_status"] = showcase_count_text.strip()
-        assertions["showcase_strip_images_loaded"] = page.evaluate(
+        assertions["inspector_slot_images_loaded"] = page.evaluate(
             """() => {
-                const container = document.querySelector('#gallery-denoising-strips');
-                if (!container) return false;
-                const cRect = container.getBoundingClientRect();
-                const imgs = Array.from(container.querySelectorAll('img'));
-                return imgs.length > 0 && imgs.every(i => {
+                const imgs = Array.from(document.querySelectorAll('#run-slot-grid img'));
+                return imgs.length === 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+        assertions["inspector_strips_loaded_unclipped"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#run-strips img'));
+                return imgs.length === 2 && imgs.every(i => {
                     const r = i.getBoundingClientRect();
-                    return i.complete && i.naturalWidth > 0 && r.width > 40 && r.height > 20
-                        && r.top >= cRect.top - 4 && r.bottom <= cRect.bottom + 4;
+                    return i.complete && i.naturalWidth > 0 && r.width > 120 && r.height > 20;
                 });
             }"""
         )
+        assertions["manifest_collapsed_initially"] = not page.locator(
+            "#run-manifest-pre"
+        ).is_visible()
 
-        shot_3 = proof_dir / "03_runs_gallery_showcase_strip.png"
-        page.screenshot(path=str(shot_3), full_page=True)
-        screenshots.append(str(shot_3))
+        shot_5 = proof_dir / "05_run_inspector_showcase_strips.png"
+        page.locator("#run-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        page.screenshot(path=str(shot_5))
+        screenshots.append(str(shot_5))
 
-        # 4. Reload Parameters from Showcase Comparison Run
-        page.locator("#gallery-reload-params-btn").click()
-        page.locator("#gallery-reloaded-panel [data-reloaded-run-id]").wait_for(
-            state="visible", timeout=15000
+        # 6. Lightbox Zoom Modal on Slot Image
+        page.locator("#run-slot-grid .slot-image-trigger").first.scroll_into_view_if_needed()
+        page.locator("#run-slot-grid .slot-image-trigger").first.click()
+        page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        assertions["lightbox_image_loaded"] = page.evaluate(
+            """() => {
+                const img = document.querySelector('#lightbox-img');
+                return Boolean(img && img.complete && img.naturalWidth > 0);
+            }"""
         )
+
+        shot_6 = proof_dir / "06_run_inspector_lightbox.png"
+        page.screenshot(path=str(shot_6))
+        screenshots.append(str(shot_6))
+
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 7. Reload into Compare -> Docked Compare Arena + Synced Composer Parameters
+        page.locator("#gallery-reload-btn").click()
+        page.locator("#view-compare.is-active").wait_for(state="visible", timeout=10000)
+        page.locator("#compare-feed .arena-grid").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
+
+        compare_prompt_val = page.locator("#composer-prompt").input_value()
+        compare_seed_val = page.locator("#param-seed").input_value()
         reloaded_run_id = page.locator(
-            "#gallery-reloaded-panel [data-reloaded-run-id]"
+            "#compare-feed [data-reloaded-run-id]"
         ).get_attribute("data-reloaded-run-id")
-        reloaded_panel_text = page.locator("#gallery-reloaded-panel").inner_text()
         assertions["reloaded_run_id"] = reloaded_run_id
-        assertions["reloaded_panel_contains_prompt"] = (
-            "flame-tailed fox" in reloaded_panel_text.lower()
-        )
-
-        shot_4 = proof_dir / "04_runs_gallery_reloaded_params.png"
-        page.screenshot(path=str(shot_4), full_page=True)
-        screenshots.append(str(shot_4))
-
-        # 5. Switch to Compare tab & verify reloaded parameters populated Compare controls
-        page.get_by_role("tab", name="Compare").click()
-        page.locator("#compare-prompt textarea").wait_for(state="visible", timeout=15000)
-        compare_prompt_val = page.locator("#compare-prompt textarea").input_value()
-        page.locator("#compare-advanced-accordion button").first.click()
-        page.locator("#compare-seed input").wait_for(state="visible", timeout=15000)
-        compare_seed_val = page.locator("#compare-seed input").input_value()
         assertions["compare_prompt_reloaded"] = (
             compare_prompt_val
             == "a mystical flame-tailed fox crouching on a mossy cliff at twilight"
         )
         assertions["compare_seed_reloaded"] = compare_seed_val == "2026"
+        assertions["compare_docked_mode_active"] = not page.locator(
+            "#view-compare"
+        ).evaluate("el => el.classList.contains('is-hero')")
 
-        shot_5 = proof_dir / "05_compare_with_reloaded_params.png"
-        page.screenshot(path=str(shot_5), full_page=True)
-        screenshots.append(str(shot_5))
+        shot_7 = proof_dir / "07_compare_reloaded_arena.png"
+        page.screenshot(path=str(shot_7))
+        screenshots.append(str(shot_7))
 
-        # 6. Return to Runs Gallery, filter Origin -> All, Kind -> Benchmark, inspect CLIP tables
-        page.get_by_role("tab", name="Runs Gallery").click()
-        page.locator("#gallery-filter-origin").get_by_text("All", exact=True).click()
-        page.locator("#gallery-filter-kind").get_by_text("Benchmark", exact=True).click()
-        page.locator("#gallery-canvas-header").get_by_text(
+        # 8. Runs Gallery -> Filter Benchmark -> Inspect CLIP Summary & Per-Prompt Tables
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-origin-filter").get_by_text("All", exact=True).click()
+        page.locator("#gallery-kind-filter").get_by_text("Benchmark", exact=True).click()
+        page.locator("#gallery-grid .run-card").get_by_text(
             "Style Tradeoff CLIP Benchmark"
-        ).wait_for(state="visible", timeout=15000)
-        page.locator("#gallery-benchmark-summary-table").wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(400)
+        ).wait_for(state="visible", timeout=10000)
+        page.locator("#gallery-grid .run-card").first.click()
+        page.locator("#run-benchmark-section").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
 
-        bench_table_text = page.locator("#gallery-benchmark-summary-table").inner_text()
+        bench_table_text = page.locator("#run-benchmark-summary-table").inner_text()
         assertions["benchmark_table_has_scores"] = (
             "0.3211" in bench_table_text and "0.4348" in bench_table_text
         )
 
-        shot_6 = proof_dir / "06_runs_gallery_benchmark_scores.png"
-        page.screenshot(path=str(shot_6), full_page=True)
-        screenshots.append(str(shot_6))
+        shot_8 = proof_dir / "08_run_inspector_benchmark_scores.png"
+        page.locator("#run-benchmark-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        page.screenshot(path=str(shot_8))
+        screenshots.append(str(shot_8))
 
-        # 7. Real disk side-effect test: persist a brand-new 4th Run on disk & click Refresh Runs
+        # 9. Real Disk Side-Effect: Save 4th Run on disk & Refresh Gallery
         live_manifest = RunManifest(
             run_id="20261204_210000_comparison_live-disk-check",
             kind="comparison",
@@ -764,19 +838,32 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
                 )
             },
         )
-        page.locator("#gallery-filter-kind").get_by_text("All", exact=True).click()
+        page.locator("#inspector-back-btn").click()
+        page.locator("#gallery-kind-filter").get_by_text("All", exact=True).click()
         page.locator("#gallery-refresh-btn").click()
-        page.locator("#gallery-canvas-header").get_by_text(
+        page.locator("#gallery-grid .run-card").get_by_text(
             "Live Disk Refresh Verification"
         ).wait_for(state="visible", timeout=15000)
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(300)
 
         refresh_count_text = page.locator("#gallery-count-status").inner_text()
-        assertions["live_disk_refresh_discovered_4th_run"] = "4" in refresh_count_text
+        assertions["live_disk_refresh_discovered_4th_run"] = "4 of 4 Runs" in refresh_count_text
+        assertions["sidebar_recent_runs_updated_to_4"] = (
+            page.locator("#sidebar-recent-runs .recent-run-item").count() == 4
+        )
 
-        shot_7 = proof_dir / "07_runs_gallery_after_disk_refresh.png"
-        page.screenshot(path=str(shot_7), full_page=True)
-        screenshots.append(str(shot_7))
+        shot_9 = proof_dir / "09_runs_gallery_after_disk_refresh.png"
+        page.screenshot(path=str(shot_9))
+        screenshots.append(str(shot_9))
+
+        # Smoke-check Benchmark & Scratch DDPM workspace tabs too (zero errors)
+        page.locator("#nav-benchmark").click()
+        page.locator("#benchmark-workspace").wait_for(state="visible", timeout=10000)
+        page.locator("#nav-ddpm").click()
+        page.locator("#ddpm-workspace").wait_for(state="visible", timeout=10000)
+        assertions["ddpm_workspace_shows_checkpoints"] = (
+            "Fashion-MNIST" in page.locator("#ddpm-workspace").inner_text()
+        )
 
         browser.close()
 
@@ -797,19 +884,28 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
     all_passed = (
         len(console_errors) == 0
         and len(page_errors) == 0
-        and assertions["header_contains_daedalus"]
-        and assertions["compare_two_column_side_by_side"]
-        and 0.22 <= assertions["compare_rail_width_ratio"] <= 0.38
-        and assertions["compare_advanced_collapsed_initially"]
+        and 220 <= assertions["sidebar_width_px"] <= 270
+        and assertions["canvas_width_ratio"] >= 0.78
+        and assertions["initial_slot_pills_count"] == 3
+        and assertions["recent_runs_count_initial"] == 3
+        and assertions["settings_popover_collapsed_initially"]
+        and assertions["blind_toggle_synced"]
+        and assertions["settings_popover_in_viewport"]
+        and assertions["worker_modal_opens_cleanly"]
         and assertions["gallery_initial_run_is_newest"]
-        and assertions["gallery_initial_images_loaded"]
-        and assertions["showcase_strip_images_loaded"]
+        and assertions["gallery_grid_images_loaded"]
+        and assertions["inspector_slot_images_loaded"]
+        and assertions["inspector_strips_loaded_unclipped"]
+        and assertions["manifest_collapsed_initially"]
+        and assertions["lightbox_image_loaded"]
         and assertions["reloaded_run_id"] == "20261203_140000_comparison_flame-fox"
-        and assertions["reloaded_panel_contains_prompt"]
         and assertions["compare_prompt_reloaded"]
         and assertions["compare_seed_reloaded"]
+        and assertions["compare_docked_mode_active"]
         and assertions["benchmark_table_has_scores"]
         and assertions["live_disk_refresh_discovered_4th_run"]
+        and assertions["sidebar_recent_runs_updated_to_4"]
+        and assertions["ddpm_workspace_shows_checkpoints"]
         and disk_checks["total_runs_on_disk"] == 4
         and disk_checks["benchmark_csv_exists"]
         and disk_checks["live_run_png_exists"]

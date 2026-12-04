@@ -1,0 +1,96 @@
+/**
+ * Central reactive-lite client state store for Daedalus Studio.
+ */
+
+export const state = {
+  view: "compare", // "compare" | "gallery" | "benchmark" | "ddpm"
+  sidebarCollapsed: false,
+  mode: "local",
+  version: "0.1.0",
+  workerStatus: {
+    kind: "local_cpu",
+    label: "Local CPU",
+    detail: "Offline-ready — Scratch DDPM & Runs Gallery active",
+    active_workers: 0,
+  },
+  registry: {
+    base_models: [],
+    style_adapters: [],
+    scratch_checkpoints: [],
+  },
+  counts: {
+    total_runs: 0,
+    local_runs: 0,
+    showcase_runs: 0,
+    base_models: 0,
+    style_adapters: 0,
+    scratch_checkpoints: 0,
+  },
+  starterPrompts: [],
+
+  // Compare state
+  slots: [],
+  editingSlotIndex: null,
+  params: {
+    prompt: "",
+    negative_prompt: "blurry, low quality, deformed, watermark",
+    seed: 42,
+    steps: 25,
+    guidance_scale: 7.5,
+    resolution: 768,
+    capture_strip: false,
+    blind_mode: false,
+  },
+  compareSession: null, // null -> clean hero state; object -> docked arena state
+
+  // Runs Gallery state
+  allRuns: [],
+  filteredRuns: [],
+  galleryFilters: {
+    origin: "all",
+    kind: "all",
+    search: "",
+  },
+  selectedRun: null, // full detail payload when inspecting a Run
+
+  // Lightbox state
+  lightbox: {
+    items: [], // [{ url, caption }]
+    index: 0,
+  },
+};
+
+export function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function formatShortTimestamp(isoString) {
+  if (!isoString) return "";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return isoString;
+  return date.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function showToast(message) {
+  const container = document.getElementById("toast-container");
+  if (!container) return;
+  const toast = document.createElement("div");
+  toast.className = "toast";
+  toast.textContent = message;
+  container.appendChild(toast);
+  window.setTimeout(() => {
+    toast.style.opacity = "0";
+    toast.style.transition = "opacity 180ms ease";
+    window.setTimeout(() => toast.remove(), 200);
+  }, 3200);
+}
