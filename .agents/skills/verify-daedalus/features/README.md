@@ -28,5 +28,6 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - [Studio Shell & Worker Pool](./studio-shell.md) covers the full-bleed FastAPI dark obsidian/charcoal layout, collapsible left sidebar with Recent Runs history, pinned Worker Pool status modal, and workspace switching.
 - [Compare](./compare.md) covers the active Slot pills header bar, Odysseus hero and docked Compare Arena states, unified Prompt Composer, Blind Mode toggles, collapsed Parameters popover, and reloaded Run parameters (live Slot execution wires in Ticket #6).
+- [Scratch DDPM](./scratch-ddpm.md) covers Stage 1 `daedalus ddpm train` / `daedalus ddpm sample`, `/api/ddpm` checkpoint discovery and live CPU DDIM comparison, wide denoising progression strips, Lightbox zoom, and automatic Run persistence into Runs Gallery.
 - [Runs Gallery](./runs-gallery.md) covers offline visual grid browsing across local and showcase Runs, origin/kind/search filtering, Run Inspector (Slot images, Lightbox zoom, wide denoising strips, CLIP Benchmark tables, collapsed Manifest JSON), Reload into Compare, and live disk refresh.
 - [CLI Config Validation](./cli-validate.md) covers `daedalus validate` on valid and invalid YAML registries and configs.

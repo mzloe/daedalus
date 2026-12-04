@@ -15,6 +15,12 @@ import {
   syncComposerControls,
 } from "./compare.js";
 import {
+  bindDdpmEvents,
+  configureDdpmCallbacks,
+  loadDdpmCheckpoints,
+  renderDdpmWorkspace,
+} from "./ddpm.js";
+import {
   bindGalleryEvents,
   closeRunInspector,
   configureGalleryCallbacks,
@@ -30,7 +36,6 @@ import {
   closeLightbox,
   closeWorkerModal,
   renderBenchmarkWorkspace,
-  renderDdpmWorkspace,
   renderWorkerStatusButton,
   stepLightbox,
 } from "./workspaces.js";
@@ -71,7 +76,11 @@ function setActiveView(viewName, { preserveInspector = false } = {}) {
     renderBenchmarkWorkspace();
   }
   if (viewName === "ddpm") {
-    renderDdpmWorkspace();
+    if (!state.ddpm.loaded) {
+      loadDdpmCheckpoints();
+    } else {
+      renderDdpmWorkspace();
+    }
   }
   renderSidebarRecentRuns();
 }
@@ -205,16 +214,26 @@ function bindGlobalEvents() {
 async function init() {
   bindGlobalEvents();
   bindCompareEvents();
+  bindDdpmEvents();
   bindGalleryEvents();
   bindWorkerModalEvents();
   bindLightboxEvents();
+
+  configureDdpmCallbacks({
+    runCreated: async () => {
+      await refreshGalleryRuns({ keepInspector: true });
+    },
+    inspectRun: async (runId, origin) => {
+      setActiveView("gallery", { preserveInspector: true });
+      await openRunInspector(runId, origin);
+    },
+  });
 
   configureGalleryCallbacks({
     navigateToCompare: () => setActiveView("compare"),
     runsListUpdated: () => {
       renderSidebarRecentRuns();
       renderBenchmarkWorkspace();
-      renderDdpmWorkspace();
     },
   });
 
@@ -239,7 +258,7 @@ async function init() {
     renderSidebarRecentRuns();
     renderGalleryGrid();
     renderBenchmarkWorkspace();
-    renderDdpmWorkspace();
+    await loadDdpmCheckpoints();
   } catch (err) {
     showToast(`Failed to bootstrap Daedalus Studio: ${err.message}`);
   }

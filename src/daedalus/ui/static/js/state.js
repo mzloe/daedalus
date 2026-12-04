@@ -58,6 +58,20 @@ export const state = {
     items: [], // [{ url, caption }]
     index: 0,
   },
+
+  // Scratch DDPM workspace state
+  ddpm: {
+    checkpoints: [],
+    selectedIds: [],
+    seed: 42,
+    ddimSteps: 50,
+    gridSize: "2x2",
+    captureStrip: true,
+    running: false,
+    lastRun: null,
+    error: null,
+    loaded: false,
+  },
 };
 
 export function escapeHtml(value) {

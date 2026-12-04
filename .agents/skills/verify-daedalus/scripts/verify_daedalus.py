@@ -446,6 +446,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "--showcase-dir",
         str(showcase_dir),
     ]
+    ckpt_dirs = [str(Path(p).resolve()) for p in (args.checkpoints_dir or [])]
+    for ckpt_dir in ckpt_dirs:
+        cmd.extend(["--checkpoints-dir", ckpt_dir])
 
     log_file = log_path.open("w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -465,6 +468,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "registry_path": str(Path(args.registry).resolve()),
         "runs_dir": str(runs_dir),
         "showcase_dir": str(showcase_dir),
+        "checkpoints_dirs": ckpt_dirs,
         "proof_dir": str(proof_dir),
         "log_path": str(log_path),
         "seeded_run_ids": seeded_ids,
@@ -926,6 +930,211 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
+def cmd_drive_ddpm(args: argparse.Namespace) -> int:
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    before_ids = {
+        r.manifest.run_id for r in list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    }
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Navigate to Scratch DDPM Workspace
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#nav-ddpm").click()
+        page.locator("#view-ddpm.is-active").wait_for(state="visible", timeout=15000)
+        page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").first.wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(300)
+
+        avail_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").count()
+        selected_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-selected").count()
+        assertions["available_checkpoint_pills"] = avail_pills
+        assertions["initial_selected_pills"] = selected_pills
+        assertions["control_bar_visible"] = page.locator("#ddpm-control-bar").is_visible()
+
+        shot_1 = proof_dir / "ddpm_01_workspace_initial.png"
+        page.screenshot(path=str(shot_1))
+        screenshots.append(str(shot_1))
+
+        # 2. Configure shared seed, DDIM steps, grid size, and denoising strip, then run on CPU
+        page.locator("#ddpm-seed").fill(str(args.seed))
+        page.locator("#ddpm-steps").evaluate(
+            f"""(el) => {{
+                el.value = "{int(args.steps)}";
+                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            }}"""
+        )
+        page.locator('#ddpm-grid-size [data-grid="2x2"]').click()
+        if not page.locator("#ddpm-capture-strip").is_checked():
+            page.locator("#ddpm-capture-strip").check()
+        page.wait_for_timeout(150)
+
+        page.locator("#ddpm-run-btn").click()
+        page.locator("#ddpm-results-grid img").first.wait_for(state="visible", timeout=60000)
+        page.locator("#ddpm-strips img").first.wait_for(state="visible", timeout=60000)
+        page.wait_for_timeout(350)
+
+        saved_run_id = page.locator("#ddpm-run-header").get_attribute("data-ddpm-run-id")
+        assertions["saved_run_id"] = saved_run_id
+        assertions["ddpm_grids_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#ddpm-results-grid img'));
+                return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+        assertions["ddpm_strips_loaded_unclipped"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#ddpm-strips img'));
+                return imgs.length >= 2 && imgs.every(i => {
+                    const r = i.getBoundingClientRect();
+                    return (
+                        i.complete
+                        && i.naturalWidth > 0
+                        && r.width > r.height * 2
+                        && r.height > 40
+                    );
+                });
+            }"""
+        )
+
+        shot_2 = proof_dir / "ddpm_02_live_comparison.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Scroll down to capture full denoising strips clearly
+        page.locator("#ddpm-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        shot_2b = proof_dir / "ddpm_03_denoising_strips.png"
+        page.screenshot(path=str(shot_2b))
+        screenshots.append(str(shot_2b))
+
+        # 3. Click first denoising strip to verify Lightbox zoom
+        page.locator("#ddpm-strips .ddpm-strip-trigger").first.click()
+        page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        assertions["ddpm_lightbox_loaded"] = page.evaluate(
+            """() => {
+                const img = document.querySelector('#lightbox-img');
+                return Boolean(img && img.complete && img.naturalWidth > 0);
+            }"""
+        )
+        shot_3 = proof_dir / "ddpm_04_strip_lightbox.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 4. Verify saved DDPM Run appears in Sidebar Recent Runs and Runs Gallery
+        sidebar_has_run = (
+            page.locator(f'#sidebar-recent-runs [data-recent-run-id="{saved_run_id}"]').count()
+            == 1
+        )
+        assertions["sidebar_updated_with_ddpm_run"] = sidebar_has_run
+
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-kind-filter").get_by_text("DDPM", exact=True).click()
+        page.locator(f'#gallery-grid [data-run-id="{saved_run_id}"]').wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(250)
+        assertions["gallery_shows_saved_ddpm_run"] = True
+
+        shot_4 = proof_dir / "ddpm_05_saved_in_gallery.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
+
+        browser.close()
+
+    after_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    new_runs = [r for r in after_runs if r.manifest.run_id not in before_ids]
+    matched_run = next(
+        (r for r in after_runs if r.manifest.run_id == assertions.get("saved_run_id")), None
+    )
+
+    disk_checks: dict[str, Any] = {
+        "new_runs_count": len(new_runs),
+        "saved_run_found_on_disk": matched_run is not None,
+        "manifest_exists": False,
+        "slot_pngs_exist": False,
+        "strip_pngs_exist": False,
+    }
+    if matched_run is not None:
+        disk_checks["manifest_exists"] = (matched_run.root_dir / "manifest.json").is_file()
+        disk_checks["slot_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            resolve_run_asset(matched_run, s.image_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+        disk_checks["strip_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            s.strip_relpath is not None
+            and resolve_run_asset(matched_run, s.strip_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["available_checkpoint_pills"] >= 2
+        and assertions["initial_selected_pills"] >= 2
+        and assertions["control_bar_visible"]
+        and bool(assertions.get("saved_run_id"))
+        and assertions["ddpm_grids_loaded"]
+        and assertions["ddpm_strips_loaded_unclipped"]
+        and assertions["ddpm_lightbox_loaded"]
+        and assertions["sidebar_updated_with_ddpm_run"]
+        and assertions["gallery_shows_saved_ddpm_run"]
+        and disk_checks["saved_run_found_on_disk"]
+        and disk_checks["manifest_exists"]
+        and disk_checks["slot_pngs_exist"]
+        and disk_checks["strip_pngs_exist"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "ddpm_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).resolve()
     state_file = state_dir / "server.json"
@@ -973,6 +1182,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--host", default="127.0.0.1")
     p_launch.add_argument("--port", type=int, default=0, help="0 chooses an ephemeral free port.")
     p_launch.add_argument("--registry", default="configs/registry.yaml")
+    p_launch.add_argument(
+        "--checkpoints-dir",
+        action="append",
+        default=None,
+        help="Optional directory to scan for local Stage 1 Scratch Checkpoints (.pt).",
+    )
     p_launch.add_argument("--seed", action="store_true")
     p_launch.add_argument("--timeout", type=float, default=30.0)
     p_launch.set_defaults(func=cmd_launch)
@@ -985,6 +1200,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive.add_argument("--state-dir", required=True)
     p_drive.add_argument("--proof-dir", default=None)
     p_drive.set_defaults(func=cmd_drive_gallery)
+
+    p_ddpm = sub.add_parser(
+        "drive-ddpm",
+        help="Drive live Scratch DDPM CPU workflow via Playwright.",
+    )
+    p_ddpm.add_argument("--state-dir", required=True)
+    p_ddpm.add_argument("--proof-dir", default=None)
+    p_ddpm.add_argument("--steps", type=int, default=16)
+    p_ddpm.add_argument("--seed", type=int, default=42)
+    p_ddpm.set_defaults(func=cmd_drive_ddpm)
 
     p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
     p_clean.add_argument("--state-dir", required=True)

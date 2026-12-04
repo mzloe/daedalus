@@ -22,6 +22,7 @@ from daedalus.runs import (
     resolve_run_asset,
     validate_run_id,
 )
+from daedalus.ui.ddpm_api import create_ddpm_router
 from daedalus.ui.presenter import (
     build_bootstrap_payload,
     build_health_payload,
@@ -187,11 +188,16 @@ def create_studio_app(
             )
         return FileResponse(resolved_asset)
 
-    # Mount clean extension hooks for Tickets #5 (ddpm), #6 (compare), #7 (workers), #8 (benchmark)
+    # Built-in routers & extension hooks (ddpm, compare, workers, benchmark)
+    mounted_routers: dict[StudioExtensionSlot, APIRouter] = {
+        "ddpm": create_ddpm_router(config, resolved_registry),
+    }
     if extension_routers:
-        for slot_name, router in extension_routers.items():
-            prefix = STUDIO_EXTENSION_PREFIXES[slot_name]
-            app.include_router(router, prefix=prefix)
+        mounted_routers.update(extension_routers)
+
+    for slot_name, router in mounted_routers.items():
+        prefix = STUDIO_EXTENSION_PREFIXES[slot_name]
+        app.include_router(router, prefix=prefix)
 
     return app
 

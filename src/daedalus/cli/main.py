@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import cast
 
 from daedalus import __version__
+from daedalus.ddpm import (
+    DdpmError,
+    compare_checkpoints_and_save_run,
+    parse_grid_spec,
+    sample_checkpoint,
+    train_ddpm,
+)
 from daedalus.lora import (
     DEFAULT_CENTROID_SAMPLES,
     DEFAULT_CLIP_MODEL,
@@ -123,6 +130,7 @@ def _handle_ui(args: argparse.Namespace) -> int:
 
     mode_raw: str = "mock" if args.mock else str(args.mode)
     mode = cast(ExecutionMode, mode_raw)
+    ckpt_dirs = tuple(Path(p) for p in (args.checkpoints_dir or ["checkpoints"]))
     config = StudioConfig(
         mode=mode,
         registry_path=Path(args.registry),
@@ -130,10 +138,115 @@ def _handle_ui(args: argparse.Namespace) -> int:
         showcase_dir=Path(args.showcase_dir),
         host=str(args.host),
         port=int(args.port),
+        checkpoints_dirs=ckpt_dirs,
     )
     try:
         launch_studio(config)
     except ConfigValidationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
+def _handle_ddpm_train(args: argparse.Namespace) -> int:
+    try:
+        ddpm_cfg = load_ddpm_config(args.config)
+        summary = train_ddpm(
+            ddpm_cfg,
+            device=args.device,
+            output_dir_override=args.output_dir,
+            epochs_override=args.epochs,
+            base_channels_override=args.base_channels,
+            max_batches_per_epoch=args.max_batches,
+            synthetic=bool(args.synthetic),
+            synthetic_samples=int(args.synthetic_samples),
+            data_dir=args.data_dir,
+            dataset_dir=args.dataset_dir,
+        )
+    except (ConfigValidationError, DdpmError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(
+        f"OK ddpm train: {summary.config_name} "
+        f"(dataset={summary.dataset}, device={summary.device}, "
+        f"params={summary.parameter_count:,}, epochs={summary.epochs_completed}, "
+        f"final_loss={summary.final_loss:.4f})"
+    )
+    for path in summary.milestone_paths:
+        print(f"  checkpoint: {path}")
+    return 0
+
+
+def _handle_ddpm_sample(args: argparse.Namespace) -> int:
+    checkpoints: list[str] = list(args.checkpoint or [])
+    if not checkpoints:
+        print("At least one --checkpoint path is required.", file=sys.stderr)
+        return 1
+
+    capture_strip = not bool(args.no_strip)
+    try:
+        rows, cols = parse_grid_spec(args.grid)
+        if args.runs_dir is not None:
+            specs = [
+                (Path(p).stem, "", Path(p))
+                for p in checkpoints
+            ]
+            record, results = compare_checkpoints_and_save_run(
+                specs,
+                runs_dir=args.runs_dir,
+                ddim_steps=int(args.steps),
+                seed=int(args.seed),
+                grid_size=args.grid,
+                capture_strip=capture_strip,
+                device=args.device,
+                title=args.title,
+            )
+            print(
+                f"OK ddpm sample: saved Run '{record.manifest.run_id}' to '{record.root_dir}' "
+                f"({len(results)} checkpoint(s), steps={args.steps}, seed={args.seed}, "
+                f"grid={rows}x{cols})"
+            )
+            for slot_out in record.manifest.slots:
+                img_file = record.root_dir / slot_out.image_relpath
+                print(f"  slot {slot_out.slot.slot_index}: {img_file}")
+                if slot_out.strip_relpath is not None:
+                    strip_file = record.root_dir / slot_out.strip_relpath
+                    print(f"  strip {slot_out.slot.slot_index}: {strip_file}")
+            return 0
+
+        output_path = Path(args.output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        for idx, ckpt in enumerate(checkpoints):
+            res = sample_checkpoint(
+                ckpt,
+                ddim_steps=int(args.steps),
+                seed=int(args.seed),
+                grid_rows=rows,
+                grid_cols=cols,
+                capture_strip=capture_strip,
+                device=args.device,
+            )
+            if len(checkpoints) == 1:
+                grid_out = output_path
+            else:
+                grid_out = output_path.with_name(
+                    f"{output_path.stem}_{idx:02d}{output_path.suffix or '.png'}"
+                )
+            res.grid_image.save(grid_out, format="PNG")
+            strip_out: Path | None = None
+            if res.strip_image is not None:
+                strip_out = grid_out.with_name(f"{grid_out.stem}_strip.png")
+                res.strip_image.save(strip_out, format="PNG")
+            meta = res.checkpoint_meta
+            print(
+                f"OK ddpm sample: '{grid_out}' "
+                f"(epoch={meta.epoch}, schedule={meta.noise_schedule}, "
+                f"steps={res.ddim_steps}, seed={res.seed}, elapsed={res.elapsed_seconds:.2f}s)"
+            )
+            if strip_out is not None:
+                print(f"  strip: {strip_out}")
+    except (DdpmError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0
@@ -319,6 +432,13 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser.add_argument("--registry", default=_DEFAULT_REGISTRY_PATH, metavar="PATH")
     ui_parser.add_argument("--runs-dir", default="runs", metavar="PATH")
     ui_parser.add_argument("--showcase-dir", default="runs/showcase", metavar="PATH")
+    ui_parser.add_argument(
+        "--checkpoints-dir",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Directory to scan for local Stage 1 Scratch Checkpoints (.pt, repeatable).",
+    )
     ui_parser.add_argument("--host", default="127.0.0.1")
     ui_parser.add_argument("--port", type=int, default=7860)
     ui_parser.set_defaults(handler=_handle_ui)
@@ -349,14 +469,68 @@ def build_parser() -> argparse.ArgumentParser:
     ddpm_train = ddpm_sub.add_parser("train", help="Train a from-scratch DDPM model.")
     ddpm_train.add_argument("--config", required=True, metavar="PATH")
     ddpm_train.add_argument("--device", default="auto")
-    ddpm_train.set_defaults(handler=_make_stub_handler("ddpm train", "Ticket #5"))
+    ddpm_train.add_argument("--output-dir", default=None, metavar="PATH")
+    ddpm_train.add_argument("--epochs", type=int, default=None)
+    ddpm_train.add_argument(
+        "--base-channels",
+        type=int,
+        default=None,
+        help="Optional U-Net base channel width override (e.g. 16 for fast CPU smoke tests).",
+    )
+    ddpm_train.add_argument(
+        "--max-batches",
+        type=int,
+        default=None,
+        help="Optional cap on training batches per epoch for fast smoke tests.",
+    )
+    ddpm_train.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Use deterministic offline synthetic sprites instead of downloading datasets.",
+    )
+    ddpm_train.add_argument(
+        "--synthetic-samples",
+        type=int,
+        default=128,
+        help="Sample count when --synthetic is enabled.",
+    )
+    ddpm_train.add_argument("--data-dir", default="data", metavar="PATH")
+    ddpm_train.add_argument(
+        "--dataset-dir",
+        default=None,
+        metavar="PATH",
+        help="Optional local folder of images for pixel_sprites training.",
+    )
+    ddpm_train.set_defaults(handler=_handle_ddpm_train)
 
     ddpm_sample = ddpm_sub.add_parser("sample", help="Sample images from a Scratch Checkpoint.")
-    ddpm_sample.add_argument("--checkpoint", required=True, metavar="PATH")
+    ddpm_sample.add_argument(
+        "--checkpoint",
+        action="append",
+        required=True,
+        metavar="PATH",
+        help="Path to a Scratch Checkpoint (.pt). Repeat to compare multiple checkpoints.",
+    )
     ddpm_sample.add_argument("--steps", type=int, default=50)
     ddpm_sample.add_argument("--seed", type=int, default=42)
+    ddpm_sample.add_argument(
+        "--grid", default="2x2", help="Output grid dimensions (e.g. 2x2, 4x4)."
+    )
     ddpm_sample.add_argument("--output", default="runs/ddpm_sample.png", metavar="PATH")
-    ddpm_sample.set_defaults(handler=_make_stub_handler("ddpm sample", "Ticket #5"))
+    ddpm_sample.add_argument(
+        "--no-strip",
+        action="store_true",
+        help="Skip saving intermediate denoising progression strips.",
+    )
+    ddpm_sample.add_argument(
+        "--runs-dir",
+        default=None,
+        metavar="PATH",
+        help="When set, persist outputs as a canonical DDPM Run inside this directory.",
+    )
+    ddpm_sample.add_argument("--title", default=None, help="Optional title when saving a Run.")
+    ddpm_sample.add_argument("--device", default="cpu")
+    ddpm_sample.set_defaults(handler=_handle_ddpm_sample)
 
     # lora
     lora_parser = subparsers.add_parser(

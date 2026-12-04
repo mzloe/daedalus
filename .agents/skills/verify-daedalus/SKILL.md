@@ -54,11 +54,15 @@ Drive the Studio UI via Playwright against system `/usr/bin/chromium` (`executab
 ```bash
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery \
   --state-dir "$VERIFY_DIR"
+
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-ddpm \
+  --state-dir "$VERIFY_DIR"
 ```
 
 Key stable handles:
 - Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-comparison`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-modal`, `#workspace-header`, `#workspace-canvas`
 - Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#slot-editor-popover`, `#compare-feed`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
+- Scratch DDPM workspace: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`, `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-run-btn`
 - Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
 
 ## Evidence

@@ -41,3 +41,40 @@ export async function fetchHealth() {
   }
   return res.json();
 }
+
+export async function fetchDdpmCheckpoints() {
+  const res = await fetch("/api/ddpm/checkpoints", { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Scratch Checkpoints (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function runDdpmComparison({
+  checkpointIds,
+  seed = 42,
+  ddimSteps = 50,
+  gridSize = "2x2",
+  captureStrip = true,
+}) {
+  const res = await fetch("/api/ddpm/compare", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      checkpoint_ids: checkpointIds,
+      seed,
+      ddim_steps: ddimSteps,
+      grid_size: gridSize,
+      capture_strip: captureStrip,
+    }),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const detail = payload.detail || `DDPM sampling failed (${res.status})`;
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return payload;
+}

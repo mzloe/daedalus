@@ -21,6 +21,7 @@ class StudioConfig:
     showcase_dir: Path
     host: str = "127.0.0.1"
     port: int = 7860
+    checkpoints_dirs: tuple[Path, ...] = (Path("checkpoints"),)
 
 
 @dataclass(frozen=True)

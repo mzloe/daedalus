@@ -2334,3 +2334,367 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* ============================================================================
+ * SCRATCH DDPM WORKSPACE (Stage 1 CPU DDIM Lab)
+ * ========================================================================== */
+
+.ddpm-view {
+  padding: 0;
+  height: 100%;
+}
+
+.ddpm-workspace {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 100%;
+  width: 100%;
+}
+
+.ddpm-canvas-body {
+  width: 100%;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 24px 32px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  flex: 1 1 auto;
+}
+
+/* Header Checkpoint Selector Pills */
+.ddpm-ckpt-pill {
+  gap: 7px;
+  max-width: 210px;
+}
+
+.ddpm-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ddpm-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.ddpm-ckpt-pill.is-available .ddpm-pill-dot {
+  background: var(--green);
+}
+
+.ddpm-ckpt-pill.is-available.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.ddpm-ckpt-pill.is-available.is-selected .ddpm-pill-dot {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(226, 120, 120, 0.7);
+}
+
+.ddpm-ckpt-pill.is-unavailable {
+  opacity: 0.56;
+  border-style: dashed;
+}
+
+.ddpm-ckpt-pill.is-unavailable:hover {
+  opacity: 0.8;
+}
+
+/* Overview State */
+.ddpm-overview-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.ddpm-overview-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.ddpm-overview-desc {
+  margin: 0;
+  max-width: 660px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+
+.ddpm-hint-banner {
+  background: rgba(122, 167, 247, 0.08);
+  border: 1px solid rgba(122, 167, 247, 0.24);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+}
+
+.ddpm-cli-hint {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow-x: auto;
+  user-select: all;
+}
+
+.ddpm-error-banner {
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  color: #fecaca;
+  font-size: 13px;
+}
+
+.ddpm-checkpoint-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 14px;
+}
+
+.ddpm-ckpt-card {
+  text-align: left;
+  width: 100%;
+  transition: border-color var(--transition), background var(--transition), transform var(--transition);
+}
+
+.ddpm-ckpt-card .slot-output-title-row {
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ddpm-ckpt-card .badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ddpm-ckpt-card.is-available:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  transform: translateY(-1px);
+}
+
+.ddpm-ckpt-card.is-selected {
+  border-color: var(--accent-border);
+  background: rgba(226, 120, 120, 0.06);
+  box-shadow: 0 0 0 1px rgba(226, 120, 120, 0.18);
+}
+
+.ddpm-ckpt-card.is-unavailable {
+  opacity: 0.65;
+  border-style: dashed;
+}
+
+.ddpm-ckpt-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: 100%;
+}
+
+/* Live DDPM Run Results */
+.ddpm-run-header {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 16px 20px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.ddpm-run-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ddpm-run-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ddpm-run-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.ddpm-run-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ddpm-run-id-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ddpm-results-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--ddpm-cols, 2), minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.ddpm-grid-trigger {
+  aspect-ratio: 1 / 1;
+  max-height: 360px;
+  padding: 12px;
+}
+
+.pixel-crisp {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Bottom-Docked Odysseus-Style DDIM Control Bar */
+.ddpm-dock-stage {
+  position: sticky;
+  bottom: 0;
+  width: 100%;
+  padding: 14px 32px 20px;
+  background: linear-gradient(180deg, rgba(23, 25, 31, 0) 0%, rgba(23, 25, 31, 0.94) 26%, var(--bg-canvas) 100%);
+  display: flex;
+  justify-content: center;
+  z-index: 10;
+}
+
+.ddpm-control-bar {
+  width: 100%;
+  max-width: 960px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  padding: 14px 18px 12px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ddpm-control-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.ddpm-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ddpm-field-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.ddpm-seed-wrap {
+  width: 148px;
+}
+
+.ddpm-seed-input {
+  height: 32px;
+  padding: 4px 10px;
+}
+
+.ddpm-steps-group {
+  flex: 1 1 200px;
+  min-width: 180px;
+}
+
+.ddpm-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ddpm-strip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+}
+
+.ddpm-control-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.ddpm-footer-left,
+.ddpm-footer-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ddpm-run-status {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ddpm-run-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 16px;
+  font-weight: 600;
+}
+
+.ddpm-run-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ddpm-run-btn.is-loading {
+  opacity: 0.85;
+  cursor: wait;
+}
+
+@media (max-width: 960px) {
+  .ddpm-results-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+  .ddpm-canvas-body,
+  .ddpm-dock-stage {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}

@@ -1,0 +1,544 @@
+/**
+ * Scratch DDPM Workspace (Stage 1):
+ * - Slim top header checkpoint selector pills (2-4 selectable Scratch Checkpoints)
+ * - Main visual canvas with checkpoint overview, live side-by-side DDIM output grids,
+ *   and wide non-clipped denoising progression strips (clickable for Lightbox zoom)
+ * - Bottom-docked Odysseus-style control bar (shared seed + dice, DDIM steps, grid size,
+ *   denoising strip toggle, Sample Checkpoints CTA)
+ */
+
+import { fetchDdpmCheckpoints, runDdpmComparison } from "./api.js";
+import { escapeHtml, showToast, state } from "./state.js";
+import { openLightbox } from "./workspaces.js";
+
+let onDdpmRunCreated = async () => {};
+let onInspectRun = async () => {};
+
+export function configureDdpmCallbacks({ runCreated, inspectRun }) {
+  if (runCreated) onDdpmRunCreated = runCreated;
+  if (inspectRun) onInspectRun = inspectRun;
+}
+
+function getAvailableCheckpoints() {
+  return (state.ddpm.checkpoints || []).filter((c) => c.available);
+}
+
+function reconcileSelection() {
+  const availableIds = new Set(getAvailableCheckpoints().map((c) => c.id));
+  state.ddpm.selectedIds = state.ddpm.selectedIds.filter((id) => availableIds.has(id));
+
+  // Auto-select first 2 available checkpoints when user hasn't picked enough yet
+  if (state.ddpm.selectedIds.length === 0 && availableIds.size >= 2) {
+    state.ddpm.selectedIds = getAvailableCheckpoints()
+      .slice(0, Math.min(2, availableIds.size))
+      .map((c) => c.id);
+  }
+}
+
+export async function loadDdpmCheckpoints({ showNotice = false } = {}) {
+  try {
+    const payload = await fetchDdpmCheckpoints();
+    state.ddpm.checkpoints = payload.checkpoints || [];
+    state.ddpm.loaded = true;
+    state.ddpm.error = null;
+    reconcileSelection();
+    renderDdpmWorkspace();
+    if (showNotice) {
+      const readyCount = getAvailableCheckpoints().length;
+      showToast(
+        `Found ${readyCount} local Scratch Checkpoint${readyCount === 1 ? "" : "s"} ready for CPU DDIM.`
+      );
+    }
+  } catch (err) {
+    // Fall back gracefully to bootstrap registry entries if endpoint unavailable
+    if (!state.ddpm.checkpoints.length && state.registry.scratch_checkpoints?.length) {
+      state.ddpm.checkpoints = state.registry.scratch_checkpoints.map((sc) => ({
+        ...sc,
+        base_channels: 64,
+        available: false,
+        loss: null,
+      }));
+    }
+    state.ddpm.error = err.message;
+    renderDdpmWorkspace();
+  }
+}
+
+function toggleCheckpointSelection(ckptId) {
+  const ckpt = state.ddpm.checkpoints.find((c) => c.id === ckptId);
+  if (!ckpt) return;
+  if (!ckpt.available) {
+    showToast(
+      `"${ckpt.name}" is not on local disk (${ckpt.source_kind}: ${ckpt.source_location}). Train or download a .pt file first.`
+    );
+    return;
+  }
+
+  const idx = state.ddpm.selectedIds.indexOf(ckptId);
+  if (idx >= 0) {
+    state.ddpm.selectedIds = state.ddpm.selectedIds.filter((id) => id !== ckptId);
+  } else {
+    if (state.ddpm.selectedIds.length >= 4) {
+      showToast("Select at most 4 Scratch Checkpoints for a side-by-side comparison.");
+      return;
+    }
+    state.ddpm.selectedIds = [...state.ddpm.selectedIds, ckptId];
+  }
+  renderDdpmHeader();
+  renderDdpmControls();
+  renderDdpmCanvas();
+}
+
+function renderDdpmHeader() {
+  const bar = document.getElementById("ddpm-checkpoint-bar");
+  const pill = document.getElementById("header-ddpm-pill");
+  const checkpoints = state.ddpm.checkpoints || [];
+  const available = getAvailableCheckpoints();
+
+  if (pill) {
+    pill.textContent = `Local CPU · ${available.length} ready / ${checkpoints.length} total`;
+  }
+  if (!bar) return;
+
+  if (!checkpoints.length) {
+    bar.innerHTML = `<span class="header-subtle-pill">No Scratch Checkpoints found</span>`;
+    return;
+  }
+
+  bar.innerHTML = checkpoints
+    .map((ckpt) => {
+      const selectedIdx = state.ddpm.selectedIds.indexOf(ckpt.id);
+      const isSelected = selectedIdx >= 0;
+      const availClass = ckpt.available ? "is-available" : "is-unavailable";
+      const selClass = isSelected ? "is-selected" : "";
+      const badgeText = isSelected ? `#${selectedIdx + 1}` : `E${ckpt.epoch}`;
+      const titleText = ckpt.available
+        ? `${ckpt.name} · ${ckpt.in_channels}x${ckpt.image_size}x${ckpt.image_size} · ${ckpt.noise_schedule} (click to ${isSelected ? "deselect" : "select"})`
+        : `${ckpt.name} · Not found locally (${ckpt.source_kind}: ${ckpt.source_location})`;
+
+      const shortName = ckpt.name
+        .replace(" Cosine ", " · ")
+        .replace(" Linear ", " · ")
+        .replace("(Epoch ", "E")
+        .replace(")", "");
+      return `
+        <button
+          class="slot-pill ddpm-ckpt-pill ${availClass} ${selClass}"
+          type="button"
+          role="listitem"
+          data-ddpm-ckpt-id="${escapeHtml(ckpt.id)}"
+          aria-pressed="${isSelected ? "true" : "false"}"
+          title="${escapeHtml(titleText)}"
+        >
+          <span class="ddpm-pill-dot" aria-hidden="true"></span>
+          <span class="slot-pill-index">${escapeHtml(badgeText)}</span>
+          <span class="ddpm-pill-name">${escapeHtml(shortName)}</span>
+        </button>
+      `;
+    })
+    .join("");
+
+  bar.querySelectorAll(".ddpm-ckpt-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleCheckpointSelection(btn.dataset.ddpmCkptId);
+    });
+  });
+}
+
+function renderDdpmControls() {
+  const seedInput = document.getElementById("ddpm-seed");
+  const stepsInput = document.getElementById("ddpm-steps");
+  const stepsVal = document.getElementById("ddpm-steps-value");
+  const stripToggle = document.getElementById("ddpm-capture-strip");
+  const countEl = document.getElementById("ddpm-selected-count");
+  const statusEl = document.getElementById("ddpm-run-status");
+  const runBtn = document.getElementById("ddpm-run-btn");
+  const runBtnLabel = document.getElementById("ddpm-run-btn-label");
+  const resetBtn = document.getElementById("ddpm-reset-btn");
+
+  if (seedInput && document.activeElement !== seedInput) {
+    seedInput.value = String(state.ddpm.seed);
+  }
+  if (stepsInput) stepsInput.value = String(state.ddpm.ddimSteps);
+  if (stepsVal) stepsVal.textContent = String(state.ddpm.ddimSteps);
+  if (stripToggle) stripToggle.checked = Boolean(state.ddpm.captureStrip);
+
+  document.querySelectorAll("#ddpm-grid-size .seg-btn").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.grid === state.ddpm.gridSize);
+  });
+
+  const selCount = state.ddpm.selectedIds.length;
+  const availCount = getAvailableCheckpoints().length;
+  if (countEl) {
+    countEl.textContent = `${selCount} / 4 selected`;
+  }
+
+  const canRun = !state.ddpm.running && selCount >= 2 && selCount <= 4;
+  if (runBtn) {
+    runBtn.disabled = !canRun;
+    runBtn.classList.toggle("is-loading", state.ddpm.running);
+    runBtn.title = canRun
+      ? `Run deterministic CPU DDIM (${state.ddpm.ddimSteps} steps) across ${selCount} Scratch Checkpoints`
+      : availCount < 2
+        ? "Train or place at least 2 local .pt Scratch Checkpoints first"
+        : "Select 2 to 4 ready Scratch Checkpoints";
+  }
+  if (runBtnLabel) {
+    runBtnLabel.textContent = state.ddpm.running
+      ? "Sampling on CPU…"
+      : "Sample Checkpoints";
+  }
+  if (statusEl) {
+    if (state.ddpm.running) {
+      statusEl.textContent = `Running ${state.ddpm.ddimSteps}-step DDIM across ${selCount} checkpoints (seed ${state.ddpm.seed})…`;
+    } else if (availCount < 2) {
+      statusEl.textContent =
+        "Need 2+ local .pt Scratch Checkpoints — run `daedalus ddpm train --synthetic` to create smoke checkpoints";
+    } else if (selCount < 2) {
+      statusEl.textContent = "Select at least 2 ready Scratch Checkpoints above to compare";
+    } else {
+      statusEl.textContent = `Ready · Shared seed ${state.ddpm.seed} · ${state.ddpm.gridSize} grid · saves Run automatically`;
+    }
+  }
+  if (resetBtn) {
+    resetBtn.hidden = !state.ddpm.lastRun;
+  }
+}
+
+function buildLightboxItemsFromRun(run) {
+  const items = [];
+  (run.slots || []).forEach((s) => {
+    if (s.image_url) {
+      items.push({ url: s.image_url, caption: s.caption || s.label });
+    }
+  });
+  (run.strips || []).forEach((st) => {
+    if (st.strip_url) {
+      items.push({ url: st.strip_url, caption: st.caption || st.label });
+    }
+  });
+  return items;
+}
+
+function renderRunResultsHtml(run) {
+  const slots = run.slots || [];
+  const strips = run.strips || [];
+  const p = run.parameters || {};
+  const extra = p.extra || {};
+  const totalElapsed = slots.reduce((acc, s) => acc + (Number(s.elapsed_seconds) || 0), 0);
+
+  return `
+    <div id="ddpm-run-header" class="ddpm-run-header" data-ddpm-run-id="${escapeHtml(run.run_id)}">
+      <div class="ddpm-run-header-left">
+        <div class="ddpm-run-title-row">
+          <span class="badge badge-kind-ddpm">SAVED RUN</span>
+          <h2 class="ddpm-run-title">${escapeHtml(run.title)}</h2>
+        </div>
+        <div class="chip-row">
+          <span class="param-chip">Seed <strong>${escapeHtml(p.seed)}</strong></span>
+          <span class="param-chip">DDIM <strong>${escapeHtml(p.steps)} steps</strong></span>
+          <span class="param-chip">Grid <strong>${escapeHtml(extra.grid_size || "2x2")}</strong></span>
+          <span class="param-chip">Schedule <strong>${escapeHtml(extra.noise_schedule || "cosine")}</strong></span>
+          <span class="param-chip">CPU Time <strong>${totalElapsed.toFixed(2)}s</strong></span>
+        </div>
+      </div>
+      <div class="ddpm-run-header-actions">
+        <span class="mono ddpm-run-id-tag">${escapeHtml(run.run_id)}</span>
+        <button id="ddpm-inspect-run-btn" class="ghost-btn-sm" type="button">
+          Inspect in Gallery
+        </button>
+      </div>
+    </div>
+
+    <div class="inspector-section">
+      <div class="section-heading">
+        <h2>Scratch Checkpoint Outputs</h2>
+        <span class="section-hint">Shared initial noise (Seed ${escapeHtml(p.seed)}) · Click any grid to zoom</span>
+      </div>
+      <div id="ddpm-results-grid" class="ddpm-results-grid" style="--ddpm-cols: ${Math.min(slots.length, 4)};">
+        ${slots
+          .map(
+            (slot, idx) => `
+          <article class="slot-output-card ddpm-slot-card" data-slot-index="${slot.slot_index}">
+            <button
+              class="slot-image-trigger ddpm-grid-trigger"
+              type="button"
+              data-ddpm-lb-index="${idx}"
+              title="Open ${escapeHtml(slot.label)} in Lightbox"
+            >
+              <img
+                class="pixel-crisp"
+                src="${escapeHtml(slot.image_url || "")}"
+                alt="${escapeHtml(slot.label)} DDIM output grid"
+              />
+              <span class="slot-zoom-hint">Zoom</span>
+            </button>
+            <div class="slot-output-meta">
+              <div class="slot-output-title-row">
+                <span class="slot-output-label">${escapeHtml(slot.label)}</span>
+                <span class="slot-output-timing">${
+                  slot.elapsed_seconds != null ? `${Number(slot.elapsed_seconds).toFixed(2)}s CPU` : ""
+                }</span>
+              </div>
+              <div class="slot-output-sub">${escapeHtml(slot.scratch_checkpoint_id || "Scratch Checkpoint")}</div>
+            </div>
+          </article>
+        `
+          )
+          .join("")}
+      </div>
+    </div>
+
+    ${
+      strips.length
+        ? `
+      <div id="ddpm-strips-section" class="inspector-section">
+        <div class="section-heading">
+          <h2>Denoising Progression Strips</h2>
+          <span class="section-hint">Noise (t=999) → final image (t=0) across evenly spaced DDIM steps · Click to zoom</span>
+        </div>
+        <div id="ddpm-strips" class="run-strips">
+          ${strips
+            .map(
+              (strip, sIdx) => `
+            <div class="strip-card ddpm-strip-card">
+              <div class="strip-caption">${escapeHtml(strip.caption || strip.label)}</div>
+              <button
+                class="strip-image-btn ddpm-strip-trigger"
+                type="button"
+                data-ddpm-lb-index="${slots.length + sIdx}"
+                title="Open denoising strip in Lightbox"
+              >
+                <img
+                  src="${escapeHtml(strip.strip_url)}"
+                  alt="${escapeHtml(strip.caption || strip.label)}"
+                />
+              </button>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+        : ""
+    }
+  `;
+}
+
+function renderCheckpointOverviewHtml() {
+  const checkpoints = state.ddpm.checkpoints || [];
+  const available = getAvailableCheckpoints();
+
+  const missingHintHtml =
+    available.length < 2
+      ? `
+      <div id="ddpm-empty-hint" class="ddpm-hint-banner">
+        <div>
+          <div class="info-card-title">Generate local Scratch Checkpoints in seconds</div>
+          <p class="info-card-desc">
+            ${available.length === 0 ? "No local <code>.pt</code> Scratch Checkpoints were found on disk yet." : "Only 1 local <code>.pt</code> Scratch Checkpoint is ready; select 2–4 checkpoints for side-by-side comparison."}
+            Run a quick offline CPU smoke train, then click <strong>Scan</strong> above:
+          </p>
+          <pre class="ddpm-cli-hint mono">daedalus ddpm train --config configs/ddpm_fashion_mnist.yaml --synthetic --epochs 2 --base-channels 16 --max-batches 2</pre>
+        </div>
+      </div>
+    `
+      : "";
+
+  const errorBannerHtml = state.ddpm.error
+    ? `<div class="ddpm-error-banner">${escapeHtml(state.ddpm.error)}</div>`
+    : "";
+
+  return `
+    <div class="ddpm-overview-header">
+      <div>
+        <h2 class="ddpm-overview-title">Stage 1 From-Scratch DDPM / DDIM Lab</h2>
+        <p class="ddpm-overview-desc">
+          Select 2 to 4 <strong>Scratch Checkpoints</strong> to sample side-by-side on local CPU from a shared Gaussian seed and inspect how pure noise denoises into images.
+        </p>
+      </div>
+      <div class="chip-row">
+        <span class="param-chip">Ready <strong>${available.length}</strong></span>
+        <span class="param-chip">Registered <strong>${checkpoints.length}</strong></span>
+        <span class="param-chip">Sampler <strong>DDIM (η=0)</strong></span>
+      </div>
+    </div>
+
+    ${errorBannerHtml}
+    ${missingHintHtml}
+
+    <div id="ddpm-checkpoint-cards" class="ddpm-checkpoint-cards">
+      ${
+        checkpoints.length
+          ? checkpoints
+              .map((ckpt) => {
+                const selectedIdx = state.ddpm.selectedIds.indexOf(ckpt.id);
+                const isSelected = selectedIdx >= 0;
+                const statusBadge = ckpt.available
+                  ? isSelected
+                    ? `<span class="badge badge-kind-ddpm">Selected #${selectedIdx + 1}</span>`
+                    : `<span class="badge badge-local">Ready on Disk</span>`
+                  : `<span class="badge badge-subtle">Not on Disk (${escapeHtml(ckpt.source_kind)})</span>`;
+                return `
+                  <button
+                    class="info-card ddpm-ckpt-card ${ckpt.available ? "is-available" : "is-unavailable"} ${isSelected ? "is-selected" : ""}"
+                    type="button"
+                    data-ddpm-card-id="${escapeHtml(ckpt.id)}"
+                    aria-pressed="${isSelected ? "true" : "false"}"
+                  >
+                    <div class="slot-output-title-row">
+                      <div class="info-card-title">${escapeHtml(ckpt.name)}</div>
+                      ${statusBadge}
+                    </div>
+                    <p class="info-card-desc">${escapeHtml(ckpt.description || "From-scratch DDPM Scratch Checkpoint.")}</p>
+                    <div class="chip-row">
+                      <span class="param-chip">Epoch <strong>${escapeHtml(ckpt.epoch)}</strong></span>
+                      <span class="param-chip">Dataset <strong>${escapeHtml(ckpt.dataset)}</strong></span>
+                      <span class="param-chip">Schedule <strong>${escapeHtml(ckpt.noise_schedule)}</strong></span>
+                      <span class="param-chip">Shape <strong>${escapeHtml(ckpt.in_channels)}×${escapeHtml(ckpt.image_size)}×${escapeHtml(ckpt.image_size)}</strong></span>
+                      ${
+                        ckpt.loss != null
+                          ? `<span class="param-chip">Loss <strong>${Number(ckpt.loss).toFixed(4)}</strong></span>`
+                          : ""
+                      }
+                    </div>
+                    <div class="slot-output-sub ddpm-ckpt-path">${escapeHtml(ckpt.source_location)}</div>
+                  </button>
+                `;
+              })
+              .join("")
+          : `
+            <div class="empty-state-card" style="grid-column: 1 / -1;">
+              <div class="empty-state-title">No Scratch Checkpoints Configured</div>
+              <div class="empty-state-body">Train a model with <code>daedalus ddpm train</code> or register one in <code>configs/registry.yaml</code>.</div>
+            </div>
+          `
+      }
+    </div>
+  `;
+}
+
+function renderDdpmCanvas() {
+  const body = document.getElementById("ddpm-canvas-body");
+  if (!body) return;
+
+  if (state.ddpm.lastRun) {
+    body.innerHTML = renderRunResultsHtml(state.ddpm.lastRun);
+    const lbItems = buildLightboxItemsFromRun(state.ddpm.lastRun);
+    body.querySelectorAll("[data-ddpm-lb-index]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number.parseInt(btn.dataset.ddpmLbIndex || "0", 10);
+        openLightbox(lbItems, idx);
+      });
+    });
+    body.querySelector("#ddpm-inspect-run-btn")?.addEventListener("click", () => {
+      if (state.ddpm.lastRun) {
+        onInspectRun(state.ddpm.lastRun.run_id, state.ddpm.lastRun.origin || "local");
+      }
+    });
+    return;
+  }
+
+  body.innerHTML = renderCheckpointOverviewHtml();
+  body.querySelectorAll(".ddpm-ckpt-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      toggleCheckpointSelection(card.dataset.ddpmCardId);
+    });
+  });
+}
+
+export function renderDdpmWorkspace() {
+  renderDdpmHeader();
+  renderDdpmControls();
+  renderDdpmCanvas();
+}
+
+async function handleRunSampling() {
+  if (state.ddpm.running) return;
+  if (state.ddpm.selectedIds.length < 2) {
+    showToast("Select 2 to 4 ready Scratch Checkpoints before sampling.");
+    return;
+  }
+
+  state.ddpm.running = true;
+  state.ddpm.error = null;
+  renderDdpmControls();
+
+  try {
+    const runDetail = await runDdpmComparison({
+      checkpointIds: state.ddpm.selectedIds,
+      seed: state.ddpm.seed,
+      ddimSteps: state.ddpm.ddimSteps,
+      gridSize: state.ddpm.gridSize,
+      captureStrip: state.ddpm.captureStrip,
+    });
+    state.ddpm.lastRun = runDetail;
+    state.ddpm.running = false;
+    renderDdpmWorkspace();
+    showToast(`Saved DDPM Run '${runDetail.title}' (${runDetail.slots?.length || 0} checkpoints).`);
+    await onDdpmRunCreated(runDetail);
+  } catch (err) {
+    state.ddpm.running = false;
+    state.ddpm.error = err.message;
+    renderDdpmWorkspace();
+    showToast(`DDPM sampling failed: ${err.message}`);
+  }
+}
+
+export function bindDdpmEvents() {
+  const seedInput = document.getElementById("ddpm-seed");
+  seedInput?.addEventListener("input", () => {
+    const parsed = Number.parseInt(seedInput.value, 10);
+    if (!Number.isNaN(parsed) && parsed >= 0) {
+      state.ddpm.seed = Math.min(parsed, 2147483647);
+      renderDdpmControls();
+    }
+  });
+
+  document.getElementById("ddpm-seed-random")?.addEventListener("click", () => {
+    state.ddpm.seed = Math.floor(Math.random() * 999999) + 1;
+    renderDdpmControls();
+  });
+
+  const stepsInput = document.getElementById("ddpm-steps");
+  stepsInput?.addEventListener("input", () => {
+    const parsed = Number.parseInt(stepsInput.value, 10);
+    if (!Number.isNaN(parsed)) {
+      state.ddpm.ddimSteps = parsed;
+      renderDdpmControls();
+    }
+  });
+
+  document.querySelectorAll("#ddpm-grid-size .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.ddpm.gridSize = btn.dataset.grid || "2x2";
+      renderDdpmControls();
+    });
+  });
+
+  const stripToggle = document.getElementById("ddpm-capture-strip");
+  stripToggle?.addEventListener("change", () => {
+    state.ddpm.captureStrip = Boolean(stripToggle.checked);
+    renderDdpmControls();
+  });
+
+  document.getElementById("ddpm-run-btn")?.addEventListener("click", () => {
+    handleRunSampling();
+  });
+
+  document.getElementById("ddpm-reset-btn")?.addEventListener("click", () => {
+    state.ddpm.lastRun = null;
+    renderDdpmWorkspace();
+  });
+
+  document.getElementById("ddpm-refresh-ckpts-btn")?.addEventListener("click", () => {
+    loadDdpmCheckpoints({ showNotice: true });
+  });
+
+  document.getElementById("ddpm-open-gallery-btn")?.addEventListener("click", () => {
+    window.dispatchEvent(
+      new CustomEvent("daedalus:open-gallery-filter", { detail: { kind: "ddpm" } })
+    );
+  });
+}

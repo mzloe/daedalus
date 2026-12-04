@@ -200,9 +200,22 @@
 
         <!-- Scratch DDPM Header -->
         <div id="header-ddpm-bar" class="header-context">
-          <div class="header-title-group">
-            <h1 class="header-view-title">Scratch DDPM</h1>
+          <div class="header-slot-wrap">
+            <span class="header-micro-label">Checkpoints</span>
+            <div id="ddpm-checkpoint-bar" class="header-slot-bar" role="list" aria-label="Selectable Scratch Checkpoints"></div>
+          </div>
+          <div class="header-right-meta">
             <span id="header-ddpm-pill" class="header-status-pill">Local CPU · DDIM Sampler</span>
+            <button id="ddpm-refresh-ckpts-btn" class="header-action-btn" type="button" title="Rescan local Scratch Checkpoints">
+              <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3" />
+                <polyline points="16.5 3.8 16.5 7.5 12.8 7.5" />
+              </svg>
+              <span>Scan</span>
+            </button>
+            <button id="ddpm-open-gallery-btn" class="header-action-btn" type="button" title="Browse saved DDPM Runs in Gallery">
+              <span>Saved Runs</span>
+            </button>
           </div>
         </div>
       </header>
@@ -486,8 +499,95 @@
         </section>
 
         <!-- VIEW: SCRATCH DDPM -->
-        <section id="view-ddpm" class="view-section" aria-label="Scratch DDPM Workspace">
-          <div id="ddpm-workspace" class="module-workspace"></div>
+        <section id="view-ddpm" class="view-section ddpm-view" aria-label="Scratch DDPM Workspace">
+          <div id="ddpm-workspace" class="ddpm-workspace">
+            <div id="ddpm-canvas-body" class="ddpm-canvas-body" aria-live="polite"></div>
+
+            <!-- Docked Odysseus-style DDIM Control Bar -->
+            <div class="ddpm-dock-stage">
+              <div id="ddpm-control-bar" class="ddpm-control-bar">
+                <div class="ddpm-control-row">
+                  <div class="ddpm-control-group">
+                    <label class="ddpm-field-label" for="ddpm-seed">Seed</label>
+                    <div class="seed-input-row ddpm-seed-wrap">
+                      <input
+                        id="ddpm-seed"
+                        class="field-input mono ddpm-seed-input"
+                        type="number"
+                        min="0"
+                        max="2147483647"
+                        step="1"
+                        value="42"
+                        aria-label="Shared sampling seed"
+                      />
+                      <button
+                        id="ddpm-seed-random"
+                        class="seed-rand-btn"
+                        type="button"
+                        title="Randomize shared seed"
+                        aria-label="Randomize shared seed"
+                      >
+                        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="3" y="3" width="14" height="14" rx="2.5" />
+                          <circle cx="7.2" cy="7.2" r="0.9" fill="currentColor" />
+                          <circle cx="12.8" cy="12.8" r="0.9" fill="currentColor" />
+                          <circle cx="10" cy="10" r="0.9" fill="currentColor" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="ddpm-control-group ddpm-steps-group">
+                    <div class="ddpm-steps-head">
+                      <label class="ddpm-field-label" for="ddpm-steps">DDIM Steps</label>
+                      <span id="ddpm-steps-value" class="mono value-pill">50</span>
+                    </div>
+                    <input
+                      id="ddpm-steps"
+                      class="field-range"
+                      type="range"
+                      min="5"
+                      max="100"
+                      step="1"
+                      value="50"
+                      aria-label="DDIM sampling steps"
+                    />
+                  </div>
+
+                  <div class="ddpm-control-group">
+                    <span class="ddpm-field-label">Grid</span>
+                    <div id="ddpm-grid-size" class="segmented-group" role="group" aria-label="Output grid size">
+                      <button class="seg-btn is-active" type="button" data-grid="2x2">2×2</button>
+                      <button class="seg-btn" type="button" data-grid="4x4">4×4</button>
+                    </div>
+                  </div>
+
+                  <label class="ddpm-strip-toggle" for="ddpm-capture-strip">
+                    <span class="ddpm-field-label">Denoising Strip</span>
+                    <input id="ddpm-capture-strip" class="switch-input" type="checkbox" checked />
+                  </label>
+                </div>
+
+                <div class="ddpm-control-footer">
+                  <div class="ddpm-footer-left">
+                    <span id="ddpm-selected-count" class="composer-slot-count mono">0 / 4 selected</span>
+                    <span id="ddpm-run-status" class="ddpm-run-status">Select 2–4 ready Scratch Checkpoints to compare on CPU</span>
+                  </div>
+                  <div class="ddpm-footer-right">
+                    <button id="ddpm-reset-btn" class="ghost-btn-sm" type="button" hidden>
+                      All Checkpoints
+                    </button>
+                    <button id="ddpm-run-btn" class="primary-btn ddpm-run-btn" type="button" disabled>
+                      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="6 4 16 10 6 16 6 4" fill="currentColor" stroke="none" />
+                      </svg>
+                      <span id="ddpm-run-btn-label">Sample Checkpoints</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
       </main>
     </div>
