@@ -1,0 +1,44 @@
+# Quantitative CLIP Benchmark
+
+## Sub-features
+
+- Declarative Benchmark YAML suite selector (`configs/benchmark_styles.yaml`) showing fixed prompts, candidate Slots, locked seed, and generation presets.
+- Authenticated remote Worker CLIP scoring endpoint (`POST /v1/score`, HTTP `401` on missing/invalid bearer token, no SSE per ADR-0003) and local `--mock` / lazy OpenCLIP scorers.
+- CLI execution (`daedalus benchmark --config ... --mock`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
+- Live streaming NDJSON Benchmark execution in Studio UI (`POST /api/benchmark/run`) with progress strip (`#benchmark-progress`).
+- 100% offline interactive Plotly Alignment-vs-Style trade-off scatter plot (`#benchmark-plotly-chart`, bundled `/api/vendor/plotly.min.js`, error bars `±1 std`).
+- Ranked Slot Summary table (`#benchmark-ranking-table`), Per-Prompt Breakdown table (`#benchmark-per-prompt-table`) with Lightbox thumbnails, `scores.csv` / `scores.json` export links, and automatic persistence into Runs Gallery.
+
+## How to get to it (user POV)
+
+1. Click **Benchmark** (`#nav-benchmark`) in the left sidebar.
+2. Select a declarative prompt suite in the slim top header (`#benchmark-suite-select`) and review its candidate Slots and fixed prompts.
+3. Click **Run Benchmark** (`#benchmark-run-btn`) while running in `--mock` mode or with a healthy remote GPU Worker connected in Worker Pool.
+4. Watch per-prompt progress finish, inspect the interactive Plotly Alignment-vs-Style chart and ranked tables, click any generated thumbnail to open the Lightbox, or click **Inspect Run** to view the saved Benchmark Run in Runs Gallery.
+
+## Driving it with Playwright (`verify_daedalus.py`)
+
+```bash
+export VERIFY_DIR="/tmp/daedalus-verify-bench-$(date +%Y%m%d-%H%M%S)"
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py launch --state-dir "$VERIFY_DIR" --mode mock --seed
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py doctor --state-dir "$VERIFY_DIR"
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-benchmark --state-dir "$VERIFY_DIR"
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py cleanup --state-dir "$VERIFY_DIR"
+```
+
+CLI proof:
+
+```bash
+uv run daedalus benchmark --config configs/benchmark_styles.yaml --registry configs/registry.yaml --mock --runs-dir "$VERIFY_DIR/cli-runs"
+```
+
+Expected observable state:
+- Zero browser `console.error` or `pageerror` events.
+- `#benchmark-plotly-chart .js-plotly-plot svg.main-svg` renders cleanly offline with visible dimensions and unclipped axes/legend/error bars.
+- `#benchmark-ranking-table` and `#benchmark-per-prompt-table` display all Slots and prompt cells with tabular numbers (`mean ± std`, `n`).
+- Saved Run on disk contains `manifest.json`, `benchmark/scores.csv`, `benchmark/scores.json`, and generated PNGs under `benchmark/images/`.
+
+## Gotchas
+
+- Launching Studio in `--mode local` with no connected remote Workers intentionally displays an inline guidance banner (`#benchmark-notice-banner`) instead of failing; attach a healthy Worker via `#worker-modal` or launch with `--mode mock`.
+- Real GPU OpenCLIP scoring requires installing `.[gpu]` (`open-clip-torch`) on Colab/CUDA; `--mock` exercises the exact same streaming, aggregation, Plotly, and persistence seams on CPU laptops.

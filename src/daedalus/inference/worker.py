@@ -23,7 +23,7 @@ import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import uvicorn
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException
@@ -45,6 +45,9 @@ from daedalus.inference.records import (
 )
 from daedalus.inference.sdxl import SdxlCudaAdapter
 from daedalus.registry import BaseModel, Registry, StyleAdapter, load_registry
+
+if TYPE_CHECKING:
+    from daedalus.evaluation.records import ClipScorer
 
 _MIN_STEPS = 1
 _MAX_STEPS = 150
@@ -405,13 +408,14 @@ def create_worker_app(
     registry: Registry,
     token: str,
     adapter: InferenceAdapter | None = None,
+    scorer: ClipScorer | None = None,
     mock: bool = False,
     worker_label: str | None = None,
     base_model_id: str | None = None,
     extra_routers: Mapping[str, APIRouter] | None = None,
     extra_capabilities: Sequence[str] = (),
 ) -> FastAPI:
-    """Create the authenticated FastAPI Worker app with discrete per-Slot endpoints (no SSE)."""
+    """Create the authenticated FastAPI Worker app with discrete per-Slot & CLIP score endpoints."""
     if not token or not token.strip():
         raise ValueError("Worker bearer token must be a non-empty string.")
     cleaned_token = token.strip()
@@ -441,7 +445,7 @@ def create_worker_app(
             worker_label=resolved_label,
         )
 
-    capabilities = list(dict.fromkeys(["generate", *extra_capabilities]))
+    capabilities = list(dict.fromkeys(["generate", "score", *extra_capabilities]))
     loaded_base_id = primary_base.id if primary_base is not None else "sdxl-base-1.0"
 
     app = _build_worker_fastapi()
@@ -487,14 +491,36 @@ def create_worker_app(
 
         return serialize_slot_result(result, slot_request, worker_mode=resolved_mode)
 
-    # Clean extension hook for downstream Worker endpoints (e.g., Ticket #8 `POST /v1/score`).
+    # Mount explicit extension routers first so custom overrides take precedence.
+    has_custom_score_route = False
     if extra_routers:
         for prefix, router in extra_routers.items():
+            normalized_prefix = prefix.rstrip("/")
+            for route in router.routes:
+                route_path = getattr(route, "path", "")
+                if f"{normalized_prefix}{route_path}" == "/v1/score":
+                    has_custom_score_route = True
             app.include_router(
                 router,
                 prefix=prefix,
                 dependencies=[Depends(require_auth)],
             )
+
+    # Automatically mount discrete CLIP scoring (`POST /v1/score`) unless overridden.
+    if not has_custom_score_route:
+        from daedalus.evaluation.worker_routes import create_score_router
+
+        score_router = create_score_router(
+            registry=registry,
+            scorer=scorer,
+            mock=mock,
+            worker_label=resolved_adapter.label,
+        )
+        app.include_router(
+            score_router,
+            prefix="/v1",
+            dependencies=[Depends(require_auth)],
+        )
 
     return app
 
@@ -516,7 +542,7 @@ def launch_worker(config: WorkerServerConfig) -> None:
     print(f"  Label   : {app.state.worker_label}")
     print(f"  Registry: {config.registry_path}")
     print(f"  Token   : {token}")
-    print("  Routes  : GET /health, POST /v1/generate (Bearer auth required)")
+    print("  Routes  : GET /health, POST /v1/generate, POST /v1/score (Bearer auth required)")
     uvicorn.run(
         app,
         host=config.host,

@@ -5,6 +5,12 @@
 
 import { fetchBootstrap } from "./api.js";
 import {
+  bindBenchmarkEvents,
+  configureBenchmarkCallbacks,
+  loadBenchmarkSuites,
+  renderBenchmarkWorkspace,
+} from "./benchmark.js";
+import {
   bindCompareEvents,
   closeSlotEditor,
   configureCompareCallbacks,
@@ -39,7 +45,6 @@ import {
   closeWorkerModal,
   openWorkerModal,
   refreshWorkerPool,
-  renderBenchmarkWorkspace,
   renderWorkerStatusButton,
   stepLightbox,
 } from "./workspaces.js";
@@ -77,7 +82,7 @@ function setActiveView(viewName, { preserveInspector = false } = {}) {
     closeRunInspector();
   }
   if (viewName === "benchmark") {
-    renderBenchmarkWorkspace();
+    loadBenchmarkSuites();
   }
   if (viewName === "ddpm") {
     if (!state.ddpm.loaded) {
@@ -142,6 +147,15 @@ function bindGlobalEvents() {
     sidebar?.classList.toggle("is-collapsed", state.sidebarCollapsed);
     toggleBtn.setAttribute("aria-expanded", String(!state.sidebarCollapsed));
     toggleBtn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
+    // Resize Plotly chart cleanly after sidebar transition
+    window.setTimeout(() => {
+      if (state.view === "benchmark" && window.Plotly) {
+        const chartEl = document.getElementById("benchmark-plotly-chart");
+        if (chartEl && chartEl.querySelector(".js-plotly-plot")) {
+          window.Plotly.Plots.resize(chartEl);
+        }
+      }
+    }, 210);
   });
 
   // + New Comparison CTA
@@ -218,10 +232,27 @@ function bindGlobalEvents() {
 async function init() {
   bindGlobalEvents();
   bindCompareEvents();
+  bindBenchmarkEvents();
   bindDdpmEvents();
   bindGalleryEvents();
   bindWorkerModalEvents();
   bindLightboxEvents();
+
+  configureBenchmarkCallbacks({
+    benchmarkSaved: async () => {
+      try {
+        await refreshGalleryRuns({ keepInspector: true });
+      } catch {
+        // Non-fatal; sidebar refreshes on next gallery visit
+      }
+    },
+    openWorkerModal,
+    inspectRun: async (runId, origin) => {
+      setActiveView("gallery", { preserveInspector: true });
+      await openRunInspector(runId, origin);
+    },
+    workerPoolChanged: refreshWorkerPool,
+  });
 
   configureDdpmCallbacks({
     runCreated: async () => {
@@ -277,7 +308,7 @@ async function init() {
     renderCompareView();
     renderSidebarRecentRuns();
     renderGalleryGrid();
-    renderBenchmarkWorkspace();
+    await loadBenchmarkSuites();
     await loadDdpmCheckpoints();
   } catch (err) {
     showToast(`Failed to bootstrap Daedalus Studio: ${err.message}`);

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -42,6 +44,7 @@ from daedalus.registry import (
 )
 
 _DEFAULT_REGISTRY_PATH = "configs/registry.yaml"
+_DEFAULT_BENCHMARK_PATH = "configs/benchmark_styles.yaml"
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
@@ -380,18 +383,157 @@ def _handle_lora_centroid(args: argparse.Namespace) -> int:
     return 0
 
 
-def _make_stub_handler(
-    command_label: str,
-    ticket: str,
-) -> Callable[[argparse.Namespace], int]:
-    def _handler(_args: argparse.Namespace) -> int:
-        print(
-            f"Command 'daedalus {command_label}' is not implemented yet (scheduled for {ticket}).",
-            file=sys.stderr,
-        )
-        return 2
+def _handle_benchmark(args: argparse.Namespace) -> int:
+    from daedalus.evaluation import (
+        BenchmarkRunOutcome,
+        ClipScorer,
+        EvaluationError,
+        MockClipScorer,
+        OpenClipScorer,
+        RemoteWorkerClipScorer,
+        aggregate_benchmark_scores,
+        format_benchmark_ranking_table,
+        resolve_benchmark_slots,
+        run_benchmark_stream,
+        save_benchmark_outcome,
+    )
+    from daedalus.inference import (
+        InferenceAdapter,
+        InferenceError,
+        MockAdapter,
+        RemoteColabAdapter,
+        SdxlCudaAdapter,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        WorkerValidationError,
+        validate_worker_endpoint,
+    )
+    from daedalus.runs import RunPersistenceError
 
-    return _handler
+    if args.max_prompts is not None and args.max_prompts < 1:
+        print(f"Invalid --max-prompts {args.max_prompts}: must be >= 1.", file=sys.stderr)
+        return 1
+
+    try:
+        registry = load_registry(args.registry)
+        bench_cfg = load_benchmark_config(args.config)
+        validate_benchmark_against_registry(bench_cfg, registry, source=args.config)
+    except ConfigValidationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    mode: str = "mock" if args.mock else str(args.mode)
+    adapter: InferenceAdapter
+    scorer: ClipScorer
+
+    if mode == "mock":
+        adapter = MockAdapter()
+        scorer = MockClipScorer()
+    elif mode == "remote":
+        urls: list[str] = list(args.worker_url or [])
+        tokens: list[str] = list(args.worker_token or [])
+        if not urls:
+            print(
+                "Remote benchmark mode requires at least one --worker-url and --worker-token "
+                "(or pass --mock for deterministic local execution).",
+                file=sys.stderr,
+            )
+            return 1
+        if not tokens:
+            print(
+                "Remote benchmark mode requires --worker-token matching each --worker-url.",
+                file=sys.stderr,
+            )
+            return 1
+        if len(tokens) == 1 and len(urls) > 1:
+            tokens = tokens * len(urls)
+        elif len(tokens) != len(urls):
+            print(
+                f"Mismatch between --worker-url count ({len(urls)}) and "
+                f"--worker-token count ({len(tokens)}).",
+                file=sys.stderr,
+            )
+            return 1
+
+        try:
+            endpoints = [
+                validate_worker_endpoint(
+                    url,
+                    tok,
+                    label=f"worker-{idx + 1}",
+                )
+                for idx, (url, tok) in enumerate(zip(urls, tokens, strict=True))
+            ]
+        except WorkerValidationError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        pool = WorkerPoolState(
+            entries=tuple(WorkerPoolEntry(endpoint=ep) for ep in endpoints),
+            active_worker_id=endpoints[0].worker_id,
+        )
+        adapter = RemoteColabAdapter(pool)
+        scorer = RemoteWorkerClipScorer(pool)
+    else:
+        primary_base = registry.base_models[0] if registry.base_models else None
+        adapter = SdxlCudaAdapter(base_model=primary_base)
+        scorer = OpenClipScorer()
+
+    effective_cfg = (
+        replace(bench_cfg, prompts=bench_cfg.prompts[: args.max_prompts])
+        if args.max_prompts is not None
+        else bench_cfg
+    )
+
+    try:
+        slots = resolve_benchmark_slots(effective_cfg, registry)
+        cells = []
+        for event in run_benchmark_stream(
+            bench_cfg,
+            registry,
+            adapter,
+            scorer,
+            max_prompts=args.max_prompts,
+        ):
+            cell = event.cell
+            cells.append(cell)
+            style_str = (
+                f"{cell.clip_style_score:.4f}" if cell.clip_style_score is not None else "n/a"
+            )
+            elapsed = cell.generation_seconds + cell.scoring_seconds
+            print(
+                f"  [{event.completed_cells}/{event.total_cells}] "
+                f"prompt={cell.prompt_id} | slot={cell.slot.label} | "
+                f"text={cell.clip_text_score:.4f} | style={style_str} | {elapsed:.2f}s",
+                flush=True,
+            )
+
+        aggregates = aggregate_benchmark_scores(cells)
+        scorer_model = cells[-1].scorer_model if cells else scorer.model_name
+        outcome = BenchmarkRunOutcome(
+            config=effective_cfg,
+            slots=slots,
+            cells=tuple(cells),
+            aggregates=aggregates,
+            execution_mode=mode,
+            scorer_model=scorer_model,
+            created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        )
+        record = save_benchmark_outcome(outcome, runs_dir=args.runs_dir)
+    except (EvaluationError, InferenceError, RunPersistenceError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print()
+    print(format_benchmark_ranking_table(outcome))
+    print()
+    csv_path = record.root_dir / "benchmark/scores.csv"
+    json_path = record.root_dir / "benchmark/scores.json"
+    print(f"OK benchmark: saved Run '{record.manifest.run_id}' to '{record.root_dir}'")
+    print(f"  manifest : {record.root_dir / 'manifest.json'}")
+    print(f"  scores   : {csv_path}")
+    print(f"  json     : {json_path}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -626,16 +768,47 @@ def build_parser() -> argparse.ArgumentParser:
         "benchmark",
         help="Execute a quantitative CLIP Benchmark suite and persist a Run.",
     )
-    benchmark_parser.add_argument("--config", required=True, metavar="PATH")
+    benchmark_parser.add_argument(
+        "--config",
+        default=_DEFAULT_BENCHMARK_PATH,
+        metavar="PATH",
+        help=f"Path to Benchmark suite YAML (default: {_DEFAULT_BENCHMARK_PATH}).",
+    )
     benchmark_parser.add_argument("--registry", default=_DEFAULT_REGISTRY_PATH, metavar="PATH")
     benchmark_parser.add_argument(
         "--mode",
         choices=("gpu", "remote", "mock"),
         default="remote",
+        help="Execution mode for image generation and CLIP scoring.",
     )
-    benchmark_parser.add_argument("--mock", action="store_true")
+    benchmark_parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Shortcut for --mode mock (deterministic zero-GPU execution).",
+    )
     benchmark_parser.add_argument("--runs-dir", default="runs", metavar="PATH")
-    benchmark_parser.set_defaults(handler=_make_stub_handler("benchmark", "Ticket #8"))
+    benchmark_parser.add_argument(
+        "--worker-url",
+        action="append",
+        default=None,
+        metavar="URL",
+        help="Remote GPU Worker base URL (repeatable for automatic failover).",
+    )
+    benchmark_parser.add_argument(
+        "--worker-token",
+        action="append",
+        default=None,
+        metavar="TOKEN",
+        help="Bearer token matching --worker-url (repeatable or single shared token).",
+    )
+    benchmark_parser.add_argument(
+        "--max-prompts",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Optional cap on the number of prompts from the suite to evaluate.",
+    )
+    benchmark_parser.set_defaults(handler=_handle_benchmark)
 
     return parser
 

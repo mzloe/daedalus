@@ -251,3 +251,73 @@ export async function removeWorker(workerId) {
   }
   return res.json();
 }
+
+/* ============================================================================
+ * BENCHMARK API (/api/benchmark)
+ * ========================================================================== */
+
+export async function fetchBenchmarkSuites() {
+  const res = await fetch("/api/benchmark/suites", { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Failed to load Benchmark suites");
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+/**
+ * Execute a quantitative CLIP Benchmark suite and stream NDJSON per-cell progress events.
+ */
+export async function streamBenchmarkRun(payload, { onEvent, signal } = {}) {
+  const res = await fetch("/api/benchmark/run", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/x-ndjson",
+    },
+    body: JSON.stringify(payload || {}),
+    signal,
+  });
+
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Benchmark request failed");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+
+  if (!res.body) {
+    const text = await res.text();
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (onEvent) onEvent(JSON.parse(trimmed));
+    }
+    return;
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIdx = buffer.indexOf("\n");
+    while (newlineIdx !== -1) {
+      const line = buffer.slice(0, newlineIdx).trim();
+      buffer = buffer.slice(newlineIdx + 1);
+      if (line && onEvent) {
+        onEvent(JSON.parse(line));
+      }
+      newlineIdx = buffer.indexOf("\n");
+    }
+  }
+
+  const trailing = buffer.trim();
+  if (trailing && onEvent) {
+    onEvent(JSON.parse(trailing));
+  }
+}

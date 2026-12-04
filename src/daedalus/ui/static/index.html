@@ -191,9 +191,35 @@
 
         <!-- Benchmark Header -->
         <div id="header-benchmark-bar" class="header-context">
-          <div class="header-title-group">
-            <h1 class="header-view-title">Benchmark</h1>
-            <span class="header-status-pill">CLIP Suite · Ready for Ticket #8</span>
+          <div class="header-slot-wrap benchmark-header-left">
+            <span class="header-micro-label">Suite</span>
+            <select
+              id="benchmark-suite-select"
+              class="benchmark-suite-select"
+              aria-label="Benchmark prompt suite"
+            ></select>
+            <div id="benchmark-suite-pills" class="benchmark-header-pills"></div>
+          </div>
+          <div class="header-right-meta">
+            <button
+              id="benchmark-open-gallery-btn"
+              class="header-action-btn"
+              type="button"
+              title="Browse saved Benchmark Runs in Gallery"
+            >
+              <span>Saved Runs</span>
+            </button>
+            <button
+              id="benchmark-run-btn"
+              class="primary-btn benchmark-run-btn"
+              type="button"
+              title="Execute CLIP Benchmark suite across all Slots"
+            >
+              <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="6 4 16 10 6 16 6 4" fill="currentColor" stroke="none" />
+              </svg>
+              <span id="benchmark-run-btn-label">Run Benchmark</span>
+            </button>
           </div>
         </div>
 
@@ -494,7 +520,62 @@
 
         <!-- VIEW: BENCHMARK -->
         <section id="view-benchmark" class="view-section" aria-label="Benchmark Workspace">
-          <div id="benchmark-workspace" class="module-workspace"></div>
+          <div id="benchmark-workspace" class="benchmark-workspace">
+            <div id="benchmark-notice-banner" class="compare-notice" hidden role="status" aria-live="polite"></div>
+
+            <div id="benchmark-progress" class="benchmark-progress-card" hidden aria-live="polite">
+              <div class="benchmark-progress-head">
+                <span id="benchmark-progress-status" class="benchmark-progress-status">Preparing Benchmark…</span>
+                <span id="benchmark-progress-pct" class="mono benchmark-progress-pct">0%</span>
+              </div>
+              <div class="benchmark-progress-track">
+                <div id="benchmark-progress-bar" class="benchmark-progress-fill" style="width:0%"></div>
+              </div>
+            </div>
+
+            <div id="benchmark-overview" class="benchmark-overview"></div>
+
+            <div id="benchmark-results" class="benchmark-results" hidden>
+              <div class="benchmark-chart-card">
+                <div class="benchmark-card-header">
+                  <div>
+                    <h2 class="benchmark-card-title">Alignment vs. Style Trade-off</h2>
+                    <p id="benchmark-chart-subtitle" class="benchmark-card-sub">
+                      CLIP Text-Image Alignment (X) vs. Style Centroid Similarity (Y) · Error bars show ±1 std
+                    </p>
+                  </div>
+                  <div id="benchmark-chart-badges" class="chip-row"></div>
+                </div>
+                <div id="benchmark-plotly-chart" class="benchmark-plotly-chart"></div>
+              </div>
+
+              <div class="table-card">
+                <div class="benchmark-table-header">
+                  <div>
+                    <div class="table-card-title" style="padding:0;border:none;">Slot Ranking (mean ± std)</div>
+                    <div id="benchmark-ranking-meta" class="section-hint mono"></div>
+                  </div>
+                  <div id="benchmark-export-links" class="artifact-links"></div>
+                </div>
+                <div class="table-scroll">
+                  <table id="benchmark-ranking-table" class="data-table"></table>
+                </div>
+              </div>
+
+              <div class="table-card">
+                <div class="benchmark-table-header">
+                  <div>
+                    <div class="table-card-title" style="padding:0;border:none;">Per-Prompt Breakdown</div>
+                    <div class="section-hint">Click any generated thumbnail to inspect in Lightbox</div>
+                  </div>
+                  <span id="benchmark-cells-count" class="mono value-pill">0 cells</span>
+                </div>
+                <div class="table-scroll">
+                  <table id="benchmark-per-prompt-table" class="data-table benchmark-detail-table"></table>
+                </div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- VIEW: SCRATCH DDPM -->

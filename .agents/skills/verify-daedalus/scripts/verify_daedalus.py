@@ -1894,6 +1894,160 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_drive_benchmark(args: argparse.Namespace) -> int:
+    """Drive the CLIP Benchmark workspace (suite, Plotly chart, tables, disk persistence)."""
+    state_dir = Path(args.state_dir).resolve()
+    info = _load_state(state_dir)
+    url = str(info["url"])
+    runs_dir = Path(str(info["runs_dir"]))
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(str(info["proof_dir"]))
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    from playwright.sync_api import sync_playwright
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    assertions: dict[str, Any] = {}
+    screenshots: list[str] = []
+
+    def capture(page: Any, name: str) -> str:
+        path = proof_dir / name
+        page.screenshot(path=str(path), full_page=False)
+        screenshots.append(str(path))
+        return str(path)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        page.on(
+            "console",
+            lambda msg: console_errors.append(f"[{msg.type}] {msg.text}")
+            if msg.type == "error"
+            else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.goto(url, wait_until="networkidle", timeout=30_000)
+        page.wait_for_selector("#nav-benchmark", state="visible", timeout=15_000)
+        page.click("#nav-benchmark")
+        page.wait_for_selector("#benchmark-suite-select option", state="attached", timeout=15_000)
+        page.wait_for_selector(
+            "#benchmark-overview .workspace-intro-card", state="visible", timeout=15_000
+        )
+        capture(page, "bench_01_overview.png")
+
+        suite_options = page.locator("#benchmark-suite-select option").count()
+        assertions["suite_options_loaded"] = suite_options >= 1
+
+        # Trigger live CLIP Benchmark run in mock mode
+        page.click("#benchmark-run-btn")
+        page.wait_for_selector("#benchmark-results:not([hidden])", state="visible", timeout=30_000)
+        page.wait_for_selector(
+            "#benchmark-progress-bar.is-complete", state="attached", timeout=60_000
+        )
+        page.wait_for_selector(
+            "#benchmark-plotly-chart.js-plotly-plot svg.main-svg",
+            state="visible",
+            timeout=20_000,
+        )
+        page.wait_for_timeout(350)
+        capture(page, "bench_02_plotly_and_ranking.png")
+
+        plotly_box = page.locator("#benchmark-plotly-chart.js-plotly-plot").bounding_box()
+        ranking_rows = page.locator("#benchmark-ranking-table tbody tr").count()
+        per_prompt_rows = page.locator("#benchmark-per-prompt-table tbody tr").count()
+        assertions["plotly_chart_visible_and_sized"] = bool(
+            plotly_box and plotly_box["width"] >= 400 and plotly_box["height"] >= 260
+        )
+        assertions["ranking_rows_count"] = ranking_rows
+        assertions["per_prompt_rows_count"] = per_prompt_rows
+        assertions["has_export_links"] = (
+            page.locator("#benchmark-csv-link").count() == 1
+            and page.locator("#benchmark-json-link").count() == 1
+        )
+
+        # Scroll down to capture Per-Prompt Breakdown with thumbnails
+        page.locator("#benchmark-per-prompt-table").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        capture(page, "bench_03_per_prompt_table.png")
+
+        # Click first generated thumbnail to confirm Lightbox zoom works
+        page.locator(".benchmark-thumb-btn").first.click()
+        page.wait_for_selector("#lightbox-modal:not([hidden])", state="visible", timeout=10_000)
+        capture(page, "bench_04_thumbnail_lightbox.png")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#lightbox-modal[hidden]", state="attached", timeout=10_000)
+
+        # Inspect saved Benchmark Run in Runs Gallery
+        page.locator("#benchmark-inspect-saved-btn").scroll_into_view_if_needed()
+        page.click("#benchmark-inspect-saved-btn")
+        page.wait_for_selector("#run-inspector:not([hidden])", state="visible", timeout=15_000)
+        page.wait_for_selector(
+            "#run-benchmark-section:not([hidden])", state="visible", timeout=15_000
+        )
+        page.wait_for_timeout(200)
+        capture(page, "bench_05_saved_in_gallery.png")
+
+        browser.close()
+
+    # Verify disk artifacts for the persisted Benchmark Run
+    bench_manifests = sorted(
+        (
+            p
+            for p in runs_dir.glob("*/manifest.json")
+            if p.parent.name != "showcase"
+            and json.loads(p.read_text(encoding="utf-8")).get("kind") == "benchmark"
+            and "style-tradeoff-suite" in p.parent.name
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    assertions["saved_benchmark_run_found"] = len(bench_manifests) >= 1
+    if bench_manifests:
+        run_dir = bench_manifests[0].parent
+        assertions["saved_run_id"] = run_dir.name
+        assertions["scores_csv_exists"] = (run_dir / "benchmark" / "scores.csv").is_file()
+        assertions["scores_json_exists"] = (run_dir / "benchmark" / "scores.json").is_file()
+        bench_pngs = list((run_dir / "benchmark" / "images").glob("*.png"))
+        assertions["saved_benchmark_png_count"] = len(bench_pngs)
+    else:
+        assertions["scores_csv_exists"] = False
+        assertions["scores_json_exists"] = False
+        assertions["saved_benchmark_png_count"] = 0
+
+    passed = (
+        not console_errors
+        and not page_errors
+        and bool(assertions["suite_options_loaded"])
+        and bool(assertions["plotly_chart_visible_and_sized"])
+        and int(assertions["ranking_rows_count"]) >= 2
+        and int(assertions["per_prompt_rows_count"]) >= 4
+        and bool(assertions["has_export_links"])
+        and bool(assertions["saved_benchmark_run_found"])
+        and bool(assertions["scores_csv_exists"])
+        and bool(assertions["scores_json_exists"])
+        and int(assertions["saved_benchmark_png_count"]) >= 4
+    )
+
+    report = {
+        "passed": passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "benchmark_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verify Daedalus Studio UI and Run persistence.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1948,6 +2102,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive_wrk.add_argument("--state-dir", required=True)
     p_drive_wrk.add_argument("--proof-dir", default=None)
     p_drive_wrk.set_defaults(func=cmd_drive_worker)
+
+    p_drive_bench = sub.add_parser(
+        "drive-benchmark",
+        help="Drive live CLIP Benchmark workspace (Plotly chart, tables, disk artifacts).",
+    )
+    p_drive_bench.add_argument("--state-dir", required=True)
+    p_drive_bench.add_argument("--proof-dir", default=None)
+    p_drive_bench.set_defaults(func=cmd_drive_benchmark)
 
     p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
     p_clean.add_argument("--state-dir", required=True)

@@ -67,11 +67,16 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-co
 # Live Remote Worker Pool (two real local Workers, HTTP 401 auth, live Compare & real disconnect failover; uses --mode local):
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-worker \
   --state-dir "$VERIFY_DIR"
+
+# Live Quantitative CLIP Benchmark (offline Plotly chart, ranking tables, CSV/JSON artifacts; requires --mode mock):
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-benchmark \
+  --state-dir "$VERIFY_DIR"
 ```
 
 Key stable handles:
 - Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-comparison`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-status-label`, `#worker-status-dot`, `#worker-modal`, `#worker-endpoints-list`, `#worker-add-form`, `#worker-url-input`, `#worker-token-input`, `#worker-label-input`, `#worker-add-btn`, `#workspace-header`, `#workspace-canvas`
 - Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#slot-editor-popover`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
+- Benchmark workspace: `#header-benchmark-bar`, `#benchmark-suite-select`, `#benchmark-suite-pills`, `#benchmark-run-btn`, `#benchmark-open-gallery-btn`, `#view-benchmark`, `#benchmark-notice-banner`, `#benchmark-progress`, `#benchmark-progress-bar`, `#benchmark-overview`, `#benchmark-results`, `#benchmark-plotly-chart`, `#benchmark-ranking-table`, `#benchmark-per-prompt-table`, `#benchmark-csv-link`, `#benchmark-json-link`, `#benchmark-inspect-saved-btn`
 - Scratch DDPM workspace: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`, `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-run-btn`
 - Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
 
@@ -96,7 +101,7 @@ Confirm after cleanup that `$VERIFY_DIR/proof/report.json` and all `.png` screen
 
 ## Helpers
 
-- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
+- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, `drive-benchmark`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
 
 ## Feature Map
 

@@ -227,13 +227,29 @@ def test_cli_parses_all_domain_subcommands_cleanly() -> None:
     assert bench_args.mock is True
 
 
-def test_cli_stub_subcommands_report_unimplemented_clearly(
+def test_cli_benchmark_subcommand_executes_mock_suite(
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    exit_code = main(["benchmark", "--config", "configs/benchmark_styles.yaml", "--mock"])
+    runs_dir = tmp_path / "runs"
+    exit_code = main(
+        [
+            "benchmark",
+            "--config",
+            "configs/benchmark_styles.yaml",
+            "--registry",
+            "configs/registry.yaml",
+            "--mock",
+            "--max-prompts",
+            "1",
+            "--runs-dir",
+            str(runs_dir),
+        ]
+    )
     captured = capsys.readouterr()
-    assert exit_code == 2
-    assert "not implemented" in captured.err.lower()
+    assert exit_code == 0
+    assert "OK benchmark:" in captured.out
+    assert "SDXL Base" in captured.out
 
 
 def test_cli_ui_rejects_invalid_port_and_missing_registry(

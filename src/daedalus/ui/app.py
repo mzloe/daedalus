@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from daedalus import __version__
@@ -33,6 +34,7 @@ from daedalus.ui.presenter import (
     serialize_run_summary,
 )
 from daedalus.ui.records import StudioConfig, StudioExtensionSlot
+from daedalus.ui.routers.benchmark import create_benchmark_router
 from daedalus.ui.routers.compare import create_compare_router
 from daedalus.ui.routers.workers import (
     WorkerPoolStore,
@@ -42,6 +44,15 @@ from daedalus.ui.routers.workers import (
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@lru_cache(maxsize=1)
+def _load_offline_plotly_js() -> bytes:
+    """Load the bundled offline plotly.min.js once from the installed plotly package."""
+    import plotly.offline  # type: ignore[import-untyped]
+
+    js_source = str(plotly.offline.get_plotlyjs())
+    return js_source.encode("utf-8")
 
 STUDIO_EXTENSION_PREFIXES: dict[StudioExtensionSlot, str] = {
     "ddpm": "/api/ddpm",
@@ -110,6 +121,14 @@ def create_studio_app(
         if not index_path.is_file():
             raise HTTPException(status_code=500, detail="Studio index.html asset missing.")
         return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/vendor/plotly.min.js", include_in_schema=False)
+    def serve_vendor_plotly() -> Response:
+        return Response(
+            content=_load_offline_plotly_js(),
+            media_type="application/javascript; charset=utf-8",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
     @app.get("/api/health")
     def api_health() -> dict[str, object]:
@@ -215,6 +234,7 @@ def create_studio_app(
         "ddpm": create_ddpm_router(config, resolved_registry),
         "compare": create_compare_router(config, resolved_registry, worker_pool=pool_store),
         "workers": create_workers_router(config, pool_store),
+        "benchmark": create_benchmark_router(config, resolved_registry, worker_pool=pool_store),
     }
     if extension_routers:
         mounted_routers.update(extension_routers)

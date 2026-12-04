@@ -79,6 +79,27 @@ export const state = {
     error: null,
     loaded: false,
   },
+
+  // Benchmark workspace state
+  benchmark: {
+    suites: [],
+    selectedSuiteId: null,
+    executionAvailable: false,
+    unavailableReason: null,
+    mode: "local",
+    loaded: false,
+    running: false,
+    totalPrompts: 0,
+    totalSlots: 0,
+    totalCells: 0,
+    completedCells: 0,
+    scorerModel: "",
+    activeSuite: null,
+    cells: [],
+    aggregates: [],
+    savedRun: null,
+    error: null,
+  },
 };
 
 export function escapeHtml(value) {
