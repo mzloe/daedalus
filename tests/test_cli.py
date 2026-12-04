@@ -230,7 +230,7 @@ def test_cli_parses_all_domain_subcommands_cleanly() -> None:
 def test_cli_stub_subcommands_report_unimplemented_clearly(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    exit_code = main(["worker", "--mock"])
+    exit_code = main(["benchmark", "--config", "configs/benchmark_styles.yaml", "--mock"])
     captured = capsys.readouterr()
     assert exit_code == 2
     assert "not implemented" in captured.err.lower()

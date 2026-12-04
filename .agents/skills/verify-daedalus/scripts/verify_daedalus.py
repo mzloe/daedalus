@@ -1443,9 +1443,419 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
+def _stop_pid_group(pid: int, proc: subprocess.Popen[bytes] | None = None) -> None:
+    if proc is not None and proc.poll() is not None:
+        return
+    if not _pid_alive(pid):
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    if proc is not None:
+        try:
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        deadline = time.monotonic() + 5.0
+        while _pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.15)
+    if _pid_alive(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        if proc is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+
+def _wait_for_worker_ready(
+    url: str,
+    token: str,
+    *,
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "unknown"
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(
+                f"daedalus worker exited early with code {exit_code}.\nLog output:\n{tail}"
+            )
+        try:
+            req = urllib.request.Request(
+                f"{url}/health",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if payload.get("status") == "ok":
+                        return dict(payload)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+        time.sleep(0.2)
+    raise RuntimeError(
+        f"daedalus worker did not become ready at {url} within {timeout_s}s: {last_err}"
+    )
+
+
+def _launch_local_mock_worker(
+    *,
+    state_dir: Path,
+    registry_path: Path,
+    host: str,
+    label: str,
+    token: str,
+    slug: str,
+) -> tuple[subprocess.Popen[bytes], str, int, Path]:
+    port = _pick_ephemeral_port(host)
+    url = f"http://{host}:{port}"
+    log_path = state_dir / f"{slug}.log"
+    daedalus_bin = Path(sys.executable).parent / "daedalus"
+    base_cmd = (
+        [str(daedalus_bin)]
+        if daedalus_bin.is_file()
+        else [sys.executable, "-m", "daedalus.cli"]
+    )
+    cmd = [
+        *base_cmd,
+        "worker",
+        "--mock",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--registry",
+        str(registry_path),
+        "--token",
+        token,
+        "--label",
+        label,
+    ]
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_worker_ready(url, token, proc=proc, log_path=log_path)
+    except Exception:
+        _stop_pid_group(proc.pid)
+        log_file.close()
+        raise
+    log_file.close()
+    return proc, url, port, log_path
+
+
+def cmd_drive_worker(args: argparse.Namespace) -> int:
+    """Drive real 2-Worker pool registration, live HTTP Compare, and real disconnect failover."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    studio_url = str(state["url"])
+    registry_path = Path(state["registry_path"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    host = "127.0.0.1"
+    tok1 = "verify-worker-token-primary-01"
+    tok2 = "verify-worker-token-backup-02"
+    workers_file = state_dir / "workers.json"
+
+    proc1: subprocess.Popen[bytes] | None = None
+    proc2: subprocess.Popen[bytes] | None = None
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    try:
+        proc1, w1_url, w1_port, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host=host,
+            label="Worker 1",
+            token=tok1,
+            slug="worker1",
+        )
+        proc2, w2_url, w2_port, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host=host,
+            label="Worker 2",
+            token=tok2,
+            slug="worker2",
+        )
+        workers_file.write_text(
+            json.dumps(
+                {
+                    "worker1": {"pid": proc1.pid, "url": w1_url, "port": w1_port},
+                    "worker2": {"pid": proc2.pid, "url": w2_url, "port": w2_port},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Verify real Worker HTTP 401 auth boundary directly before driving UI
+        unauth_status: int | None = None
+        try:
+            urllib.request.urlopen(f"{w1_url}/health", timeout=3.0)
+        except urllib.error.HTTPError as exc:
+            unauth_status = exc.code
+        assertions["worker1_rejects_unauthenticated_401"] = unauth_status == 401
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                executable_path=CHROMIUM_PATH,
+                headless=True,
+                args=["--no-sandbox", "--disable-gpu"],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+            )
+            page = context.new_page()
+
+            def _on_console(msg: Any) -> None:
+                if msg.type == "error":
+                    console_errors.append(str(msg.text))
+
+            page.on("console", _on_console)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1. Open Studio in Local CPU mode (NOT --mock!)
+            page.goto(studio_url, wait_until="networkidle", timeout=30000)
+            page.locator("#worker-status-btn").wait_for(state="visible", timeout=15000)
+            page.wait_for_timeout(200)
+            assertions["initial_status_is_local_cpu"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Local CPU"
+            )
+
+            # 2. Open Worker Pool modal, add Worker 1 & Worker 2, test both
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.locator("#worker-url-input").fill(w1_url)
+            page.locator("#worker-token-input").fill(tok1)
+            page.locator("#worker-label-input").fill("Worker 1")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").first.wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(250)
+
+            assertions["sidebar_connected_1_after_w1"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (1)"
+            )
+
+            page.locator("#worker-url-input").fill(w2_url)
+            page.locator("#worker-token-input").fill(tok2)
+            page.locator("#worker-label-input").fill("Worker 2")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").nth(1).wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(250)
+
+            # Click Test on both configured Workers
+            page.locator("#worker-endpoints-list [data-worker-test]").nth(0).click()
+            page.wait_for_timeout(300)
+            page.locator("#worker-endpoints-list [data-worker-test]").nth(1).click()
+            page.wait_for_timeout(300)
+
+            assertions["sidebar_connected_2_after_w2"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (2)"
+            )
+            assertions["both_workers_healthy_in_modal"] = (
+                page.locator('#worker-endpoints-list [data-worker-healthy="true"]').count() == 2
+            )
+
+            shot_1 = proof_dir / "worker_01_modal_two_connected.png"
+            page.screenshot(path=str(shot_1))
+            screenshots.append(str(shot_1))
+
+            page.locator("#worker-modal-close").click()
+            page.wait_for_timeout(150)
+
+            # 3. Run live 3-Slot Comparison over real HTTP to Worker 1
+            prompt_1 = "a glowing crystal phoenix soaring over an obsidian canyon at dusk"
+            page.locator("#composer-prompt").fill(prompt_1)
+            page.locator("#composer-submit").click()
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(
+                2
+            ).wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(450)
+
+            run1_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            assertions["run1_id"] = run1_id
+            worker_tags_1 = [
+                page.locator("#compare-arena-grid .arena-worker-tag").nth(i).inner_text().strip()
+                for i in range(page.locator("#compare-arena-grid .arena-worker-tag").count())
+            ]
+            assertions["run1_worker_tags"] = worker_tags_1
+            assertions["run1_all_slots_on_worker1"] = worker_tags_1 == [
+                "Worker 1",
+                "Worker 1",
+                "Worker 1",
+            ]
+            assertions["run1_images_loaded"] = page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.querySelectorAll('#compare-arena-grid img'));
+                    return imgs.length === 3 && imgs.every(
+                        i => i.complete && i.naturalWidth >= 768
+                    );
+                }"""
+            )
+
+            shot_2 = proof_dir / "worker_02_live_comparison_worker1.png"
+            page.screenshot(path=str(shot_2))
+            screenshots.append(str(shot_2))
+
+            # 4. Real disconnect: kill Worker 1's actual process!
+            _stop_pid_group(proc1.pid, proc=proc1)
+            assertions["worker1_process_stopped"] = (
+                proc1.poll() is not None and not _pid_alive(proc1.pid)
+            )
+
+            # Reset Compare and submit a 2nd 3-Slot Comparison -> automatic failover to Worker 2!
+            page.locator("#arena-reset-btn").click()
+            page.locator("#compare-hero").wait_for(state="visible", timeout=10000)
+            prompt_2 = "a floating botanical conservatory illuminated by warm amber lanterns"
+            page.locator("#composer-prompt").fill(prompt_2)
+            page.locator("#composer-submit").click()
+
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(
+                2
+            ).wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(500)
+
+            run2_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            assertions["run2_id"] = run2_id
+            notice_text = page.locator("#compare-notice-banner").inner_text()
+            assertions["failover_banner_visible"] = page.locator(
+                "#compare-notice-banner"
+            ).is_visible()
+            assertions["failover_banner_mentions_workers"] = (
+                "Worker 1" in notice_text and "Worker 2" in notice_text
+            )
+            worker_tags_2 = [
+                page.locator("#compare-arena-grid .arena-worker-tag").nth(i).inner_text().strip()
+                for i in range(page.locator("#compare-arena-grid .arena-worker-tag").count())
+            ]
+            assertions["run2_worker_tags"] = worker_tags_2
+            assertions["run2_failed_over_to_worker2"] = worker_tags_2 == [
+                "Worker 2",
+                "Worker 2",
+                "Worker 2",
+            ]
+            assertions["sidebar_updated_to_connected_1"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (1)"
+            )
+
+            shot_3 = proof_dir / "worker_03_failover_to_worker2.png"
+            page.screenshot(path=str(shot_3))
+            screenshots.append(str(shot_3))
+
+            # 5. Open Worker Pool modal to inspect updated Offline / Primary badges
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.wait_for_timeout(300)
+            assertions["modal_shows_1_healthy_1_offline"] = (
+                page.locator('#worker-endpoints-list [data-worker-healthy="true"]').count() == 1
+                and page.locator('#worker-endpoints-list [data-worker-healthy="false"]').count()
+                == 1
+            )
+
+            shot_4 = proof_dir / "worker_04_modal_after_failover.png"
+            page.screenshot(path=str(shot_4))
+            screenshots.append(str(shot_4))
+
+            browser.close()
+    finally:
+        if proc1 is not None:
+            _stop_pid_group(proc1.pid, proc=proc1)
+        if proc2 is not None:
+            _stop_pid_group(proc2.pid, proc=proc2)
+        workers_file.unlink(missing_ok=True)
+
+    # Verify disk side effects for both remote Runs
+    assert assertions.get("run1_id") and assertions.get("run2_id")
+    r1_dir = runs_dir / str(assertions["run1_id"])
+    r2_dir = runs_dir / str(assertions["run2_id"])
+    m1 = json.loads((r1_dir / "manifest.json").read_text(encoding="utf-8"))
+    m2 = json.loads((r2_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    disk_checks = {
+        "run1_execution_mode": m1.get("parameters", {}).get("execution_mode"),
+        "run2_execution_mode": m2.get("parameters", {}).get("execution_mode"),
+        "run1_worker_labels": [s.get("worker_label") for s in m1.get("slots", [])],
+        "run2_worker_labels": [s.get("worker_label") for s in m2.get("slots", [])],
+        "run1_pngs_exist": all(
+            (r1_dir / s["image_relpath"]).is_file() for s in m1.get("slots", [])
+        ),
+        "run2_pngs_exist": all(
+            (r2_dir / s["image_relpath"]).is_file() for s in m2.get("slots", [])
+        ),
+        "total_runs_on_disk": len(list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["worker1_rejects_unauthenticated_401"]
+        and assertions["initial_status_is_local_cpu"]
+        and assertions["sidebar_connected_1_after_w1"]
+        and assertions["sidebar_connected_2_after_w2"]
+        and assertions["both_workers_healthy_in_modal"]
+        and assertions["run1_all_slots_on_worker1"]
+        and assertions["run1_images_loaded"]
+        and assertions["worker1_process_stopped"]
+        and assertions["failover_banner_visible"]
+        and assertions["failover_banner_mentions_workers"]
+        and assertions["run2_failed_over_to_worker2"]
+        and assertions["sidebar_updated_to_connected_1"]
+        and assertions["modal_shows_1_healthy_1_offline"]
+        and disk_checks["run1_execution_mode"] == "remote"
+        and disk_checks["run2_execution_mode"] == "remote"
+        and disk_checks["run1_worker_labels"] == ["Worker 1", "Worker 1", "Worker 1"]
+        and disk_checks["run2_worker_labels"] == ["Worker 2", "Worker 2", "Worker 2"]
+        and disk_checks["run1_pngs_exist"]
+        and disk_checks["run2_pngs_exist"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": studio_url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "worker_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).resolve()
     state_file = state_dir / "server.json"
+    workers_file = state_dir / "workers.json"
     proof_dir = state_dir / "proof"
 
     killed_pid: int | None = None
@@ -1454,16 +1864,19 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         pid = int(state["pid"])
         proof_dir = Path(state.get("proof_dir", proof_dir))
         if _pid_alive(pid):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            deadline = time.monotonic() + 5.0
-            while _pid_alive(pid) and time.monotonic() < deadline:
-                time.sleep(0.2)
-            if _pid_alive(pid):
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+            _stop_pid_group(pid)
             killed_pid = pid
         state_file.unlink(missing_ok=True)
+
+    stopped_worker_pids: list[int] = []
+    if workers_file.is_file():
+        workers_meta = json.loads(workers_file.read_text(encoding="utf-8"))
+        for info in workers_meta.values():
+            w_pid = int(info["pid"])
+            if _pid_alive(w_pid):
+                _stop_pid_group(w_pid)
+                stopped_worker_pids.append(w_pid)
+        workers_file.unlink(missing_ok=True)
 
     surviving_proof = sorted(str(p) for p in proof_dir.glob("*")) if proof_dir.is_dir() else []
     print(
@@ -1471,6 +1884,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             {
                 "cleaned": True,
                 "stopped_pid": killed_pid,
+                "stopped_worker_pids": stopped_worker_pids,
                 "proof_dir": str(proof_dir),
                 "surviving_proof_files": surviving_proof,
             },
@@ -1526,6 +1940,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive_cmp.add_argument("--state-dir", required=True)
     p_drive_cmp.add_argument("--proof-dir", default=None)
     p_drive_cmp.set_defaults(func=cmd_drive_compare)
+
+    p_drive_wrk = sub.add_parser(
+        "drive-worker",
+        help="Launch two real local Workers and drive Pool registration + disconnect failover.",
+    )
+    p_drive_wrk.add_argument("--state-dir", required=True)
+    p_drive_wrk.add_argument("--proof-dir", default=None)
+    p_drive_wrk.set_defaults(func=cmd_drive_worker)
 
     p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
     p_clean.add_argument("--state-dir", required=True)

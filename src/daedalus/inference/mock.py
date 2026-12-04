@@ -516,14 +516,16 @@ class MockAdapter:
         canvas_size: int = 512,
         strip_panel_size: int = 160,
         simulated_delay_seconds: float = 0.0,
+        worker_label: str = "mock-local",
     ) -> None:
         self._canvas_size = canvas_size
         self._strip_panel_size = strip_panel_size
         self._simulated_delay_seconds = max(0.0, simulated_delay_seconds)
+        self._worker_label = worker_label
 
     @property
     def label(self) -> str:
-        return "mock-local"
+        return self._worker_label
 
     def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
         """Render a deterministic stylized PNG and optional denoising strip for one Slot."""

@@ -22,9 +22,11 @@ from daedalus.inference import (
     InferenceAdapter,
     InferenceError,
     MockAdapter,
+    RemoteColabAdapter,
     SlotGenerationResult,
     SlotGenerator,
     SlotSpec,
+    WorkerFailoverEvent,
     persist_blind_decision,
     plan_comparison,
     run_comparison_stream,
@@ -42,6 +44,7 @@ from daedalus.ui.presenter import (
     serialize_run_summary,
 )
 from daedalus.ui.records import StudioConfig
+from daedalus.ui.routers.workers import WorkerPoolStore
 
 
 def _image_to_png_data_url(image: Image.Image) -> str:
@@ -144,25 +147,47 @@ def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
 def _resolve_adapter(
     config: StudioConfig,
     override_adapter: InferenceAdapter | SlotGenerator | None,
-) -> tuple[InferenceAdapter | SlotGenerator | None, str | None]:
+    worker_pool: WorkerPoolStore | None,
+    *,
+    failover_sink: list[WorkerFailoverEvent] | None = None,
+) -> tuple[InferenceAdapter | SlotGenerator | None, str, str | None]:
     if override_adapter is not None:
-        return override_adapter, None
+        return override_adapter, config.mode, None
+    if worker_pool is not None and worker_pool.state.entries:
+        remote = RemoteColabAdapter(
+            worker_pool.state,
+            client_factory=worker_pool.client_factory,
+            on_failover=(failover_sink.append if failover_sink is not None else None),
+            on_state_change=worker_pool.set_state,
+        )
+        return remote, "remote", None
     if config.mode == "mock":
-        return MockAdapter(), None
+        return MockAdapter(), "mock", None
     if config.mode == "local":
-        return None, (
-            "Live SDXL Comparisons are unavailable in Local CPU mode. "
-            "Launch with 'daedalus ui --mock' for instant zero-GPU mode, "
-            "or attach a remote GPU Worker via Worker Pool (Ticket #7)."
+        return (
+            None,
+            "local",
+            (
+                "Live SDXL Comparisons are unavailable in Local CPU mode. "
+                "Attach a remote GPU Worker in Worker Pool or launch with 'daedalus ui --mock'."
+            ),
         )
     if config.mode == "remote":
-        return None, (
-            "No remote GPU Worker is connected yet. "
-            "Attach a Worker URL in Worker Pool (Ticket #7) or launch with 'daedalus ui --mock'."
+        return (
+            None,
+            "remote",
+            (
+                "No remote GPU Worker is connected yet. "
+                "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
+            ),
         )
-    return None, (
-        "Local GPU SDXL adapter is not attached yet (Ticket #7). "
-        "Launch with 'daedalus ui --mock' for deterministic local mode."
+    return (
+        None,
+        "gpu",
+        (
+            "Local GPU SDXL adapter requires a local CUDA worker or remote Worker Pool endpoint. "
+            "Attach a Worker in Worker Pool or launch with 'daedalus ui --mock'."
+        ),
     )
 
 
@@ -216,6 +241,7 @@ def create_compare_router(
     registry: Registry,
     *,
     adapter: InferenceAdapter | SlotGenerator | None = None,
+    worker_pool: WorkerPoolStore | None = None,
 ) -> APIRouter:
     """Create the FastAPI router mounted at `/api/compare`."""
     router = APIRouter(tags=["compare"])
@@ -230,10 +256,14 @@ def create_compare_router(
         except ComparisonValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        resolved_adapter, unavailable_reason = _resolve_adapter(config, adapter)
+        resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
+            config,
+            adapter,
+            worker_pool,
+        )
         return _serialize_plan(
             plan,
-            mode=config.mode,
+            mode=effective_mode,
             execution_available=resolved_adapter is not None,
             unavailable_reason=unavailable_reason,
         )
@@ -248,7 +278,13 @@ def create_compare_router(
         except ComparisonValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        resolved_adapter, unavailable_reason = _resolve_adapter(config, adapter)
+        failover_events: list[WorkerFailoverEvent] = []
+        resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
+            config,
+            adapter,
+            worker_pool,
+            failover_sink=failover_events,
+        )
         if resolved_adapter is None:
             raise HTTPException(
                 status_code=503,
@@ -264,7 +300,7 @@ def create_compare_router(
                     "event": "plan",
                     "plan": _serialize_plan(
                         plan,
-                        mode=config.mode,
+                        mode=effective_mode,
                         execution_available=True,
                         unavailable_reason=None,
                     ),
@@ -273,6 +309,7 @@ def create_compare_router(
 
             collected: list[SlotGenerationResult] = []
             stream = run_comparison_stream(plan, resolved_adapter)
+            emitted_failovers = 0
             try:
                 for slot in plan.slots:
                     yield _ndjson_line(
@@ -283,6 +320,20 @@ def create_compare_router(
                         }
                     )
                     result = next(stream)
+                    while emitted_failovers < len(failover_events):
+                        fo = failover_events[emitted_failovers]
+                        emitted_failovers += 1
+                        yield _ndjson_line(
+                            {
+                                "event": "worker_failover",
+                                "slot_index": fo.slot_index,
+                                "from_worker_id": fo.from_worker_id,
+                                "from_worker_label": fo.from_worker_label,
+                                "to_worker_id": fo.to_worker_id,
+                                "to_worker_label": fo.to_worker_label,
+                                "reason": fo.reason,
+                            }
+                        )
                     collected.append(result)
                     yield _ndjson_line(
                         {
@@ -305,7 +356,7 @@ def create_compare_router(
                 outcome = ComparisonOutcome(
                     plan=plan,
                     results=tuple(collected),
-                    execution_mode=config.mode,
+                    execution_mode=effective_mode,
                     created_at=created_at,
                 )
                 saved_record = save_comparison_outcome(
@@ -322,7 +373,27 @@ def create_compare_router(
                     }
                 )
             except (InferenceError, RunPersistenceError, Exception) as exc:
-                yield _ndjson_line({"event": "error", "detail": str(exc)})
+                while emitted_failovers < len(failover_events):
+                    fo = failover_events[emitted_failovers]
+                    emitted_failovers += 1
+                    yield _ndjson_line(
+                        {
+                            "event": "worker_failover",
+                            "slot_index": fo.slot_index,
+                            "from_worker_id": fo.from_worker_id,
+                            "from_worker_label": fo.from_worker_label,
+                            "to_worker_id": fo.to_worker_id,
+                            "to_worker_label": fo.to_worker_label,
+                            "reason": fo.reason,
+                        }
+                    )
+                yield _ndjson_line(
+                    {
+                        "event": "error",
+                        "detail": str(exc),
+                        "completed_slots": len(collected),
+                    }
+                )
 
         return StreamingResponse(
             _event_stream(),

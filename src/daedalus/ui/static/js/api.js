@@ -169,3 +169,85 @@ export async function updateComparisonBlind(runId, payload) {
   }
   return res.json();
 }
+
+/* ============================================================================
+ * WORKER POOL API (/api/workers)
+ * ========================================================================== */
+
+export async function fetchWorkers() {
+  const res = await fetch("/api/workers", { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Failed to load Worker Pool");
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+export async function addWorker({ url, token, label = "", activate = false }) {
+  const res = await fetch("/api/workers", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      url,
+      token,
+      label: label || null,
+      activate: Boolean(activate),
+    }),
+  });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Could not add Worker");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function testWorker(workerId) {
+  const res = await fetch(`/api/workers/${encodeURIComponent(workerId)}/test`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Worker health check failed");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function activateWorker(workerId) {
+  const res = await fetch(`/api/workers/${encodeURIComponent(workerId)}/activate`, {
+    method: "POST",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Could not switch active Worker");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}
+
+export async function removeWorker(workerId) {
+  const res = await fetch(`/api/workers/${encodeURIComponent(workerId)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) {
+    const detail = await _readErrorDetail(res, "Could not remove Worker");
+    const err = new Error(detail);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
+  }
+  return res.json();
+}

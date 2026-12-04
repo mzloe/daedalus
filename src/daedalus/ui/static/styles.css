@@ -446,6 +446,11 @@ button {
   box-shadow: 0 0 8px rgba(122, 167, 247, 0.5);
 }
 
+.status-dot.status-degraded {
+  background: var(--danger);
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.6);
+}
+
 /* ============================================================================
  * MAIN WORKSPACE COLUMN + SLIM HEADER
  * ========================================================================== */
@@ -1333,6 +1338,17 @@ button {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent-hover);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.arena-worker-tag {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-subtle);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -2397,6 +2413,10 @@ button {
   gap: 16px;
 }
 
+.worker-modal-card {
+  max-width: 620px;
+}
+
 .worker-summary-banner {
   display: flex;
   align-items: center;
@@ -2408,10 +2428,26 @@ button {
   border: 1px solid var(--border-subtle);
 }
 
+.worker-summary-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.worker-summary-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
 .worker-endpoint-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .worker-endpoint-row {
@@ -2423,6 +2459,115 @@ button {
   border-radius: var(--radius-sm);
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--border-subtle);
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.worker-endpoint-row.is-active {
+  border-color: rgba(74, 222, 128, 0.34);
+  background: rgba(74, 222, 128, 0.045);
+}
+
+.worker-endpoint-row.is-unhealthy {
+  border-color: rgba(248, 113, 113, 0.34);
+  background: rgba(248, 113, 113, 0.045);
+}
+
+.worker-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.worker-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.worker-row-url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-row-health {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.worker-row-health.is-ok {
+  color: var(--text-muted);
+}
+
+.worker-row-health.is-err {
+  color: #fca5a5;
+}
+
+.worker-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.badge-worker-primary {
+  background: rgba(226, 120, 120, 0.18);
+  border: 1px solid rgba(226, 120, 120, 0.38);
+  color: var(--accent-hover);
+}
+
+.badge-worker-unhealthy {
+  background: rgba(248, 113, 113, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.34);
+  color: #fca5a5;
+}
+
+.worker-add-form {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.worker-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.worker-form-grid #worker-label-input {
+  grid-column: 1 / -1;
+}
+
+.worker-form-feedback {
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+}
+
+.worker-form-feedback.is-success {
+  background: rgba(74, 222, 128, 0.1);
+  border-color: rgba(74, 222, 128, 0.3);
+  color: #86efac;
+}
+
+.worker-form-feedback.is-error {
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.34);
+  color: #fecaca;
+}
+
+.worker-form-feedback.is-info {
+  background: rgba(122, 167, 247, 0.1);
+  border-color: rgba(122, 167, 247, 0.28);
+  color: #bfdbfe;
+}
+
+.worker-add-btn {
+  padding: 6px 13px;
+  font-size: 12.5px;
 }
 
 /* Lightbox */
@@ -2511,7 +2656,7 @@ button {
 /* Toasts */
 .toast-container {
   position: fixed;
-  bottom: 20px;
+  top: 64px;
   right: 20px;
   display: flex;
   flex-direction: column;

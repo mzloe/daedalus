@@ -23,4 +23,4 @@ Preconditions:
 
 ## Gotchas
 
-- Remote Worker Pool HTTP registration, bearer-token authentication, and live health polling wire into `/api/workers` and `#worker-modal` in Ticket #7.
+- See [Worker Pool & Remote GPU Worker](./worker-pool.md) for the live two-Worker registration, health testing, and disconnect failover recipe (`drive-worker`).

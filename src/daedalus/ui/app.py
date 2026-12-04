@@ -34,6 +34,12 @@ from daedalus.ui.presenter import (
 )
 from daedalus.ui.records import StudioConfig, StudioExtensionSlot
 from daedalus.ui.routers.compare import create_compare_router
+from daedalus.ui.routers.workers import (
+    WorkerPoolStore,
+    create_workers_router,
+    resolve_live_worker_status,
+    serialize_worker_pool,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -78,14 +84,18 @@ def create_studio_app(
     registry: Registry | None = None,
     *,
     extension_routers: Mapping[StudioExtensionSlot, APIRouter] | None = None,
+    worker_pool: WorkerPoolStore | None = None,
 ) -> FastAPI:
     """Create the thin FastAPI application serving Daedalus Studio UI and Run APIs."""
     resolved_registry = (
         registry if registry is not None else load_registry(config.registry_path)
     )
+    pool_store = worker_pool if worker_pool is not None else WorkerPoolStore()
+
     app = _build_fastapi_instance()
     app.state.studio_config = config
     app.state.registry = resolved_registry
+    app.state.worker_pool = pool_store
     app.state.extension_prefixes = dict(STUDIO_EXTENSION_PREFIXES)
 
     def _load_current_runs() -> tuple[Any, ...]:
@@ -104,16 +114,26 @@ def create_studio_app(
     @app.get("/api/health")
     def api_health() -> dict[str, object]:
         runs = _load_current_runs()
-        return build_health_payload(config, version=__version__, runs_count=len(runs))
+        live_status = resolve_live_worker_status(config.mode, pool_store.state)
+        return build_health_payload(
+            config,
+            version=__version__,
+            runs_count=len(runs),
+            worker_status=live_status,
+        )
 
     @app.get("/api/bootstrap")
     def api_bootstrap() -> dict[str, object]:
         runs = _load_current_runs()
+        live_status = resolve_live_worker_status(config.mode, pool_store.state)
+        pool_payload = serialize_worker_pool(config.mode, pool_store.state)
         return build_bootstrap_payload(
             config,
             resolved_registry,
             runs,
             version=__version__,
+            worker_status=live_status,
+            worker_pool=pool_payload,
         )
 
     @app.get("/api/runs")
@@ -193,7 +213,8 @@ def create_studio_app(
     # #7 (workers), #8 (benchmark). Explicit extension_routers take precedence.
     mounted_routers: dict[StudioExtensionSlot, APIRouter] = {
         "ddpm": create_ddpm_router(config, resolved_registry),
-        "compare": create_compare_router(config, resolved_registry),
+        "compare": create_compare_router(config, resolved_registry, worker_pool=pool_store),
+        "workers": create_workers_router(config, pool_store),
     }
     if extension_routers:
         mounted_routers.update(extension_routers)

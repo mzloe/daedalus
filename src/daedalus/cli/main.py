@@ -148,6 +148,31 @@ def _handle_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_worker(args: argparse.Namespace) -> int:
+    if not (1 <= args.port <= 65535):
+        print(f"Invalid --port {args.port}: must be between 1 and 65535.", file=sys.stderr)
+        return 1
+
+    from daedalus.inference.worker import WorkerServerConfig, generate_worker_token, launch_worker
+
+    raw_token = args.token.strip() if isinstance(args.token, str) else ""
+    token = raw_token or generate_worker_token()
+    config = WorkerServerConfig(
+        registry_path=Path(args.registry),
+        host=str(args.host),
+        port=int(args.port),
+        token=token,
+        mock=bool(args.mock),
+        worker_label=args.label,
+    )
+    try:
+        launch_worker(config)
+    except (ConfigValidationError, ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _handle_ddpm_train(args: argparse.Namespace) -> int:
     try:
         ddpm_cfg = load_ddpm_config(args.config)
@@ -453,11 +478,16 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser.add_argument("--port", type=int, default=8000)
     worker_parser.add_argument("--token", default=None, help="Per-session bearer token.")
     worker_parser.add_argument(
+        "--label",
+        default=None,
+        help="Optional display label advertised by this Worker in /health and results.",
+    )
+    worker_parser.add_argument(
         "--mock",
         action="store_true",
         help="Serve deterministic mock outputs.",
     )
-    worker_parser.set_defaults(handler=_make_stub_handler("worker", "Ticket #7"))
+    worker_parser.set_defaults(handler=_handle_worker)
 
     # ddpm
     ddpm_parser = subparsers.add_parser(

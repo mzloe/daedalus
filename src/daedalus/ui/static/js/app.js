@@ -32,11 +32,13 @@ import {
 } from "./gallery.js";
 import { escapeHtml, showToast, state } from "./state.js";
 import {
+  applyWorkerPoolPayload,
   bindLightboxEvents,
   bindWorkerModalEvents,
   closeLightbox,
   closeWorkerModal,
   openWorkerModal,
+  refreshWorkerPool,
   renderBenchmarkWorkspace,
   renderWorkerStatusButton,
   stepLightbox,
@@ -246,8 +248,10 @@ async function init() {
       } catch {
         // Non-fatal; sidebar refreshes on next gallery visit
       }
+      await refreshWorkerPool();
     },
     openWorkerModal,
+    workerPoolChanged: refreshWorkerPool,
   });
 
   try {
@@ -255,6 +259,9 @@ async function init() {
     state.mode = boot.mode || "local";
     state.version = boot.version || "0.1.0";
     state.workerStatus = boot.worker_status || state.workerStatus;
+    if (boot.worker_pool) {
+      applyWorkerPoolPayload(boot.worker_pool);
+    }
     state.registry = boot.registry || state.registry;
     state.counts = boot.counts || state.counts;
     state.starterPrompts = boot.starter_prompts || [];

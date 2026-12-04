@@ -543,9 +543,10 @@ def build_health_payload(
     *,
     version: str,
     runs_count: int,
+    worker_status: WorkerPoolStatus | None = None,
 ) -> dict[str, object]:
     """Build the `/api/health` status payload."""
-    worker = resolve_worker_status(config.mode)
+    worker = worker_status if worker_status is not None else resolve_worker_status(config.mode)
     return {
         "status": "ok",
         "title": "Daedalus Studio",
@@ -567,14 +568,16 @@ def build_bootstrap_payload(
     runs: Sequence[RunRecord],
     *,
     version: str,
+    worker_status: WorkerPoolStatus | None = None,
+    worker_pool: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the `/api/bootstrap` initial payload for the Studio SPA."""
-    worker = resolve_worker_status(config.mode)
+    worker = worker_status if worker_status is not None else resolve_worker_status(config.mode)
     default_slots = build_default_slots(registry)
     local_count = sum(1 for r in runs if r.origin == "local")
     showcase_count = sum(1 for r in runs if r.origin == "showcase")
 
-    return {
+    payload: dict[str, object] = {
         "title": "Daedalus Studio",
         "version": version,
         "mode": config.mode,
@@ -617,3 +620,6 @@ def build_bootstrap_payload(
         },
         "runs": [serialize_run_summary(rec) for rec in runs],
     }
+    if worker_pool is not None:
+        payload["worker_pool"] = worker_pool
+    return payload

@@ -13,6 +13,12 @@ export const state = {
     detail: "Offline-ready — Scratch DDPM & Runs Gallery active",
     active_workers: 0,
   },
+  workerPool: {
+    active_worker_id: null,
+    total_workers: 0,
+    healthy_workers: 0,
+    workers: [],
+  },
   registry: {
     base_models: [],
     style_adapters: [],

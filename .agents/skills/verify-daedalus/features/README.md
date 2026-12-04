@@ -27,6 +27,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 ## Features
 
 - [Studio Shell & Worker Pool](./studio-shell.md) covers the full-bleed FastAPI dark obsidian/charcoal layout, collapsible left sidebar with Recent Runs history, pinned Worker Pool status modal, and workspace switching.
+- [Worker Pool & Remote GPU Worker](./worker-pool.md) covers `daedalus worker` bearer-token HTTP endpoints, `/api/workers` CRUD & health probing, interactive `#worker-modal`, live multi-Worker Comparison dispatch, real disconnect failover, and `notebooks/colab_worker_tunnel.ipynb`.
 - [Compare](./compare.md) covers active Slot pills & 2-adapter blend editing, live streaming N-way Comparison execution (`/api/compare/run`), optional denoising progression strips, Odysseus-style Blind Mode voting & Reveal persistence (`/api/compare/{run_id}/blind`), Local CPU notice handling, and reloaded Runs.
 - [Scratch DDPM](./scratch-ddpm.md) covers Stage 1 `daedalus ddpm train` / `daedalus ddpm sample`, `/api/ddpm` checkpoint discovery and live CPU DDIM comparison, wide denoising progression strips, Lightbox zoom, and automatic Run persistence into Runs Gallery.
 - [Runs Gallery](./runs-gallery.md) covers offline visual grid browsing across local and showcase Runs, origin/kind/search filtering, Run Inspector (Slot images, Lightbox zoom, wide denoising strips, CLIP Benchmark tables, collapsed Manifest JSON), Reload into Compare, and live disk refresh.

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 ExecutionMode = Literal["gpu", "remote", "local", "mock"]
-WorkerStatusKind = Literal["local_cpu", "mock", "connected", "local_gpu"]
+WorkerStatusKind = Literal["local_cpu", "mock", "connected", "local_gpu", "degraded"]
 StudioExtensionSlot = Literal["ddpm", "compare", "workers", "benchmark"]
 
 

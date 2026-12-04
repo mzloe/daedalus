@@ -14,12 +14,18 @@ const BLIND_LABELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Mo
 
 let onComparisonSaved = () => {};
 let onOpenWorkerModal = () => {};
+let onWorkerPoolChanged = () => {};
 let compareNotice = null; // { kind: "info" | "warning" | "error", title, detail, showWorkerAction }
 let activeAbortController = null;
 
-export function configureCompareCallbacks({ comparisonSaved, openWorkerModal } = {}) {
+export function configureCompareCallbacks({
+  comparisonSaved,
+  openWorkerModal,
+  workerPoolChanged,
+} = {}) {
   if (comparisonSaved) onComparisonSaved = comparisonSaved;
   if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
+  if (workerPoolChanged) onWorkerPoolChanged = workerPoolChanged;
 }
 
 function autoSizeTextarea(textarea) {
@@ -585,13 +591,15 @@ async function submitComparisonRun() {
   }
 
   // Avoid triggering an expected HTTP 503 console error when in offline Local CPU mode
-  if (state.mode === "local" && (state.workerStatus?.active_workers ?? 0) === 0) {
+  const hasRemoteWorkers =
+    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
+  if (state.mode !== "mock" && !hasRemoteWorkers) {
     setCompareNotice({
       kind: "warning",
       title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
       detail:
-        "Live SDXL Comparisons are unavailable in Local CPU mode. Launch with 'daedalus ui --mock' " +
-        "for instant zero-GPU mode, or attach a remote GPU Worker via Worker Pool (Ticket #7).",
+        "Live SDXL Comparisons are unavailable in Local CPU mode. Attach a remote GPU Worker " +
+        "in Worker Pool or launch with 'daedalus ui --mock' for instant zero-GPU mode.",
       showWorkerAction: true,
     });
     return;
@@ -679,6 +687,7 @@ function handleStreamEvent(evt) {
       sourceRunId: null,
       sourceTitle: plan.title,
       sourceOrigin: "local",
+      executionMode: plan.mode || state.mode,
       isReloaded: false,
       status: "running",
       prompt: plan.prompt,
@@ -695,6 +704,7 @@ function handleStreamEvent(evt) {
       winnerIndex: null,
       winnerLabel: null,
       tieSelected: false,
+      failovers: [],
       displayOrder:
         bs.display_order?.length === slots.length ? [...bs.display_order] : slots.map((_, i) => i),
       anonymousLabels:
@@ -709,6 +719,22 @@ function handleStreamEvent(evt) {
 
   const session = state.compareSession;
   if (!session) return;
+
+  if (evt.event === "worker_failover") {
+    const noticeMsg =
+      `Slot ${(evt.slot_index ?? 0) + 1}: ${evt.from_worker_label} disconnected ` +
+      `(${evt.reason}) — automatically failed over to ${evt.to_worker_label}.`;
+    session.failovers = [...(session.failovers || []), evt];
+    setCompareNotice({
+      kind: "warning",
+      title: `Worker Failover → ${evt.to_worker_label}`,
+      detail: noticeMsg,
+      showWorkerAction: true,
+    });
+    showToast(`Failed over to ${evt.to_worker_label} (completed Slots preserved).`);
+    onWorkerPoolChanged();
+    return;
+  }
 
   if (evt.event === "slot_started") {
     const target = session.slots.find((s) => s.slot_index === evt.slot_index);
@@ -775,6 +801,7 @@ function handleStreamEvent(evt) {
       detail: evt.detail || "An adapter error occurred while generating Slots.",
       showWorkerAction: state.mode !== "mock",
     });
+    onWorkerPoolChanged();
     renderCompareView();
   }
 }
@@ -839,7 +866,8 @@ export function renderCompareView() {
       ? `Blind Comparison · Revealed · Saved`
       : `Blind Comparison · Labels Hidden`;
   } else {
-    metaTag = `Comparison · ${state.mode.toUpperCase()} · Saved`;
+    const execMode = (session.executionMode || state.mode || "local").toUpperCase();
+    metaTag = `Comparison · ${execMode} · Saved`;
   }
 
   const panesHtml = orderedSlots
@@ -933,6 +961,11 @@ export function renderCompareView() {
         footerHtml = `
           <div class="arena-pane-footer is-spec">
             <span class="arena-revealed-spec mono" title="${escapeHtml(specSummary)}">${escapeHtml(specSummary)}</span>
+            ${
+              slot.worker_label
+                ? `<span class="arena-worker-tag mono" title="Executed on ${escapeHtml(slot.worker_label)}">${escapeHtml(slot.worker_label)}</span>`
+                : ""
+            }
           </div>
         `;
       }

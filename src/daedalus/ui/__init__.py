@@ -30,6 +30,12 @@ from daedalus.ui.records import (
     WorkerPoolStatus,
     WorkerStatusKind,
 )
+from daedalus.ui.routers.workers import (
+    WorkerPoolStore,
+    create_workers_router,
+    resolve_live_worker_status,
+    serialize_worker_pool,
+)
 
 __all__ = [
     "STUDIO_EXTENSION_PREFIXES",
@@ -40,12 +46,14 @@ __all__ = [
     "StudioConfig",
     "StudioExtensionSlot",
     "WorkerPoolStatus",
+    "WorkerPoolStore",
     "WorkerStatusKind",
     "build_bootstrap_payload",
     "build_default_slots",
     "build_health_payload",
     "build_run_asset_url",
     "create_studio_app",
+    "create_workers_router",
     "extract_reloaded_params",
     "find_run_by_id",
     "find_run_by_key",
@@ -55,9 +63,11 @@ __all__ = [
     "normalize_kind_filter",
     "normalize_origin_filter",
     "resolution_to_preset_label",
+    "resolve_live_worker_status",
     "resolve_worker_status",
     "run_record_key",
     "serialize_registry",
     "serialize_run_detail",
     "serialize_run_summary",
+    "serialize_worker_pool",
 ]
