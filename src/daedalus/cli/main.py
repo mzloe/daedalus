@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import cast
 
 from daedalus import __version__
 from daedalus.registry import (
@@ -98,6 +100,31 @@ def _handle_validate(args: argparse.Namespace) -> int:
     return 1 if has_error else 0
 
 
+def _handle_ui(args: argparse.Namespace) -> int:
+    if not (1 <= args.port <= 65535):
+        print(f"Invalid --port {args.port}: must be between 1 and 65535.", file=sys.stderr)
+        return 1
+
+    from daedalus.ui import ExecutionMode, StudioConfig, launch_studio
+
+    mode_raw: str = "mock" if args.mock else str(args.mode)
+    mode = cast(ExecutionMode, mode_raw)
+    config = StudioConfig(
+        mode=mode,
+        registry_path=Path(args.registry),
+        runs_dir=Path(args.runs_dir),
+        showcase_dir=Path(args.showcase_dir),
+        host=str(args.host),
+        port=int(args.port),
+    )
+    try:
+        launch_studio(config)
+    except ConfigValidationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 0
+
+
 def _make_stub_handler(
     command_label: str,
     ticket: str,
@@ -177,7 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui_parser.add_argument("--showcase-dir", default="runs/showcase", metavar="PATH")
     ui_parser.add_argument("--host", default="127.0.0.1")
     ui_parser.add_argument("--port", type=int, default=7860)
-    ui_parser.set_defaults(handler=_make_stub_handler("ui", "Ticket #3"))
+    ui_parser.set_defaults(handler=_handle_ui)
 
     # worker
     worker_parser = subparsers.add_parser(

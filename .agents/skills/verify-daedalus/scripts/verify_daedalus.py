@@ -1,0 +1,907 @@
+#!/usr/bin/env python3
+"""Executable verification harness for Daedalus Studio UI and Run persistence.
+
+Supports isolated ephemeral-port launch, read-only doctor checks, Playwright/Chromium
+driving against system /usr/bin/chromium, disk side-effect verification, and PID-scoped
+cleanup that always preserves proof artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+from daedalus.runs import (
+    DEFAULT_BENCHMARK_CSV_RELPATH,
+    RunAdapterRef,
+    RunBenchmarkRow,
+    RunBenchmarkSlotSummary,
+    RunBenchmarkSummary,
+    RunBlindState,
+    RunManifest,
+    RunParameters,
+    RunSlotConfig,
+    RunSlotOutput,
+    list_runs,
+    load_run,
+    resolve_run_asset,
+    save_run,
+)
+
+CHROMIUM_PATH = "/usr/bin/chromium"
+
+
+def _pick_ephemeral_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _make_sample_image(
+    size: tuple[int, int],
+    *,
+    top_rgb: tuple[int, int, int],
+    bottom_rgb: tuple[int, int, int],
+    accent_rgb: tuple[int, int, int],
+    label: str,
+) -> Image.Image:
+    w, h = size
+    img = Image.new("RGB", (w, h))
+    px = img.load()
+    assert px is not None
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        r = int(top_rgb[0] * (1 - t) + bottom_rgb[0] * t)
+        g = int(top_rgb[1] * (1 - t) + bottom_rgb[1] * t)
+        b = int(top_rgb[2] * (1 - t) + bottom_rgb[2] * t)
+        for x in range(w):
+            px[x, y] = (r, g, b)
+    draw = ImageDraw.Draw(img)
+    pad = max(w // 8, 8)
+    draw.rounded_rectangle(
+        [pad, pad, w - pad, h - pad],
+        radius=max(w // 12, 6),
+        outline=accent_rgb,
+        width=max(w // 48, 2),
+    )
+    draw.ellipse(
+        [w // 3, h // 3, (2 * w) // 3, (2 * h) // 3],
+        fill=accent_rgb,
+    )
+    draw.text((pad + 8, pad + 8), label, fill=(248, 250, 252))
+    return img
+
+
+def _make_strip_image(
+    panel_size: int,
+    colors: list[tuple[int, int, int]],
+) -> Image.Image:
+    strip = Image.new("RGB", (panel_size * len(colors), panel_size))
+    draw = ImageDraw.Draw(strip)
+    for idx, rgb in enumerate(colors):
+        x0 = idx * panel_size
+        x1 = x0 + panel_size - 1
+        draw.rectangle([x0, 0, x1, panel_size - 1], fill=rgb, outline=(30, 41, 59), width=2)
+        draw.text((x0 + 8, 8), f"t={1000 - idx * 250}", fill=(248, 250, 252))
+    return strip
+
+
+def seed_sample_runs(runs_dir: Path, showcase_dir: Path) -> list[str]:
+    """Seed realistic local and showcase Runs with PNGs, denoising strips, and Benchmark tables."""
+    created_ids: list[str] = []
+
+    # 1. Showcase Comparison Run with denoising strip and revealed Blind Mode
+    showcase_manifest = RunManifest(
+        run_id="20261203_140000_comparison_flame-fox",
+        kind="comparison",
+        title="Flame Fox: Base vs Pokemon Adapter",
+        created_at="2026-12-03T14:00:00Z",
+        parameters=RunParameters(
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            negative_prompt="blurry, watermark, low contrast, deformed",
+            seed=2026,
+            steps=25,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=True,
+            execution_mode="mock",
+            extra=(("preset", "fast-preview"),),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=0,
+                    label="SDXL Base",
+                    base_model_id="sdxl-base-1.0",
+                ),
+                image_relpath="slots/slot_00.png",
+                strip_relpath="strips/slot_00_strip.png",
+                elapsed_seconds=12.4,
+                worker_label="colab-t4-01",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="Pokemon Style (0.8)",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef(adapter_id="pokemon-sdxl-lora", strength=0.8),),
+                ),
+                image_relpath="slots/slot_01.png",
+                strip_relpath="strips/slot_01_strip.png",
+                elapsed_seconds=14.1,
+                worker_label="colab-t4-01",
+            ),
+        ),
+        blind_state=RunBlindState(
+            enabled=True,
+            display_order=(1, 0),
+            anonymous_labels=("Model A", "Model B"),
+            winner_anonymous_label="Model A",
+            winner_slot_index=1,
+            revealed=True,
+        ),
+        notes="Curated showcase comparison demonstrating Blind Mode reveal and denoising strips.",
+    )
+    save_run(
+        showcase_manifest,
+        runs_dir=showcase_dir,
+        origin="showcase",
+        slot_images={
+            0: _make_sample_image(
+                (256, 256),
+                top_rgb=(18, 34, 66),
+                bottom_rgb=(54, 88, 138),
+                accent_rgb=(125, 211, 252),
+                label="SDXL Base",
+            ),
+            1: _make_sample_image(
+                (256, 256),
+                top_rgb=(76, 29, 95),
+                bottom_rgb=(194, 65, 12),
+                accent_rgb=(251, 191, 36),
+                label="Pokemon 0.8",
+            ),
+        },
+        slot_strips={
+            0: _make_strip_image(
+                96, [(71, 85, 105), (51, 65, 85), (30, 58, 138), (14, 116, 144)]
+            ),
+            1: _make_strip_image(
+                96, [(71, 85, 105), (107, 33, 168), (154, 52, 18), (217, 119, 6)]
+            ),
+        },
+    )
+    created_ids.append(showcase_manifest.run_id)
+
+    # 2. Local Benchmark Run with CLIP scores + CSV/JSON tables
+    bench_rows = (
+        RunBenchmarkRow(
+            prompt_id="flame-fox",
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            slot_label="SDXL Base",
+            clip_text_score=0.3182,
+            clip_style_score=0.1420,
+            image_relpath="slots/slot_00.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="flame-fox",
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            slot_label="LoL Splash (0.8)",
+            clip_text_score=0.3045,
+            clip_style_score=0.4285,
+            image_relpath="slots/slot_01.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="storm-knight",
+            prompt="an armored storm knight wielding a glowing spear in driving rain",
+            slot_label="SDXL Base",
+            clip_text_score=0.3240,
+            clip_style_score=0.1510,
+            image_relpath="slots/slot_00.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="storm-knight",
+            prompt="an armored storm knight wielding a glowing spear in driving rain",
+            slot_label="LoL Splash (0.8)",
+            clip_text_score=0.3118,
+            clip_style_score=0.4410,
+            image_relpath="slots/slot_01.png",
+        ),
+    )
+    bench_summaries = (
+        RunBenchmarkSlotSummary(
+            slot_label="SDXL Base",
+            mean_clip_text=0.3211,
+            std_clip_text=0.0029,
+            sample_count=2,
+            mean_clip_style=0.1465,
+            std_clip_style=0.0045,
+        ),
+        RunBenchmarkSlotSummary(
+            slot_label="LoL Splash (0.8)",
+            mean_clip_text=0.3082,
+            std_clip_text=0.0036,
+            sample_count=2,
+            mean_clip_style=0.4348,
+            std_clip_style=0.0063,
+        ),
+    )
+    bench_manifest = RunManifest(
+        run_id="20261204_160000_benchmark_style-tradeoff",
+        kind="benchmark",
+        title="Style Tradeoff CLIP Benchmark",
+        created_at="2026-12-04T16:00:00Z",
+        parameters=RunParameters(
+            prompt="Suite: style-tradeoff-suite-v1 (2 prompts x 2 slots)",
+            negative_prompt="blurry, watermark",
+            seed=2026,
+            steps=25,
+            guidance_scale=7.5,
+            resolution=1024,
+            capture_strip=False,
+            execution_mode="mock",
+            extra=(("suite", "style-tradeoff-suite-v1"),),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(slot_index=0, label="SDXL Base", base_model_id="sdxl-base-1.0"),
+                image_relpath="slots/slot_00.png",
+                elapsed_seconds=9.8,
+                worker_label="mock",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="LoL Splash (0.8)",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef(adapter_id="lol-splash-sdxl-lora", strength=0.8),),
+                ),
+                image_relpath="slots/slot_01.png",
+                elapsed_seconds=10.2,
+                worker_label="mock",
+            ),
+        ),
+        benchmark=RunBenchmarkSummary(
+            suite_name="style-tradeoff-suite-v1",
+            rows=bench_rows,
+            slot_summaries=bench_summaries,
+        ),
+        notes="Seeded quantitative CLIP benchmark run.",
+    )
+    save_run(
+        bench_manifest,
+        runs_dir=runs_dir,
+        origin="local",
+        slot_images={
+            0: _make_sample_image(
+                (256, 256),
+                top_rgb=(15, 23, 42),
+                bottom_rgb=(51, 65, 85),
+                accent_rgb=(148, 163, 184),
+                label="Bench Base",
+            ),
+            1: _make_sample_image(
+                (256, 256),
+                top_rgb=(17, 24, 39),
+                bottom_rgb=(49, 46, 129),
+                accent_rgb=(56, 189, 248),
+                label="LoL Splash",
+            ),
+        },
+    )
+    created_ids.append(bench_manifest.run_id)
+
+    # 3. Local Scratch DDPM Run (newest timestamp so it appears first initially)
+    ddpm_manifest = RunManifest(
+        run_id="20261204_193000_ddpm_sprites-sweep",
+        kind="ddpm",
+        title="Scratch DDPM Epoch 15 vs Epoch 50",
+        created_at="2026-12-04T19:30:00Z",
+        parameters=RunParameters(
+            prompt="Unconditional 32x32 Pixel Sprites (Cosine DDIM 50 steps)",
+            negative_prompt="",
+            seed=42,
+            steps=50,
+            guidance_scale=1.0,
+            resolution=32,
+            capture_strip=True,
+            execution_mode="local",
+            extra=(("noise_schedule", "cosine"), ("dataset", "pixel_sprites")),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=0,
+                    label="Epoch 15 (Cosine)",
+                    scratch_checkpoint_id="ddpm-fashion-e15",
+                ),
+                image_relpath="slots/slot_00.png",
+                strip_relpath="strips/slot_00_strip.png",
+                elapsed_seconds=1.2,
+                worker_label="local-cpu",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="Epoch 50 (Cosine)",
+                    scratch_checkpoint_id="ddpm-sprites-e50",
+                ),
+                image_relpath="slots/slot_01.png",
+                strip_relpath="strips/slot_01_strip.png",
+                elapsed_seconds=1.3,
+                worker_label="local-cpu",
+            ),
+        ),
+        notes="Seeded local CPU DDIM checkpoint comparison.",
+    )
+    save_run(
+        ddpm_manifest,
+        runs_dir=runs_dir,
+        origin="local",
+        slot_images={
+            0: _make_sample_image(
+                (128, 128),
+                top_rgb=(30, 41, 59),
+                bottom_rgb=(71, 85, 105),
+                accent_rgb=(165, 180, 252),
+                label="Epoch 15",
+            ),
+            1: _make_sample_image(
+                (128, 128),
+                top_rgb=(6, 78, 59),
+                bottom_rgb=(16, 185, 129),
+                accent_rgb=(110, 231, 183),
+                label="Epoch 50",
+            ),
+        },
+        slot_strips={
+            0: _make_strip_image(64, [(51, 65, 85), (71, 85, 105), (99, 102, 241)]),
+            1: _make_strip_image(64, [(51, 65, 85), (15, 118, 110), (16, 185, 129)]),
+        },
+    )
+    created_ids.append(ddpm_manifest.run_id)
+    return created_ids
+
+
+def _wait_for_ready(
+    url: str,
+    *,
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "unknown"
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(
+                f"Daedalus Studio exited early with code {exit_code}.\nLog output:\n{tail}"
+            )
+        try:
+            with urllib.request.urlopen(f"{url}/config", timeout=2.0) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    with urllib.request.urlopen(url, timeout=2.0) as root_resp:
+                        if root_resp.status == 200:
+                            return dict(payload)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+        time.sleep(0.3)
+    raise RuntimeError(
+        f"Daedalus Studio did not become ready at {url} within {timeout_s}s: {last_err}"
+    )
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    runs_dir = state_dir / "runs"
+    showcase_dir = runs_dir / "showcase"
+    proof_dir = state_dir / "proof"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    showcase_dir.mkdir(parents=True, exist_ok=True)
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    seeded_ids: list[str] = []
+    if args.seed:
+        seeded_ids = seed_sample_runs(runs_dir, showcase_dir)
+
+    port = args.port if args.port > 0 else _pick_ephemeral_port(args.host)
+    url = f"http://{args.host}:{port}"
+    log_path = state_dir / "server.log"
+
+    daedalus_bin = Path(sys.executable).parent / "daedalus"
+    base_cmd = (
+        [str(daedalus_bin)]
+        if daedalus_bin.is_file()
+        else [sys.executable, "-m", "daedalus.cli"]
+    )
+    cmd = [
+        *base_cmd,
+        "ui",
+        "--mode",
+        args.mode,
+        "--host",
+        args.host,
+        "--port",
+        str(port),
+        "--registry",
+        str(Path(args.registry).resolve()),
+        "--runs-dir",
+        str(runs_dir),
+        "--showcase-dir",
+        str(showcase_dir),
+    ]
+
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+    state_file = state_dir / "server.json"
+    state_payload: dict[str, Any] = {
+        "pid": proc.pid,
+        "host": args.host,
+        "port": port,
+        "url": url,
+        "mode": args.mode,
+        "registry_path": str(Path(args.registry).resolve()),
+        "runs_dir": str(runs_dir),
+        "showcase_dir": str(showcase_dir),
+        "proof_dir": str(proof_dir),
+        "log_path": str(log_path),
+        "seeded_run_ids": seeded_ids,
+    }
+    state_file.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        config_data = _wait_for_ready(url, proc=proc, log_path=log_path, timeout_s=args.timeout)
+    except Exception:
+        # Clean up our failed launch process immediately so no port is leaked.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGTERM)
+        log_file.close()
+        raise
+
+    log_file.close()
+    print(
+        json.dumps(
+            {
+                "status": "ready",
+                "pid": proc.pid,
+                "url": url,
+                "title": config_data.get("title"),
+                "runs_dir": str(runs_dir),
+                "showcase_dir": str(showcase_dir),
+                "proof_dir": str(proof_dir),
+                "seeded_runs": len(seeded_ids),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _load_state(state_dir: Path) -> dict[str, Any]:
+    state_file = state_dir / "server.json"
+    if not state_file.is_file():
+        raise RuntimeError(f"State file not found: {state_file} (run 'launch' first)")
+    return dict(json.loads(state_file.read_text(encoding="utf-8")))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    pid = int(state["pid"])
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+
+    checks: dict[str, Any] = {
+        "pid": pid,
+        "pid_alive": _pid_alive(pid),
+        "url": url,
+        "chromium_present": Path(CHROMIUM_PATH).is_file(),
+        "runs_dir_exists": runs_dir.is_dir(),
+        "showcase_dir_exists": showcase_dir.is_dir(),
+    }
+
+    if not checks["pid_alive"]:
+        print(json.dumps({"healthy": False, "checks": checks}, indent=2))
+        return 1
+
+    try:
+        with urllib.request.urlopen(f"{url}/config", timeout=3.0) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+            checks["http_status"] = resp.status
+            checks["app_title"] = cfg.get("title")
+    except Exception as exc:
+        checks["http_error"] = str(exc)
+        print(json.dumps({"healthy": False, "checks": checks}, indent=2))
+        return 1
+
+    loaded_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    checks["persisted_runs_count"] = len(loaded_runs)
+    checks["local_runs_count"] = sum(1 for r in loaded_runs if r.origin == "local")
+    checks["showcase_runs_count"] = sum(1 for r in loaded_runs if r.origin == "showcase")
+
+    healthy = bool(
+        checks["pid_alive"]
+        and checks["chromium_present"]
+        and checks.get("http_status") == 200
+        and checks.get("app_title") == "Daedalus Studio"
+    )
+    print(json.dumps({"healthy": healthy, "checks": checks}, indent=2))
+    return 0 if healthy else 1
+
+
+def cmd_drive_gallery(args: argparse.Namespace) -> int:
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Load Studio UI & verify top header + 30/70 Compare layout
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.locator("#studio-header").wait_for(state="visible", timeout=20000)
+        page.locator("#compare-control-rail").wait_for(state="visible", timeout=15000)
+        page.locator("#compare-visual-canvas").wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(500)
+
+        header_text = page.locator("#studio-header").inner_text()
+        rail_box = page.locator("#compare-control-rail").bounding_box()
+        canvas_box = page.locator("#compare-visual-canvas").bounding_box()
+        assert rail_box is not None and canvas_box is not None
+        rail_ratio = rail_box["width"] / (rail_box["width"] + canvas_box["width"])
+        assertions["header_contains_daedalus"] = "Daedalus Studio" in header_text
+        assertions["compare_two_column_side_by_side"] = abs(rail_box["y"] - canvas_box["y"]) < 20
+        assertions["compare_rail_width_ratio"] = round(rail_ratio, 3)
+        assertions["compare_advanced_collapsed_initially"] = not page.locator(
+            "#compare-seed"
+        ).is_visible()
+
+        shot_1 = proof_dir / "01_studio_compare_initial.png"
+        page.screenshot(path=str(shot_1), full_page=True)
+        screenshots.append(str(shot_1))
+
+        # 2. Switch to Runs Gallery tab & verify initial newest run preview
+        page.get_by_role("tab", name="Runs Gallery").click()
+        page.locator("#gallery-canvas-header").wait_for(state="visible", timeout=15000)
+        page.locator("#gallery-slot-images img").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(500)
+
+        initial_header_text = page.locator("#gallery-canvas-header").inner_text()
+        initial_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["gallery_initial_run_is_newest"] = (
+            "Scratch DDPM Epoch 15 vs Epoch 50" in initial_header_text
+        )
+        assertions["gallery_initial_count_status"] = initial_count_text.strip()
+        assertions["gallery_initial_images_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#gallery-slot-images img'));
+                return imgs.length > 0 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+
+        shot_2 = proof_dir / "02_runs_gallery_initial.png"
+        page.screenshot(path=str(shot_2), full_page=True)
+        screenshots.append(str(shot_2))
+
+        # 3. Filter Origin -> Showcase and confirm showcase run + denoising strips render
+        page.locator("#gallery-filter-origin").get_by_text("Showcase", exact=True).click()
+        page.locator("#gallery-canvas-header").get_by_text(
+            "Flame Fox: Base vs Pokemon Adapter"
+        ).wait_for(state="visible", timeout=15000)
+        page.locator("#gallery-denoising-strips img").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(400)
+
+        showcase_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["showcase_filter_count_status"] = showcase_count_text.strip()
+        assertions["showcase_strip_images_loaded"] = page.evaluate(
+            """() => {
+                const container = document.querySelector('#gallery-denoising-strips');
+                if (!container) return false;
+                const cRect = container.getBoundingClientRect();
+                const imgs = Array.from(container.querySelectorAll('img'));
+                return imgs.length > 0 && imgs.every(i => {
+                    const r = i.getBoundingClientRect();
+                    return i.complete && i.naturalWidth > 0 && r.width > 40 && r.height > 20
+                        && r.top >= cRect.top - 4 && r.bottom <= cRect.bottom + 4;
+                });
+            }"""
+        )
+
+        shot_3 = proof_dir / "03_runs_gallery_showcase_strip.png"
+        page.screenshot(path=str(shot_3), full_page=True)
+        screenshots.append(str(shot_3))
+
+        # 4. Reload Parameters from Showcase Comparison Run
+        page.locator("#gallery-reload-params-btn").click()
+        page.locator("#gallery-reloaded-panel [data-reloaded-run-id]").wait_for(
+            state="visible", timeout=15000
+        )
+        reloaded_run_id = page.locator(
+            "#gallery-reloaded-panel [data-reloaded-run-id]"
+        ).get_attribute("data-reloaded-run-id")
+        reloaded_panel_text = page.locator("#gallery-reloaded-panel").inner_text()
+        assertions["reloaded_run_id"] = reloaded_run_id
+        assertions["reloaded_panel_contains_prompt"] = (
+            "flame-tailed fox" in reloaded_panel_text.lower()
+        )
+
+        shot_4 = proof_dir / "04_runs_gallery_reloaded_params.png"
+        page.screenshot(path=str(shot_4), full_page=True)
+        screenshots.append(str(shot_4))
+
+        # 5. Switch to Compare tab & verify reloaded parameters populated Compare controls
+        page.get_by_role("tab", name="Compare").click()
+        page.locator("#compare-prompt textarea").wait_for(state="visible", timeout=15000)
+        compare_prompt_val = page.locator("#compare-prompt textarea").input_value()
+        page.locator("#compare-advanced-accordion button").first.click()
+        page.locator("#compare-seed input").wait_for(state="visible", timeout=15000)
+        compare_seed_val = page.locator("#compare-seed input").input_value()
+        assertions["compare_prompt_reloaded"] = (
+            compare_prompt_val
+            == "a mystical flame-tailed fox crouching on a mossy cliff at twilight"
+        )
+        assertions["compare_seed_reloaded"] = compare_seed_val == "2026"
+
+        shot_5 = proof_dir / "05_compare_with_reloaded_params.png"
+        page.screenshot(path=str(shot_5), full_page=True)
+        screenshots.append(str(shot_5))
+
+        # 6. Return to Runs Gallery, filter Origin -> All, Kind -> Benchmark, inspect CLIP tables
+        page.get_by_role("tab", name="Runs Gallery").click()
+        page.locator("#gallery-filter-origin").get_by_text("All", exact=True).click()
+        page.locator("#gallery-filter-kind").get_by_text("Benchmark", exact=True).click()
+        page.locator("#gallery-canvas-header").get_by_text(
+            "Style Tradeoff CLIP Benchmark"
+        ).wait_for(state="visible", timeout=15000)
+        page.locator("#gallery-benchmark-summary-table").wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(400)
+
+        bench_table_text = page.locator("#gallery-benchmark-summary-table").inner_text()
+        assertions["benchmark_table_has_scores"] = (
+            "0.3211" in bench_table_text and "0.4348" in bench_table_text
+        )
+
+        shot_6 = proof_dir / "06_runs_gallery_benchmark_scores.png"
+        page.screenshot(path=str(shot_6), full_page=True)
+        screenshots.append(str(shot_6))
+
+        # 7. Real disk side-effect test: persist a brand-new 4th Run on disk & click Refresh Runs
+        live_manifest = RunManifest(
+            run_id="20261204_210000_comparison_live-disk-check",
+            kind="comparison",
+            title="Live Disk Refresh Verification",
+            created_at="2026-12-04T21:00:00Z",
+            parameters=RunParameters(
+                prompt="a lantern-lit obsidian forge overlooking misty mountains",
+                seed=777,
+                steps=20,
+                guidance_scale=7.0,
+                resolution=1024,
+                execution_mode="mock",
+            ),
+            slots=(
+                RunSlotOutput(
+                    slot=RunSlotConfig(
+                        slot_index=0, label="SDXL Base", base_model_id="sdxl-base-1.0"
+                    ),
+                    image_relpath="slots/slot_00.png",
+                    elapsed_seconds=8.5,
+                    worker_label="mock",
+                ),
+            ),
+        )
+        live_saved = save_run(
+            live_manifest,
+            runs_dir=runs_dir,
+            origin="local",
+            slot_images={
+                0: _make_sample_image(
+                    (256, 256),
+                    top_rgb=(30, 27, 75),
+                    bottom_rgb=(88, 28, 135),
+                    accent_rgb=(244, 114, 182),
+                    label="Live Refresh",
+                )
+            },
+        )
+        page.locator("#gallery-filter-kind").get_by_text("All", exact=True).click()
+        page.locator("#gallery-refresh-btn").click()
+        page.locator("#gallery-canvas-header").get_by_text(
+            "Live Disk Refresh Verification"
+        ).wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(400)
+
+        refresh_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["live_disk_refresh_discovered_4th_run"] = "4" in refresh_count_text
+
+        shot_7 = proof_dir / "07_runs_gallery_after_disk_refresh.png"
+        page.screenshot(path=str(shot_7), full_page=True)
+        screenshots.append(str(shot_7))
+
+        browser.close()
+
+    # Verify disk side effects directly (manifest, PNG, Benchmark CSV)
+    all_on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    bench_rec = load_run(runs_dir / "20261204_160000_benchmark_style-tradeoff", origin="local")
+    bench_csv = resolve_run_asset(bench_rec, DEFAULT_BENCHMARK_CSV_RELPATH)
+    live_png = resolve_run_asset(live_saved, "slots/slot_00.png")
+
+    disk_checks = {
+        "total_runs_on_disk": len(all_on_disk),
+        "newest_run_id_on_disk": all_on_disk[0].manifest.run_id if all_on_disk else None,
+        "benchmark_csv_exists": bench_csv.is_file(),
+        "live_run_png_exists": live_png.is_file(),
+        "live_run_manifest_exists": (live_saved.root_dir / "manifest.json").is_file(),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["header_contains_daedalus"]
+        and assertions["compare_two_column_side_by_side"]
+        and 0.22 <= assertions["compare_rail_width_ratio"] <= 0.38
+        and assertions["compare_advanced_collapsed_initially"]
+        and assertions["gallery_initial_run_is_newest"]
+        and assertions["gallery_initial_images_loaded"]
+        and assertions["showcase_strip_images_loaded"]
+        and assertions["reloaded_run_id"] == "20261203_140000_comparison_flame-fox"
+        and assertions["reloaded_panel_contains_prompt"]
+        and assertions["compare_prompt_reloaded"]
+        and assertions["compare_seed_reloaded"]
+        and assertions["benchmark_table_has_scores"]
+        and assertions["live_disk_refresh_discovered_4th_run"]
+        and disk_checks["total_runs_on_disk"] == 4
+        and disk_checks["benchmark_csv_exists"]
+        and disk_checks["live_run_png_exists"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    state_file = state_dir / "server.json"
+    proof_dir = state_dir / "proof"
+
+    killed_pid: int | None = None
+    if state_file.is_file():
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        pid = int(state["pid"])
+        proof_dir = Path(state.get("proof_dir", proof_dir))
+        if _pid_alive(pid):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while _pid_alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if _pid_alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+            killed_pid = pid
+        state_file.unlink(missing_ok=True)
+
+    surviving_proof = sorted(str(p) for p in proof_dir.glob("*")) if proof_dir.is_dir() else []
+    print(
+        json.dumps(
+            {
+                "cleaned": True,
+                "stopped_pid": killed_pid,
+                "proof_dir": str(proof_dir),
+                "surviving_proof_files": surviving_proof,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Verify Daedalus Studio UI and Run persistence.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_launch = sub.add_parser("launch", help="Seed isolated runs and launch Daedalus Studio.")
+    p_launch.add_argument("--state-dir", required=True)
+    p_launch.add_argument("--mode", choices=("local", "mock", "remote", "gpu"), default="local")
+    p_launch.add_argument("--host", default="127.0.0.1")
+    p_launch.add_argument("--port", type=int, default=0, help="0 chooses an ephemeral free port.")
+    p_launch.add_argument("--registry", default="configs/registry.yaml")
+    p_launch.add_argument("--seed", action="store_true")
+    p_launch.add_argument("--timeout", type=float, default=30.0)
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_doctor = sub.add_parser("doctor", help="Read-only health check on a Studio instance.")
+    p_doctor.add_argument("--state-dir", required=True)
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_drive = sub.add_parser("drive-gallery", help="Drive Runs Gallery & Shell via Playwright.")
+    p_drive.add_argument("--state-dir", required=True)
+    p_drive.add_argument("--proof-dir", default=None)
+    p_drive.set_defaults(func=cmd_drive_gallery)
+
+    p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
+    p_clean.add_argument("--state-dir", required=True)
+    p_clean.set_defaults(func=cmd_cleanup)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

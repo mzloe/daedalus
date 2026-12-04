@@ -230,10 +230,26 @@ def test_cli_parses_all_domain_subcommands_cleanly() -> None:
 def test_cli_stub_subcommands_report_unimplemented_clearly(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    exit_code = main(["ui", "--mock"])
+    exit_code = main(["worker", "--mock"])
     captured = capsys.readouterr()
     assert exit_code == 2
     assert "not implemented" in captured.err.lower()
+
+
+def test_cli_ui_rejects_invalid_port_and_missing_registry(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_port_code = main(["ui", "--port", "99999"])
+    captured = capsys.readouterr()
+    assert bad_port_code == 1
+    assert "invalid --port" in captured.err.lower()
+
+    missing_reg = tmp_path / "does_not_exist.yaml"
+    missing_code = main(["ui", "--registry", str(missing_reg)])
+    captured = capsys.readouterr()
+    assert missing_code == 1
+    assert "cannot read file" in captured.err.lower()
 
 
 def test_cli_validate_passes_on_all_repo_sample_configs(
