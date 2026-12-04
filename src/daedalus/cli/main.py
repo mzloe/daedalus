@@ -5,8 +5,24 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import cast
 
 from daedalus import __version__
+from daedalus.lora import (
+    DEFAULT_CENTROID_SAMPLES,
+    DEFAULT_CLIP_MODEL,
+    DEFAULT_CLIP_PRETRAINED,
+    DEFAULT_LOL_TRIGGER_WORD,
+    CaptionerKind,
+    DataDragonParseError,
+    ImageFetcher,
+    LoraPipelineError,
+    build_style_centroid,
+    prepare_lol_dataset,
+    run_lora_training,
+    save_centroid,
+)
 from daedalus.registry import (
     ConfigValidationError,
     Registry,
@@ -96,6 +112,109 @@ def _handle_validate(args: argparse.Namespace) -> int:
             )
 
     return 1 if has_error else 0
+
+
+def _handle_lora_prepare_lol(args: argparse.Namespace) -> int:
+    fetcher: ImageFetcher | None = None
+    fixture_image_path: str | None = args.fixture_image
+    if fixture_image_path is not None:
+        try:
+            fixture_bytes = Path(fixture_image_path).read_bytes()
+        except OSError as exc:
+            print(f"Cannot read --fixture-image '{fixture_image_path}': {exc}", file=sys.stderr)
+            return 1
+
+        def _fixture_fetcher(_url: str) -> bytes:
+            return fixture_bytes
+
+        fetcher = _fixture_fetcher
+
+    try:
+        summary = prepare_lol_dataset(
+            output_dir=args.output_dir,
+            metadata_json_path=args.metadata_json,
+            version=args.version,
+            include_skins=not bool(args.default_skin_only),
+            limit=args.limit,
+            trigger_word=args.trigger_word,
+            captioner=cast(CaptionerKind, args.captioner),
+            fetcher=fetcher,
+        )
+    except (DataDragonParseError, LoraPipelineError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    version_tag = summary.ddragon_version or "unknown"
+    print(
+        f"OK lora prepare-lol: wrote {summary.sample_count} splash image(s) "
+        f"and manifest '{summary.manifest_path}' "
+        f"(ddragon={version_tag}, captioner={summary.captioner})"
+    )
+    return 0
+
+
+def _handle_lora_train(args: argparse.Namespace) -> int:
+    try:
+        lora_cfg = load_lora_config(args.config)
+        registry: Registry | None = None
+        if args.registry is not None:
+            registry = load_registry(args.registry)
+            validate_lora_against_registry(lora_cfg, registry, source=args.config)
+
+        result = run_lora_training(
+            lora_cfg,
+            registry=registry,
+            dry_run=bool(args.dry_run),
+            output_dir_override=args.output_dir,
+        )
+    except (ConfigValidationError, LoraPipelineError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    plan = result.plan
+    if result.dry_run:
+        print(
+            f"OK lora train (dry-run): adapter={plan.adapter_id}, "
+            f"base={plan.base_model_location}, vae={plan.vae_location}, "
+            f"resolution={plan.resolution}, precision={plan.mixed_precision}, "
+            f"optimizer={plan.optimizer}, unet_only={plan.unet_only}, "
+            f"steps={plan.train_steps}, effective_batch={plan.effective_batch_size}"
+        )
+        print(f"  dataset: {plan.dataset_status}")
+        print(f"  plan saved: {result.plan_path}")
+        for warning in plan.t4_warnings:
+            print(f"  WARNING (T4): {warning}")
+        return 0
+
+    print(
+        f"OK lora train: adapter={plan.adapter_id}, steps={result.steps_completed}, "
+        f"weights='{result.adapter_path}', plan='{result.plan_path}'"
+    )
+    return 0
+
+
+def _handle_lora_centroid(args: argparse.Namespace) -> int:
+    try:
+        centroid = build_style_centroid(
+            images_dir=args.images_dir,
+            sample_count=args.sample_count,
+            model_name=args.model_name,
+            pretrained=args.pretrained,
+            mock=bool(args.mock),
+            mock_dim=args.dim,
+        )
+        saved_path = save_centroid(centroid, args.output)
+    except (LoraPipelineError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(
+        f"OK lora centroid: saved '{saved_path}' "
+        f"(model={centroid.model_name}, samples={centroid.sample_count}, "
+        f"dim={centroid.embedding_dim}, norm={centroid.norm:.6f}, "
+        f"mean_cos={centroid.mean_cosine_to_centroid:.4f}±{centroid.std_cosine_to_centroid:.4f})"
+    )
+    return 0
 
 
 def _make_stub_handler(
@@ -227,13 +346,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lora_lol.add_argument("--output-dir", required=True, metavar="PATH")
     lora_lol.add_argument("--limit", type=int, default=None)
-    lora_lol.add_argument("--captioner", default="template")
-    lora_lol.set_defaults(handler=_make_stub_handler("lora prepare-lol", "Ticket #4"))
+    lora_lol.add_argument("--captioner", choices=("template", "vlm"), default="template")
+    lora_lol.add_argument("--trigger-word", default=DEFAULT_LOL_TRIGGER_WORD)
+    lora_lol.add_argument("--version", default=None, help="Riot Data Dragon patch version.")
+    lora_lol.add_argument(
+        "--default-skin-only",
+        action="store_true",
+        help="Include only each champion's base splash art (skin 0).",
+    )
+    lora_lol.add_argument(
+        "--metadata-json",
+        default=None,
+        metavar="PATH",
+        help="Optional local Data Dragon champion JSON file instead of fetching from CDN.",
+    )
+    lora_lol.add_argument(
+        "--fixture-image",
+        default=None,
+        metavar="PATH",
+        help="Optional local image file used as splash bytes for offline verification.",
+    )
+    lora_lol.set_defaults(handler=_handle_lora_prepare_lol)
 
     lora_train = lora_sub.add_parser("train", help="Fine-tune an SDXL 1.0 Style Adapter.")
     lora_train.add_argument("--config", required=True, metavar="PATH")
+    lora_train.add_argument("--registry", default=None, metavar="PATH")
+    lora_train.add_argument("--output-dir", default=None, metavar="PATH")
     lora_train.add_argument("--dry-run", action="store_true")
-    lora_train.set_defaults(handler=_make_stub_handler("lora train", "Ticket #4"))
+    lora_train.set_defaults(handler=_handle_lora_train)
 
     lora_centroid = lora_sub.add_parser(
         "centroid",
@@ -241,8 +381,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lora_centroid.add_argument("--images-dir", required=True, metavar="PATH")
     lora_centroid.add_argument("--output", required=True, metavar="PATH")
-    lora_centroid.add_argument("--sample-count", type=int, default=24)
-    lora_centroid.set_defaults(handler=_make_stub_handler("lora centroid", "Ticket #4"))
+    lora_centroid.add_argument("--sample-count", type=int, default=DEFAULT_CENTROID_SAMPLES)
+    lora_centroid.add_argument("--model-name", default=DEFAULT_CLIP_MODEL)
+    lora_centroid.add_argument("--pretrained", default=DEFAULT_CLIP_PRETRAINED)
+    lora_centroid.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use deterministic pixel-hash mock CLIP embeddings (no GPU dependencies).",
+    )
+    lora_centroid.add_argument("--dim", type=int, default=512, help="Mock embedding dimension.")
+    lora_centroid.set_defaults(handler=_handle_lora_centroid)
 
     # benchmark
     benchmark_parser = subparsers.add_parser(
