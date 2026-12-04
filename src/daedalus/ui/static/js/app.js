@@ -7,6 +7,7 @@ import { fetchBootstrap } from "./api.js";
 import {
   bindCompareEvents,
   closeSlotEditor,
+  configureCompareCallbacks,
   renderCompareView,
   renderSlotBar,
   renderStarterChips,
@@ -35,6 +36,7 @@ import {
   bindWorkerModalEvents,
   closeLightbox,
   closeWorkerModal,
+  openWorkerModal,
   renderBenchmarkWorkspace,
   renderWorkerStatusButton,
   stepLightbox,
@@ -235,6 +237,17 @@ async function init() {
       renderSidebarRecentRuns();
       renderBenchmarkWorkspace();
     },
+  });
+
+  configureCompareCallbacks({
+    comparisonSaved: async () => {
+      try {
+        await refreshGalleryRuns({ keepInspector: true });
+      } catch {
+        // Non-fatal; sidebar refreshes on next gallery visit
+      }
+    },
+    openWorkerModal,
   });
 
   try {

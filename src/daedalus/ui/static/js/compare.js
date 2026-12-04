@@ -1,19 +1,35 @@
 /**
  * Compare Workspace:
- * - Active Slot Pills bar + anchored Slot Editor popover
- * - Odysseus hero state vs. docked Compare Arena state
- * - Unified Prompt Composer + Parameters popover + Blind Mode sync
+ * - Active Slot Pills bar + anchored Slot Editor popover (bare Base, 1 adapter, or 2-adapter blend)
+ * - Odysseus hero state vs. docked live streaming Compare Arena
+ * - Unified Prompt Composer + Parameters popover + Blind Mode (ADR-0004) Vote / Tie / Reveal
+ * - Denoising Progression Strips + Lightbox zoom + automatic Runs persistence
  */
 
+import { streamComparisonRun, updateComparisonBlind } from "./api.js";
 import { escapeHtml, showToast, state } from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 const BLIND_LABELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"];
 
+let onComparisonSaved = () => {};
+let onOpenWorkerModal = () => {};
+let compareNotice = null; // { kind: "info" | "warning" | "error", title, detail, showWorkerAction }
+let activeAbortController = null;
+
+export function configureCompareCallbacks({ comparisonSaved, openWorkerModal } = {}) {
+  if (comparisonSaved) onComparisonSaved = comparisonSaved;
+  if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
+}
+
 function autoSizeTextarea(textarea) {
   if (!textarea) return;
   textarea.style.height = "auto";
   textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
+}
+
+function formatStrength(val) {
+  return Number(val).toFixed(2).replace(/\.?0+$/, "");
 }
 
 function makeSlotLabel(baseModelId, adapters) {
@@ -30,9 +46,65 @@ function makeSlotLabel(baseModelId, adapters) {
     if (lower.includes("pokemon")) short = "Pokemon";
     else if (lower.includes("league") || lower.includes("lol")) short = "LoL Splash";
     else if (lower.includes("anime")) short = "Anime";
-    return `${short} · ${Number(ref.strength).toFixed(2).replace(/\.?0+$/, "")}`;
+    return `${short} · ${formatStrength(ref.strength)}`;
   });
   return parts.join(" + ");
+}
+
+function getAnonymousLabel(session, displayIdx) {
+  if (session.anonymousLabels && session.anonymousLabels[displayIdx]) {
+    return session.anonymousLabels[displayIdx];
+  }
+  return BLIND_LABELS[displayIdx] || `Model ${displayIdx + 1}`;
+}
+
+/* ============================================================================
+ * INLINE NOTICE BANNER (e.g., Local CPU guidance or validation feedback)
+ * ========================================================================== */
+
+function setCompareNotice(notice) {
+  compareNotice = notice;
+  renderCompareNotice();
+}
+
+export function renderCompareNotice() {
+  const el = document.getElementById("compare-notice-banner");
+  if (!el) return;
+  if (!compareNotice) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+
+  const kindClass = `notice-${compareNotice.kind || "warning"}`;
+  el.className = `compare-notice ${kindClass}`;
+  el.hidden = false;
+  el.innerHTML = `
+    <div class="compare-notice-body">
+      <div class="compare-notice-title">${escapeHtml(compareNotice.title)}</div>
+      <div class="compare-notice-detail">${escapeHtml(compareNotice.detail)}</div>
+    </div>
+    <div class="compare-notice-actions">
+      ${
+        compareNotice.showWorkerAction
+          ? `<button id="compare-notice-worker-btn" class="ghost-btn-sm" type="button">Worker Pool</button>`
+          : ""
+      }
+      <button id="compare-notice-dismiss" class="icon-btn-sm" type="button" aria-label="Dismiss notice">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <line x1="4" y1="4" x2="12" y2="12" />
+          <line x1="12" y1="4" x2="4" y2="12" />
+        </svg>
+      </button>
+    </div>
+  `;
+
+  el.querySelector("#compare-notice-worker-btn")?.addEventListener("click", () => {
+    onOpenWorkerModal();
+  });
+  el.querySelector("#compare-notice-dismiss")?.addEventListener("click", () => {
+    setCompareNotice(null);
+  });
 }
 
 /* ============================================================================
@@ -102,119 +174,146 @@ function openSlotEditor(slotIndex, anchorEl) {
   const body = document.getElementById("slot-editor-body");
   if (!slot || !pop || !body) return;
 
+  // Capture anchor rect BEFORE renderSlotBar() replaces the pill DOM nodes.
+  const rect = anchorEl.getBoundingClientRect();
+
   state.editingSlotIndex = slotIndex;
   renderSlotBar();
 
   if (titleEl) titleEl.textContent = `Configure Slot ${slotIndex + 1}`;
 
-  const primary = slot.adapters[0] || { adapter_id: "", strength: 0.8 };
-  const secondary = slot.adapters[1] || { adapter_id: "", strength: 0.5 };
+  const renderEditorFields = () => {
+    const current = state.slots[slotIndex];
+    if (!current) return;
 
-  const baseOptions = state.registry.base_models
-    .map(
-      (bm) =>
-        `<option value="${escapeHtml(bm.id)}" ${bm.id === slot.base_model_id ? "selected" : ""}>${escapeHtml(bm.name)}</option>`
-    )
-    .join("");
+    const compatibleAdapters = state.registry.style_adapters.filter(
+      (ad) => ad.base_model_id === current.base_model_id
+    );
+    const primary = current.adapters[0] || { adapter_id: "", strength: 0.8 };
+    const secondary = current.adapters[1] || { adapter_id: "", strength: 0.5 };
 
-  const makeAdapterOptions = (selectedId) =>
-    [
-      `<option value="">None</option>`,
-      ...state.registry.style_adapters.map(
-        (ad) =>
-          `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""}>${escapeHtml(ad.name)}</option>`
-      ),
-    ].join("");
+    const baseOptions = state.registry.base_models
+      .map(
+        (bm) =>
+          `<option value="${escapeHtml(bm.id)}" ${bm.id === current.base_model_id ? "selected" : ""}>${escapeHtml(bm.name)}</option>`
+      )
+      .join("");
 
-  body.innerHTML = `
-    <label class="field-block">
-      <span class="field-label">Base Model</span>
-      <select id="slot-edit-base" class="field-select">${baseOptions}</select>
-    </label>
+    const makeAdapterOptions = (selectedId, excludedId = "") =>
+      [
+        `<option value="">None</option>`,
+        ...compatibleAdapters.map((ad) => {
+          const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
+          return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
+        }),
+      ].join("");
 
-    <div class="field-block">
-      <span class="field-label">Primary Style Adapter</span>
-      <select id="slot-edit-adapter-1" class="field-select">${makeAdapterOptions(primary.adapter_id)}</select>
-      <div class="field-label-row" style="margin-top:4px;">
-        <span>Strength</span>
-        <span id="slot-edit-strength-1-val" class="mono value-pill">${Number(primary.strength).toFixed(2)}</span>
+    body.innerHTML = `
+      <label class="field-block">
+        <span class="field-label">Base Model</span>
+        <select id="slot-edit-base" class="field-select">${baseOptions}</select>
+      </label>
+
+      <div class="field-block">
+        <span class="field-label">Primary Style Adapter</span>
+        <select id="slot-edit-adapter-1" class="field-select">${makeAdapterOptions(primary.adapter_id, secondary.adapter_id)}</select>
+        <div class="field-label-row" style="margin-top:4px;">
+          <span>Strength (0.0 – 1.0)</span>
+          <span id="slot-edit-strength-1-val" class="mono value-pill">${Number(primary.strength).toFixed(2)}</span>
+        </div>
+        <input id="slot-edit-strength-1" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(primary.strength)))}" />
       </div>
-      <input id="slot-edit-strength-1" class="field-range" type="range" min="0" max="1.5" step="0.05" value="${primary.strength}" />
-    </div>
 
-    <div class="field-block">
-      <span class="field-label">Secondary Style Adapter (Optional Blend)</span>
-      <select id="slot-edit-adapter-2" class="field-select">${makeAdapterOptions(secondary.adapter_id)}</select>
-      <div class="field-label-row" style="margin-top:4px;">
-        <span>Blend Strength</span>
-        <span id="slot-edit-strength-2-val" class="mono value-pill">${Number(secondary.strength).toFixed(2)}</span>
+      <div class="field-block">
+        <span class="field-label">Secondary Style Adapter (2-Adapter Blend)</span>
+        <select id="slot-edit-adapter-2" class="field-select">${makeAdapterOptions(secondary.adapter_id, primary.adapter_id)}</select>
+        <div class="field-label-row" style="margin-top:4px;">
+          <span>Blend Strength (0.0 – 1.0)</span>
+          <span id="slot-edit-strength-2-val" class="mono value-pill">${Number(secondary.strength).toFixed(2)}</span>
+        </div>
+        <input id="slot-edit-strength-2" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(secondary.strength)))}" />
       </div>
-      <input id="slot-edit-strength-2" class="field-range" type="range" min="0" max="1.5" step="0.05" value="${secondary.strength}" />
-    </div>
 
-    <div class="popover-footer-actions">
-      ${
-        state.slots.length > 1
-          ? `<button id="slot-edit-remove" class="danger-btn-sm" type="button">Remove Slot</button>`
-          : `<span class="section-hint">At least 1 Slot required</span>`
+      <div class="popover-footer-actions">
+        ${
+          state.slots.length > 2
+            ? `<button id="slot-edit-remove" class="danger-btn-sm" type="button">Remove Slot</button>`
+            : `<span class="section-hint">Minimum 2 Slots required</span>`
+        }
+        <button id="slot-edit-done" class="ghost-btn-sm" type="button">Done</button>
+      </div>
+    `;
+
+    const applyChanges = ({ rebuildSelects = false } = {}) => {
+      const baseModelId = body.querySelector("#slot-edit-base")?.value || current.base_model_id;
+      const validIds = new Set(
+        state.registry.style_adapters
+          .filter((a) => a.base_model_id === baseModelId)
+          .map((a) => a.id)
+      );
+      let a1Id = body.querySelector("#slot-edit-adapter-1")?.value || "";
+      const a1Str = Math.min(1, Math.max(0, Number(body.querySelector("#slot-edit-strength-1")?.value ?? 0.8)));
+      let a2Id = body.querySelector("#slot-edit-adapter-2")?.value || "";
+      const a2Str = Math.min(1, Math.max(0, Number(body.querySelector("#slot-edit-strength-2")?.value ?? 0.5)));
+
+      if (!validIds.has(a1Id)) a1Id = "";
+      if (!validIds.has(a2Id) || a2Id === a1Id) a2Id = "";
+
+      const adapters = [];
+      if (a1Id) adapters.push({ adapter_id: a1Id, strength: a1Str });
+      if (a2Id) adapters.push({ adapter_id: a2Id, strength: a2Str });
+
+      state.slots[slotIndex] = {
+        slot_index: slotIndex,
+        base_model_id: baseModelId,
+        adapters,
+        label: makeSlotLabel(baseModelId, adapters),
+      };
+      renderSlotBar();
+      if (rebuildSelects) {
+        renderEditorFields();
       }
-      <button id="slot-edit-done" class="ghost-btn-sm" type="button">Done</button>
-    </div>
-  `;
-
-  const applyChanges = () => {
-    const baseModelId = body.querySelector("#slot-edit-base")?.value || slot.base_model_id;
-    const a1Id = body.querySelector("#slot-edit-adapter-1")?.value || "";
-    const a1Str = Number(body.querySelector("#slot-edit-strength-1")?.value || 0.8);
-    const a2Id = body.querySelector("#slot-edit-adapter-2")?.value || "";
-    const a2Str = Number(body.querySelector("#slot-edit-strength-2")?.value || 0.5);
-
-    const adapters = [];
-    if (a1Id) adapters.push({ adapter_id: a1Id, strength: a1Str });
-    if (a2Id && a2Id !== a1Id) adapters.push({ adapter_id: a2Id, strength: a2Str });
-
-    state.slots[slotIndex] = {
-      slot_index: slotIndex,
-      base_model_id: baseModelId,
-      adapters,
-      label: makeSlotLabel(baseModelId, adapters),
     };
-    renderSlotBar();
-    renderCompareView();
+
+    body.querySelector("#slot-edit-base")?.addEventListener("change", () =>
+      applyChanges({ rebuildSelects: true })
+    );
+    body.querySelector("#slot-edit-adapter-1")?.addEventListener("change", () =>
+      applyChanges({ rebuildSelects: true })
+    );
+    body.querySelector("#slot-edit-adapter-2")?.addEventListener("change", () =>
+      applyChanges({ rebuildSelects: true })
+    );
+
+    const s1 = body.querySelector("#slot-edit-strength-1");
+    const s1Val = body.querySelector("#slot-edit-strength-1-val");
+    s1?.addEventListener("input", () => {
+      if (s1Val) s1Val.textContent = Number(s1.value).toFixed(2);
+      applyChanges();
+    });
+
+    const s2 = body.querySelector("#slot-edit-strength-2");
+    const s2Val = body.querySelector("#slot-edit-strength-2-val");
+    s2?.addEventListener("input", () => {
+      if (s2Val) s2Val.textContent = Number(s2.value).toFixed(2);
+      applyChanges();
+    });
+
+    body.querySelector("#slot-edit-remove")?.addEventListener("click", () => {
+      if (state.slots.length <= 2) return;
+      state.slots.splice(slotIndex, 1);
+      state.slots.forEach((s, idx) => {
+        s.slot_index = idx;
+      });
+      closeSlotEditor();
+    });
+
+    body.querySelector("#slot-edit-done")?.addEventListener("click", closeSlotEditor);
   };
 
-  body.querySelector("#slot-edit-base")?.addEventListener("change", applyChanges);
-  body.querySelector("#slot-edit-adapter-1")?.addEventListener("change", applyChanges);
-  body.querySelector("#slot-edit-adapter-2")?.addEventListener("change", applyChanges);
-
-  const s1 = body.querySelector("#slot-edit-strength-1");
-  const s1Val = body.querySelector("#slot-edit-strength-1-val");
-  s1?.addEventListener("input", () => {
-    if (s1Val) s1Val.textContent = Number(s1.value).toFixed(2);
-    applyChanges();
-  });
-
-  const s2 = body.querySelector("#slot-edit-strength-2");
-  const s2Val = body.querySelector("#slot-edit-strength-2-val");
-  s2?.addEventListener("input", () => {
-    if (s2Val) s2Val.textContent = Number(s2.value).toFixed(2);
-    applyChanges();
-  });
-
-  body.querySelector("#slot-edit-remove")?.addEventListener("click", () => {
-    if (state.slots.length <= 1) return;
-    state.slots.splice(slotIndex, 1);
-    state.slots.forEach((s, idx) => {
-      s.slot_index = idx;
-    });
-    closeSlotEditor();
-    renderCompareView();
-  });
-
-  body.querySelector("#slot-edit-done")?.addEventListener("click", closeSlotEditor);
+  renderEditorFields();
 
   pop.hidden = false;
-  const rect = anchorEl.getBoundingClientRect();
   const popWidth = 340;
   const clampedLeft = Math.min(
     Math.max(rect.left, 16),
@@ -226,13 +325,21 @@ function openSlotEditor(slotIndex, anchorEl) {
 
 export function addComparisonSlot() {
   const primaryBase = state.registry.base_models[0]?.id || "sdxl-base-1.0";
+  const compatible = state.registry.style_adapters.filter((a) => a.base_model_id === primaryBase);
   const usedAdapters = new Set(
     state.slots.flatMap((s) => (s.adapters || []).map((a) => a.adapter_id))
   );
-  const nextAdapter = state.registry.style_adapters.find((a) => !usedAdapters.has(a.id));
-  const adapters = nextAdapter
-    ? [{ adapter_id: nextAdapter.id, strength: nextAdapter.default_strength }]
-    : [];
+  const nextAdapter = compatible.find((a) => !usedAdapters.has(a.id));
+  let adapters = [];
+  if (nextAdapter) {
+    adapters = [{ adapter_id: nextAdapter.id, strength: nextAdapter.default_strength }];
+  } else if (compatible.length >= 2) {
+    // Offer a 2-adapter blend as a natural 4th Slot preset
+    adapters = [
+      { adapter_id: compatible[0].id, strength: 0.6 },
+      { adapter_id: compatible[1].id, strength: 0.5 },
+    ];
+  }
   const nextIndex = state.slots.length;
   state.slots.push({
     slot_index: nextIndex,
@@ -241,7 +348,6 @@ export function addComparisonSlot() {
     label: makeSlotLabel(primaryBase, adapters),
   });
   renderSlotBar();
-  renderCompareView();
   showToast(`Added Slot ${nextIndex + 1}: ${state.slots[nextIndex].label}`);
 }
 
@@ -256,20 +362,8 @@ export function shuffleActiveSlots() {
     slot.slot_index = idx;
   });
   state.slots = copy;
-  if (state.compareSession) {
-    const order = state.compareSession.displayOrder;
-    if (order && order.length > 1) {
-      const shuffled = [...order];
-      for (let i = shuffled.length - 1; i > 0; i -= 1) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-      }
-      state.compareSession.displayOrder = shuffled;
-    }
-  }
   renderSlotBar();
-  renderCompareView();
-  showToast("Shuffled Comparison Slot order.");
+  showToast("Shuffled active Comparison Slots.");
 }
 
 /* ============================================================================
@@ -334,10 +428,13 @@ export function syncComposerControls() {
     summaryEl.textContent = `${resTag} · ${p.steps} steps · Seed ${p.seed}${stripTag}`;
   }
 
-  // Submit button readiness highlight
+  // Submit button readiness & running state
   const submitBtn = document.getElementById("composer-submit");
   if (submitBtn) {
-    submitBtn.classList.toggle("is-ready", Boolean(p.prompt.trim()));
+    const isRunning = Boolean(state.compareRunning);
+    submitBtn.disabled = isRunning;
+    submitBtn.classList.toggle("is-running", isRunning);
+    submitBtn.classList.toggle("is-ready", !isRunning && Boolean(p.prompt.trim()));
   }
 }
 
@@ -374,12 +471,18 @@ export function renderStarterChips() {
 }
 
 /* ============================================================================
- * COMPARE VIEW (HERO vs DOCKED ARENA)
+ * COMPARE VIEW (HERO vs LIVE STREAMING DOCKED ARENA)
  * ========================================================================== */
 
 export function resetCompareToHero() {
+  if (activeAbortController) {
+    activeAbortController.abort();
+    activeAbortController = null;
+  }
+  state.compareRunning = false;
   state.compareSession = null;
   state.params.prompt = "";
+  setCompareNotice(null);
   setSettingsPopoverOpen(false);
   closeSlotEditor();
   syncComposerControls();
@@ -409,13 +512,16 @@ export function reloadRunIntoCompare(runDetail) {
   state.params.blind_mode = blindEnabled;
 
   const sessionSlots = (runDetail.slots || []).map((s, idx) => ({
-    slot_index: idx,
+    slot_index: s.slot_index ?? idx,
     label: s.label,
     caption: s.caption,
     image_url: s.image_url,
+    strip_url: s.strip_url || null,
     elapsed_seconds: s.elapsed_seconds,
+    worker_label: s.worker_label || null,
     adapters: s.adapters || [],
     base_model_id: s.base_model_id,
+    status: s.image_url ? "done" : "error",
   }));
 
   const displayOrder =
@@ -423,18 +529,35 @@ export function reloadRunIntoCompare(runDetail) {
       ? [...runDetail.blind_state.display_order]
       : sessionSlots.map((_, i) => i);
 
+  const anonymousLabels =
+    runDetail.blind_state?.anonymous_labels?.length === sessionSlots.length
+      ? [...runDetail.blind_state.anonymous_labels]
+      : sessionSlots.map((_, i) => BLIND_LABELS[i] || `Model ${i + 1}`);
+
+  setCompareNotice(null);
   state.compareSession = {
     sourceRunId: runDetail.run_id,
     sourceTitle: runDetail.title,
     sourceOrigin: runDetail.origin,
+    isReloaded: true,
+    status: "completed",
     prompt: rp.prompt || runDetail.title,
+    params: {
+      seed: state.params.seed,
+      steps: state.params.steps,
+      guidance_scale: state.params.guidance_scale,
+      resolution: state.params.resolution,
+      capture_strip: state.params.capture_strip,
+    },
     createdAt: runDetail.created_at,
     blindEnabled,
     revealed: Boolean(runDetail.blind_state?.revealed ?? !blindEnabled),
     winnerIndex: runDetail.blind_state?.winner_slot_index ?? null,
+    winnerLabel: runDetail.blind_state?.winner_anonymous_label ?? null,
+    tieSelected: false,
     displayOrder,
+    anonymousLabels,
     slots: sessionSlots,
-    isDraft: false,
   };
 
   renderSlotBar();
@@ -442,57 +565,246 @@ export function reloadRunIntoCompare(runDetail) {
   renderCompareView();
 }
 
-function submitComparisonDraft() {
+async function submitComparisonRun() {
+  if (state.compareRunning) return;
+
   const prompt = state.params.prompt.trim();
   if (!prompt) {
     showToast("Enter a prompt to compare across your active Slots.");
     document.getElementById("composer-prompt")?.focus();
     return;
   }
-
-  const blindEnabled = Boolean(state.params.blind_mode);
-  const slots = state.slots.map((slot, idx) => ({
-    slot_index: idx,
-    label: slot.label,
-    base_model_id: slot.base_model_id,
-    adapters: slot.adapters || [],
-    image_url: null,
-    elapsed_seconds: null,
-  }));
-
-  const order = slots.map((_, idx) => idx);
-  if (blindEnabled && order.length > 1) {
-    for (let i = order.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [order[i], order[j]] = [order[j], order[i]];
-    }
+  if (state.slots.length < 2) {
+    setCompareNotice({
+      kind: "error",
+      title: "At least 2 Slots required",
+      detail: "Add another Slot in the top bar before running a side-by-side Comparison.",
+      showWorkerAction: false,
+    });
+    return;
   }
 
-  state.compareSession = {
-    sourceRunId: null,
-    sourceTitle: "Active Comparison",
-    sourceOrigin: "local",
+  // Avoid triggering an expected HTTP 503 console error when in offline Local CPU mode
+  if (state.mode === "local" && (state.workerStatus?.active_workers ?? 0) === 0) {
+    setCompareNotice({
+      kind: "warning",
+      title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
+      detail:
+        "Live SDXL Comparisons are unavailable in Local CPU mode. Launch with 'daedalus ui --mock' " +
+        "for instant zero-GPU mode, or attach a remote GPU Worker via Worker Pool (Ticket #7).",
+      showWorkerAction: true,
+    });
+    return;
+  }
+
+  setCompareNotice(null);
+  setSettingsPopoverOpen(false);
+  closeSlotEditor();
+
+  const requestPayload = {
     prompt,
-    createdAt: new Date().toISOString(),
-    blindEnabled,
-    revealed: !blindEnabled,
-    winnerIndex: null,
-    displayOrder: order,
-    slots,
-    isDraft: true,
+    negative_prompt: state.params.negative_prompt || "",
+    seed: Number(state.params.seed),
+    steps: Number(state.params.steps),
+    guidance_scale: Number(state.params.guidance_scale),
+    resolution: Number(state.params.resolution),
+    capture_strip: Boolean(state.params.capture_strip),
+    blind_mode: Boolean(state.params.blind_mode),
+    slots: state.slots.map((slot) => ({
+      base_model_id: slot.base_model_id,
+      adapters: (slot.adapters || []).map((a) => ({
+        adapter_id: a.adapter_id,
+        strength: Number(a.strength),
+      })),
+      label: slot.label,
+    })),
   };
 
-  setSettingsPopoverOpen(false);
-  renderCompareView();
-  showToast(
-    `Comparison queued across ${slots.length} Slot${slots.length === 1 ? "" : "s"} — live inference wires in Ticket #6.`
-  );
+  state.compareRunning = true;
+  activeAbortController = new AbortController();
+  syncComposerControls();
+
+  try {
+    await streamComparisonRun(requestPayload, {
+      signal: activeAbortController.signal,
+      onEvent: (evt) => handleStreamEvent(evt),
+    });
+  } catch (err) {
+    if (err.name === "AbortError") {
+      return;
+    }
+    if (err.status === 503) {
+      setCompareNotice({
+        kind: "warning",
+        title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
+        detail: err.detail || err.message,
+        showWorkerAction: true,
+      });
+    } else {
+      setCompareNotice({
+        kind: "error",
+        title: "Could not start Comparison",
+        detail: err.detail || err.message || "Unexpected error starting Comparison.",
+        showWorkerAction: false,
+      });
+      showToast(err.detail || err.message || "Comparison failed.");
+    }
+  } finally {
+    state.compareRunning = false;
+    activeAbortController = null;
+    syncComposerControls();
+  }
+}
+
+function handleStreamEvent(evt) {
+  if (!evt || !evt.event) return;
+
+  if (evt.event === "plan" && evt.plan) {
+    const plan = evt.plan;
+    const bs = plan.blind_state || {};
+    const blindEnabled = Boolean(bs.enabled);
+    const slots = (plan.slots || []).map((s) => ({
+      slot_index: s.slot_index,
+      label: s.label,
+      base_model_id: s.base_model_id,
+      adapters: s.adapters || [],
+      image_url: null,
+      strip_url: null,
+      elapsed_seconds: null,
+      worker_label: null,
+      status: "queued",
+    }));
+
+    state.compareSession = {
+      sourceRunId: null,
+      sourceTitle: plan.title,
+      sourceOrigin: "local",
+      isReloaded: false,
+      status: "running",
+      prompt: plan.prompt,
+      params: {
+        seed: plan.seed,
+        steps: plan.steps,
+        guidance_scale: plan.guidance_scale,
+        resolution: plan.resolution,
+        capture_strip: plan.capture_strip,
+      },
+      createdAt: new Date().toISOString(),
+      blindEnabled,
+      revealed: Boolean(bs.revealed ?? !blindEnabled),
+      winnerIndex: null,
+      winnerLabel: null,
+      tieSelected: false,
+      displayOrder:
+        bs.display_order?.length === slots.length ? [...bs.display_order] : slots.map((_, i) => i),
+      anonymousLabels:
+        bs.anonymous_labels?.length === slots.length
+          ? [...bs.anonymous_labels]
+          : slots.map((_, i) => BLIND_LABELS[i] || `Model ${i + 1}`),
+      slots,
+    };
+    renderCompareView();
+    return;
+  }
+
+  const session = state.compareSession;
+  if (!session) return;
+
+  if (evt.event === "slot_started") {
+    const target = session.slots.find((s) => s.slot_index === evt.slot_index);
+    if (target) {
+      target.status = "generating";
+      renderCompareView();
+    }
+    return;
+  }
+
+  if (evt.event === "slot_completed") {
+    const target = session.slots.find((s) => s.slot_index === evt.slot_index);
+    if (target) {
+      target.status = evt.error ? "error" : "done";
+      target.image_url = evt.image_data_url || target.image_url;
+      target.strip_url = evt.strip_data_url || null;
+      target.elapsed_seconds = evt.elapsed_seconds ?? null;
+      target.worker_label = evt.worker_label || null;
+      target.error = evt.error || null;
+      renderCompareView();
+    }
+    return;
+  }
+
+  if (evt.event === "run_saved" && evt.run) {
+    const run = evt.run;
+    session.sourceRunId = run.run_id;
+    session.sourceTitle = run.title;
+    session.sourceOrigin = run.origin || "local";
+    session.createdAt = run.created_at || session.createdAt;
+    session.status = "completed";
+
+    if (run.slots && run.slots.length === session.slots.length) {
+      run.slots.forEach((persisted) => {
+        const target = session.slots.find((s) => s.slot_index === persisted.slot_index);
+        if (target) {
+          target.label = persisted.label;
+          target.caption = persisted.caption;
+          if (persisted.image_url) target.image_url = persisted.image_url;
+          if (persisted.strip_url) target.strip_url = persisted.strip_url;
+          target.elapsed_seconds = persisted.elapsed_seconds;
+          target.worker_label = persisted.worker_label;
+          target.status = "done";
+        }
+      });
+    }
+
+    renderCompareView();
+    onComparisonSaved(run);
+
+    if (session.blindEnabled) {
+      showToast("Blind Comparison ready — pick a preferred pane or click Reveal.");
+    } else {
+      showToast(`Comparison saved (${session.slots.length} Slots) to Runs Gallery.`);
+    }
+    return;
+  }
+
+  if (evt.event === "error") {
+    session.status = "error";
+    setCompareNotice({
+      kind: "error",
+      title: "Comparison generation interrupted",
+      detail: evt.detail || "An adapter error occurred while generating Slots.",
+      showWorkerAction: state.mode !== "mock",
+    });
+    renderCompareView();
+  }
+}
+
+async function persistBlindUpdate(session, payload, toastMessage) {
+  if (!session.sourceRunId || session.sourceOrigin !== "local") {
+    if (toastMessage) showToast(toastMessage);
+    return;
+  }
+  try {
+    const updated = await updateComparisonBlind(session.sourceRunId, payload);
+    if (updated?.blind_state) {
+      session.revealed = Boolean(updated.blind_state.revealed);
+      session.winnerIndex = updated.blind_state.winner_slot_index ?? null;
+      session.winnerLabel = updated.blind_state.winner_anonymous_label ?? null;
+    }
+    renderCompareView();
+    onComparisonSaved(updated);
+    if (toastMessage) showToast(toastMessage);
+  } catch (err) {
+    showToast(err.detail || err.message || "Failed to save Blind Mode state.");
+  }
 }
 
 export function renderCompareView() {
   const section = document.getElementById("view-compare");
   const feed = document.getElementById("compare-feed");
   if (!section || !feed) return;
+
+  renderCompareNotice();
 
   const session = state.compareSession;
   if (!session) {
@@ -502,70 +814,141 @@ export function renderCompareView() {
   }
 
   section.classList.remove("is-hero");
-  const p = state.params;
-  const order = session.displayOrder?.length ? session.displayOrder : session.slots.map((_, i) => i);
-  const orderedSlots = order.map((idx) => session.slots[idx]).filter(Boolean);
-  const isBlindMasked = Boolean(session.blindEnabled && !session.revealed);
+  const p = session.params || state.params;
+  const order =
+    session.displayOrder?.length === session.slots.length
+      ? session.displayOrder
+      : session.slots.map((_, i) => i);
+  const orderedSlots = order
+    .map((slotIdx) => session.slots.find((s) => s.slot_index === slotIdx))
+    .filter(Boolean);
 
-  const metaTag = session.sourceRunId
-    ? `Reloaded · ${session.sourceTitle}`
-    : `Draft Comparison · ${state.mode.toUpperCase()} mode`;
+  const isBlindMasked = Boolean(session.blindEnabled && !session.revealed);
+  const isRunning = session.status === "running";
+  const doneCount = session.slots.filter((s) => s.status === "done").length;
+
+  let metaTag = "";
+  if (isRunning) {
+    metaTag = session.blindEnabled
+      ? `Generating Blind Comparison · ${doneCount}/${session.slots.length} Slots`
+      : `Generating Comparison · ${doneCount}/${session.slots.length} Slots`;
+  } else if (session.isReloaded) {
+    metaTag = `Reloaded · ${session.sourceTitle}`;
+  } else if (session.blindEnabled) {
+    metaTag = session.revealed
+      ? `Blind Comparison · Revealed · Saved`
+      : `Blind Comparison · Labels Hidden`;
+  } else {
+    metaTag = `Comparison · ${state.mode.toUpperCase()} · Saved`;
+  }
 
   const panesHtml = orderedSlots
     .map((slot, displayIdx) => {
-      const anonLabel = BLIND_LABELS[displayIdx] || `Model ${displayIdx + 1}`;
+      const anonLabel = getAnonymousLabel(session, displayIdx);
       const title = isBlindMasked ? anonLabel : slot.label;
-      const timing =
-        slot.elapsed_seconds != null
-          ? `${Number(slot.elapsed_seconds).toFixed(1)}s`
-          : session.isDraft
-            ? "Ready (Ticket #6)"
-            : "";
+
+      let timing = "";
+      if (slot.status === "generating") {
+        timing = "Generating…";
+      } else if (slot.status === "queued") {
+        timing = "Queued";
+      } else if (slot.elapsed_seconds != null) {
+        timing = `${Number(slot.elapsed_seconds).toFixed(2)}s`;
+      }
 
       const specSummary =
         slot.adapters && slot.adapters.length
-          ? slot.adapters.map((a) => `${a.adapter_id} @ ${a.strength}`).join(" + ")
+          ? slot.adapters.map((a) => `${a.adapter_id} @ ${formatStrength(a.strength)}`).join(" + ")
           : slot.base_model_id || "Base Model";
 
-      const isWinner = session.winnerIndex === slot.slot_index;
+      const isWinner =
+        session.blindEnabled &&
+        session.winnerIndex !== null &&
+        session.winnerIndex === slot.slot_index;
 
-      const bodyHtml = slot.image_url
-        ? `
+      const headerSubRow =
+        session.blindEnabled && session.revealed
+          ? `
+            <div class="arena-pane-subbadges">
+              <span class="pane-anon-tag">${escapeHtml(anonLabel)}</span>
+              ${isWinner ? `<span class="pane-winner-tag">★ Winner</span>` : ""}
+            </div>
+          `
+          : "";
+
+      let bodyHtml = "";
+      if (slot.image_url) {
+        bodyHtml = `
           <div class="arena-pane-body is-image">
-            <button class="arena-pane-img-btn" type="button" data-arena-img="${displayIdx}">
+            <button
+              class="arena-pane-img-btn"
+              type="button"
+              data-arena-img="${displayIdx}"
+              title="Click to inspect in Lightbox"
+            >
               <img src="${escapeHtml(slot.image_url)}" alt="${escapeHtml(title)}" />
             </button>
           </div>
-        `
-        : `
-          <div class="arena-pane-body">
-            <div class="arena-pane-spec">${isBlindMasked ? "Configuration hidden until Reveal" : escapeHtml(specSummary)}</div>
-            <div class="arena-pane-empty-hint">
-              Locked seed <code>${p.seed}</code> · ${p.steps} steps · CFG ${p.guidance_scale} · ${p.resolution}px.
-              Live per-Slot image generation &amp; streaming wire into <code>/api/compare</code> in Ticket #6.
+        `;
+      } else {
+        const statusText =
+          slot.status === "generating"
+            ? "Denoising Slot…"
+            : slot.status === "error"
+              ? slot.error || "Generation failed"
+              : "Waiting in sequential queue…";
+        bodyHtml = `
+          <div class="arena-pane-body is-loading">
+            <div class="arena-skeleton ${slot.status === "generating" ? "is-active" : ""}">
+              <span class="arena-skeleton-label mono">${escapeHtml(statusText)}</span>
             </div>
           </div>
         `;
+      }
 
-      const footerHtml = session.blindEnabled
-        ? `
+      let footerHtml = "";
+      if (session.blindEnabled && !session.revealed) {
+        footerHtml = `
           <div class="arena-pane-footer">
             <button
+              id="arena-vote-btn-${displayIdx}"
               class="arena-vote-btn ${isWinner ? "is-selected" : ""}"
               type="button"
               data-vote-slot="${slot.slot_index}"
+              data-vote-label="${escapeHtml(anonLabel)}"
+              ${isRunning ? "disabled" : ""}
             >
               ${isWinner ? `✓ Picked ${escapeHtml(anonLabel)}` : `✓ Vote ${escapeHtml(anonLabel)}`}
             </button>
           </div>
-        `
-        : "";
+        `;
+      } else if (session.blindEnabled && session.revealed) {
+        footerHtml = `
+          <div class="arena-pane-footer is-revealed">
+            <span class="arena-revealed-spec mono" title="${escapeHtml(specSummary)}">${escapeHtml(specSummary)}</span>
+            ${isWinner ? `<span class="arena-revealed-win mono">Selected Winner</span>` : ""}
+          </div>
+        `;
+      } else {
+        footerHtml = `
+          <div class="arena-pane-footer is-spec">
+            <span class="arena-revealed-spec mono" title="${escapeHtml(specSummary)}">${escapeHtml(specSummary)}</span>
+          </div>
+        `;
+      }
 
       return `
-        <div class="arena-pane">
-          <div class="arena-pane-header">
-            <span class="arena-pane-title">${escapeHtml(title)}</span>
-            <span class="arena-pane-timing">${escapeHtml(timing)}</span>
+        <div
+          class="arena-pane ${session.revealed && isWinner ? "is-winner" : ""}"
+          data-display-index="${displayIdx}"
+          data-slot-status="${escapeHtml(slot.status || "done")}"
+        >
+          <div class="arena-pane-header ${headerSubRow ? "has-subbadges" : ""}">
+            <div class="arena-pane-header-top">
+              <span class="arena-pane-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
+              <span class="arena-pane-timing">${escapeHtml(timing)}</span>
+            </div>
+            ${headerSubRow}
           </div>
           ${bodyHtml}
           ${footerHtml}
@@ -575,13 +958,25 @@ export function renderCompareView() {
     .join("");
 
   const controlsHtml = `
-    <div class="arena-controls-bar">
+    <div id="arena-controls-bar" class="arena-controls-bar">
       ${
         session.blindEnabled
           ? `
-            <button id="arena-tie-btn" class="arena-action-pill" type="button">Tie</button>
-            <button id="arena-reveal-btn" class="arena-action-pill is-primary" type="button">
-              ${session.revealed ? "Hide Labels" : "👁 Reveal"}
+            <button
+              id="arena-tie-btn"
+              class="arena-action-pill ${session.tieSelected ? "is-selected" : ""}"
+              type="button"
+              ${isRunning || session.revealed ? "disabled" : ""}
+            >
+              Tie
+            </button>
+            <button
+              id="arena-reveal-btn"
+              class="arena-action-pill ${session.revealed ? "is-revealed-pill" : "is-primary"}"
+              type="button"
+              ${isRunning || session.revealed ? "disabled" : ""}
+            >
+              ${session.revealed ? "✓ Revealed" : "👁 Reveal"}
             </button>
           `
           : ""
@@ -590,53 +985,146 @@ export function renderCompareView() {
     </div>
   `;
 
+  // Denoising Progression Strips rendered directly under the Arena when captured
+  const stripsEntries = orderedSlots
+    .map((slot, displayIdx) => ({
+      slot,
+      displayIdx,
+      anonLabel: getAnonymousLabel(session, displayIdx),
+    }))
+    .filter((entry) => Boolean(entry.slot.strip_url));
+
+  const stripsHtml = stripsEntries.length
+    ? `
+      <div id="compare-strips-section" class="compare-strips-section">
+        <div class="section-heading">
+          <h2>Denoising Progression Strips</h2>
+          <span class="section-hint">t=1000 noise → t=0 final · Click any strip to zoom</span>
+        </div>
+        <div id="compare-strips-list" class="run-strips">
+          ${stripsEntries
+            .map((entry, stripIdx) => {
+              const label = isBlindMasked ? entry.anonLabel : entry.slot.label;
+              const caption = `${label} · Denoising progression`;
+              return `
+                <div class="strip-card">
+                  <div class="strip-caption">${escapeHtml(caption)}</div>
+                  <button
+                    class="strip-image-btn"
+                    type="button"
+                    data-arena-strip="${stripIdx}"
+                    title="Open denoising strip in Lightbox"
+                  >
+                    <img src="${escapeHtml(entry.slot.strip_url)}" alt="${escapeHtml(caption)}" />
+                  </button>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
   feed.innerHTML = `
     <div class="feed-prompt-row">
-      <div class="feed-prompt-bubble" data-reloaded-run-id="${escapeHtml(session.sourceRunId || "")}">
+      <div
+        class="feed-prompt-bubble"
+        data-reloaded-run-id="${escapeHtml(session.sourceRunId || "")}"
+        data-blind-masked="${String(isBlindMasked)}"
+      >
         <div class="feed-prompt-meta">
           <span>${escapeHtml(metaTag)}</span>
-          <span>Seed ${p.seed} · ${p.steps} steps · CFG ${p.guidance_scale} · ${p.resolution}px</span>
+          <span>Seed ${escapeHtml(p.seed)} · ${escapeHtml(p.steps)} steps · CFG ${escapeHtml(p.guidance_scale)} · ${escapeHtml(p.resolution)}px</span>
         </div>
         <div class="feed-prompt-text">${escapeHtml(session.prompt)}</div>
       </div>
     </div>
 
-    <div class="arena-grid">${panesHtml}</div>
+    <div
+      id="compare-arena-grid"
+      class="arena-grid"
+      style="--arena-cols: ${Math.min(Math.max(orderedSlots.length, 2), 4)};"
+    >${panesHtml}</div>
     ${controlsHtml}
+    ${stripsHtml}
   `;
 
-  // Wire Arena interactions
-  const lightboxItems = orderedSlots
-    .filter((s) => Boolean(s.image_url))
-    .map((s, idx) => ({
-      url: s.image_url,
-      caption: isBlindMasked ? BLIND_LABELS[idx] || `Model ${idx + 1}` : s.caption || s.label,
-    }));
+  // Wire Lightbox items (Slot images followed by denoising strips, never leaking labels if masked!)
+  const lightboxItems = [];
+  const imgIndexMap = new Map();
+  orderedSlots.forEach((s, displayIdx) => {
+    if (!s.image_url) return;
+    const label = isBlindMasked ? getAnonymousLabel(session, displayIdx) : s.caption || s.label;
+    imgIndexMap.set(displayIdx, lightboxItems.push({ url: s.image_url, caption: label }) - 1);
+  });
+
+  const stripIndexMap = new Map();
+  stripsEntries.forEach((entry, stripIdx) => {
+    const label = isBlindMasked ? entry.anonLabel : entry.slot.label;
+    stripIndexMap.set(
+      stripIdx,
+      lightboxItems.push({
+        url: entry.slot.strip_url,
+        caption: `${label} · Denoising progression`,
+      }) - 1
+    );
+  });
 
   feed.querySelectorAll("[data-arena-img]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.arenaImg);
-      openLightbox(lightboxItems, idx);
+      const displayIdx = Number(btn.dataset.arenaImg);
+      const lbIdx = imgIndexMap.get(displayIdx);
+      if (lbIdx !== undefined) openLightbox(lightboxItems, lbIdx);
     });
   });
 
-  feed.querySelectorAll("[data-vote-slot]").forEach((btn) => {
+  feed.querySelectorAll("[data-arena-strip]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      session.winnerIndex = Number(btn.dataset.voteSlot);
-      renderCompareView();
-      showToast("Recorded Blind Mode preference.");
+      const stripIdx = Number(btn.dataset.arenaStrip);
+      const lbIdx = stripIndexMap.get(stripIdx);
+      if (lbIdx !== undefined) openLightbox(lightboxItems, lbIdx);
     });
   });
 
-  feed.querySelector("#arena-tie-btn")?.addEventListener("click", () => {
-    session.winnerIndex = null;
-    renderCompareView();
-    showToast("Marked as Tie.");
+  // Wire Blind Mode Voting, Tie & Reveal
+  feed.querySelectorAll("[data-vote-slot]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (session.revealed || session.status === "running") return;
+      const slotIndex = Number(btn.dataset.voteSlot);
+      const anonLabel = btn.dataset.voteLabel || null;
+      session.winnerIndex = slotIndex;
+      session.winnerLabel = anonLabel;
+      session.tieSelected = false;
+      renderCompareView();
+      await persistBlindUpdate(
+        session,
+        { winner_anonymous_label: anonLabel, winner_slot_index: slotIndex },
+        `Picked ${anonLabel} (labels stay hidden until Reveal).`
+      );
+    });
   });
 
-  feed.querySelector("#arena-reveal-btn")?.addEventListener("click", () => {
-    session.revealed = !session.revealed;
+  feed.querySelector("#arena-tie-btn")?.addEventListener("click", async () => {
+    if (session.revealed || session.status === "running") return;
+    session.winnerIndex = null;
+    session.winnerLabel = null;
+    session.tieSelected = true;
     renderCompareView();
+    await persistBlindUpdate(session, { tie: true }, "Marked Blind Comparison as Tie.");
+  });
+
+  feed.querySelector("#arena-reveal-btn")?.addEventListener("click", async () => {
+    if (session.revealed || session.status === "running") return;
+    session.revealed = true;
+    renderCompareView();
+    const payload = { reveal: true };
+    if (session.tieSelected) {
+      payload.tie = true;
+    } else if (session.winnerLabel) {
+      payload.winner_anonymous_label = session.winnerLabel;
+    }
+    await persistBlindUpdate(session, payload, "Revealed true Slot identities & saved to Run manifest.");
   });
 
   feed.querySelector("#arena-reset-btn")?.addEventListener("click", resetCompareToHero);
@@ -656,18 +1144,13 @@ export function bindCompareEvents() {
   promptEl?.addEventListener("keydown", (evt) => {
     if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
       evt.preventDefault();
-      submitComparisonDraft();
+      submitComparisonRun();
     }
   });
 
   const toggleBlind = () => {
     state.params.blind_mode = !state.params.blind_mode;
-    if (state.compareSession) {
-      state.compareSession.blindEnabled = state.params.blind_mode;
-      state.compareSession.revealed = !state.params.blind_mode;
-    }
     syncComposerControls();
-    renderCompareView();
   };
 
   document.getElementById("composer-blind-toggle")?.addEventListener("click", toggleBlind);
@@ -723,7 +1206,7 @@ export function bindCompareEvents() {
     syncComposerControls();
   });
 
-  document.getElementById("composer-submit")?.addEventListener("click", submitComparisonDraft);
+  document.getElementById("composer-submit")?.addEventListener("click", submitComparisonRun);
   document.getElementById("add-slot-btn")?.addEventListener("click", addComparisonSlot);
   document.getElementById("header-shuffle-btn")?.addEventListener("click", shuffleActiveSlots);
   document.getElementById("slot-editor-close")?.addEventListener("click", closeSlotEditor);

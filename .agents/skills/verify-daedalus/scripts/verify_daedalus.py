@@ -1135,6 +1135,314 @@ def cmd_drive_ddpm(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
+def cmd_drive_compare(args: argparse.Namespace) -> int:
+    """Drive live Compare workspace (normal 3-Slot + 2-adapter blend + strips + Blind Mode)."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Load Compare Hero in mock mode
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(250)
+
+        assertions["worker_status_is_mock"] = (
+            page.locator("#worker-status-label").inner_text().strip() == "Mock"
+        )
+        initial_recent_count = page.locator("#sidebar-recent-runs .recent-run-item").count()
+        assertions["initial_recent_runs_count"] = initial_recent_count
+
+        # 2. Configure Slot 3 as a 2-Style-Adapter Blend (Pokemon 0.6 + LoL Splash 0.5)
+        page.locator("#header-slot-bar .slot-pill").nth(2).click()
+        page.locator("#slot-editor-popover").wait_for(state="visible", timeout=10000)
+        page.locator("#slot-edit-adapter-1").select_option("pokemon-sdxl-lora")
+        page.locator("#slot-edit-strength-1").fill("0.6")
+        page.locator("#slot-edit-strength-1").dispatch_event("input")
+        page.locator("#slot-edit-adapter-2").select_option("lol-splash-sdxl-lora")
+        page.locator("#slot-edit-strength-2").fill("0.5")
+        page.locator("#slot-edit-strength-2").dispatch_event("input")
+        page.wait_for_timeout(200)
+
+        pop_box = page.locator("#slot-editor-popover").bounding_box()
+        slot_pill_box = page.locator("#header-slot-bar .slot-pill").nth(2).bounding_box()
+        assert pop_box is not None and slot_pill_box is not None
+        assertions["slot_editor_anchored_below_pill"] = (
+            pop_box["y"] >= slot_pill_box["y"] + slot_pill_box["height"]
+            and abs(pop_box["x"] - slot_pill_box["x"]) < 80
+        )
+
+        shot_1 = proof_dir / "01_compare_slot_blend_editor.png"
+        page.screenshot(path=str(shot_1))
+        screenshots.append(str(shot_1))
+
+        page.locator("#slot-edit-done").click()
+        page.wait_for_timeout(150)
+
+        slot_3_label = page.locator("#header-slot-bar .slot-pill").nth(2).inner_text()
+        assertions["slot_3_blend_configured"] = (
+            "Pokemon" in slot_3_label and "LoL Splash" in slot_3_label
+        )
+
+        # 3. Open Parameters popover, set locked seed 2026 & enable Denoising Strip
+        page.locator("#composer-settings-btn").click()
+        page.locator("#composer-settings-popover").wait_for(state="visible", timeout=10000)
+        page.locator("#param-seed").fill("2026")
+        page.locator("#param-denoising-strip").check()
+        page.wait_for_timeout(150)
+        page.locator("#close-settings-btn").click()
+
+        # Submit normal 3-Slot Comparison
+        prompt_normal = (
+            "a flame-tailed fox crouching on a mossy cliff at twilight, volumetric light"
+        )
+        page.locator("#composer-prompt").fill(prompt_normal)
+        page.locator("#composer-submit").click()
+
+        # Wait until all 3 Slot images + denoising strips render and Run saves
+        page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(2).wait_for(
+            state="visible", timeout=20000
+        )
+        page.locator("#compare-strips-section img").nth(2).wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(400)
+
+        normal_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+            "data-reloaded-run-id"
+        )
+        assertions["normal_run_id"] = normal_run_id
+        assertions["normal_3_slot_images_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#compare-arena-grid img'));
+                return imgs.length === 3 && imgs.every(i => i.complete && i.naturalWidth >= 768);
+            }"""
+        )
+        assertions["normal_3_strips_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#compare-strips-section img'));
+                return imgs.length === 3 && imgs.every(i => i.complete && i.naturalWidth > 400);
+            }"""
+        )
+
+        shot_2 = proof_dir / "02_compare_normal_3slot_arena.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Scroll down to capture Denoising Progression Strips clearly
+        page.locator("#compare-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        shot_3 = proof_dir / "03_compare_normal_denoising_strips.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+
+        # Verify sidebar refreshed immediately with the new Run
+        assertions["sidebar_updated_after_normal_run"] = (
+            page.locator("#sidebar-recent-runs .recent-run-item").count()
+            == initial_recent_count + 1
+        )
+
+        # 4. Blind Mode Comparison: reset to Hero, enable Blind Mode, run 3-Slot Comparison
+        page.locator("#arena-reset-btn").click()
+        page.locator("#compare-hero").wait_for(state="visible", timeout=10000)
+        page.locator("#composer-blind-toggle").click()
+        page.wait_for_timeout(150)
+
+        prompt_blind = "an armored storm knight wielding a glowing halberd in driving rain"
+        page.locator("#composer-prompt").fill(prompt_blind)
+        page.locator("#composer-submit").click()
+
+        page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(2).wait_for(
+            state="visible", timeout=20000
+        )
+        page.locator("#arena-vote-btn-0").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(400)
+
+        blind_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+            "data-reloaded-run-id"
+        )
+        assertions["blind_run_id"] = blind_run_id
+
+        # Verify BEFORE REVEAL: anonymous Model A / B / C only — ZERO real adapter names leaked!
+        arena_text_before = page.locator("#compare-feed").inner_text()
+        pane_titles_before = [
+            page.locator("#compare-arena-grid .arena-pane-title").nth(i).inner_text().strip()
+            for i in range(3)
+        ]
+        assertions["blind_before_titles"] = pane_titles_before
+        assertions["blind_before_labels_anonymous"] = pane_titles_before == [
+            "Model A",
+            "Model B",
+            "Model C",
+        ]
+        leaked_tokens = ["SDXL Base", "Pokemon", "LoL Splash", "pokemon-sdxl-lora", "lol-splash"]
+        assertions["blind_before_no_label_leak"] = not any(
+            tok.lower() in arena_text_before.lower() for tok in leaked_tokens
+        )
+
+        # Vote Model A while staying masked
+        page.locator("#arena-vote-btn-0").click()
+        page.wait_for_timeout(300)
+        vote_btn_text = page.locator("#arena-vote-btn-0").inner_text().strip()
+        assertions["blind_vote_recorded_while_masked"] = (
+            "Picked Model A" in vote_btn_text
+            and page.locator("#compare-feed [data-blind-masked]").get_attribute(
+                "data-blind-masked"
+            )
+            == "true"
+        )
+
+        # Scroll back to top of canvas so full Arena + Vote buttons + Tie/Reveal bar show cleanly
+        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        page.wait_for_timeout(200)
+        shot_4 = proof_dir / "04_compare_blind_before_reveal.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
+
+        # 5. Click Reveal -> verify true Slot identities + Winner highlight + persistence!
+        page.locator("#arena-reveal-btn").click()
+        page.locator("#compare-arena-grid .arena-pane.is-winner").wait_for(
+            state="visible", timeout=10000
+        )
+        page.wait_for_timeout(350)
+
+        pane_titles_after = [
+            page.locator("#compare-arena-grid .arena-pane-title").nth(i).inner_text().strip()
+            for i in range(3)
+        ]
+        assertions["blind_after_titles"] = pane_titles_after
+        assertions["blind_after_reveals_true_identities"] = (
+            "SDXL Base" in pane_titles_after
+            and any("Pokemon" in t and "LoL Splash" in t for t in pane_titles_after)
+            and any(t.startswith("Pokemon · 0.8") for t in pane_titles_after)
+        )
+        assertions["blind_after_winner_highlighted"] = (
+            page.locator("#compare-arena-grid .arena-pane.is-winner").count() == 1
+        )
+        assertions["blind_after_reveal_button_confirmed"] = (
+            "Revealed" in page.locator("#arena-reveal-btn").inner_text()
+        )
+
+        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        page.wait_for_timeout(200)
+        shot_5 = proof_dir / "05_compare_blind_after_reveal.png"
+        page.screenshot(path=str(shot_5))
+        screenshots.append(str(shot_5))
+
+        # 6. Open Runs Gallery and confirm both new Runs appear immediately with thumbnails
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-grid .run-card").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(300)
+        gallery_text = page.locator("#gallery-grid").inner_text()
+        assertions["gallery_shows_both_new_comparisons"] = (
+            "flame-tailed fox" in gallery_text.lower()
+            and "armored storm knight" in gallery_text.lower()
+            and "Blind Revealed" in gallery_text
+        )
+
+        shot_6 = proof_dir / "06_runs_gallery_with_live_comparisons.png"
+        page.screenshot(path=str(shot_6))
+        screenshots.append(str(shot_6))
+
+        browser.close()
+
+    # Verify disk side effects for both Runs directly
+    assert normal_run_id and blind_run_id
+    normal_manifest_path = runs_dir / normal_run_id / "manifest.json"
+    blind_manifest_path = runs_dir / blind_run_id / "manifest.json"
+    normal_manifest = json.loads(normal_manifest_path.read_text(encoding="utf-8"))
+    blind_manifest = json.loads(blind_manifest_path.read_text(encoding="utf-8"))
+
+    all_on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    disk_checks = {
+        "normal_manifest_exists": normal_manifest_path.is_file(),
+        "normal_slots_count": len(normal_manifest.get("slots", [])),
+        "normal_pngs_and_strips_exist": all(
+            (runs_dir / normal_run_id / s["image_relpath"]).is_file()
+            and s.get("strip_relpath")
+            and (runs_dir / normal_run_id / s["strip_relpath"]).is_file()
+            for s in normal_manifest.get("slots", [])
+        ),
+        "blind_manifest_exists": blind_manifest_path.is_file(),
+        "blind_state_persisted_revealed": bool(
+            blind_manifest.get("blind_state", {}).get("revealed") is True
+        ),
+        "blind_state_winner_label": blind_manifest.get("blind_state", {}).get(
+            "winner_anonymous_label"
+        ),
+        "blind_state_display_order": blind_manifest.get("blind_state", {}).get("display_order"),
+        "total_runs_on_disk": len(all_on_disk),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["worker_status_is_mock"]
+        and assertions["slot_editor_anchored_below_pill"]
+        and assertions["slot_3_blend_configured"]
+        and assertions["normal_3_slot_images_loaded"]
+        and assertions["normal_3_strips_loaded"]
+        and assertions["sidebar_updated_after_normal_run"]
+        and assertions["blind_before_labels_anonymous"]
+        and assertions["blind_before_no_label_leak"]
+        and assertions["blind_vote_recorded_while_masked"]
+        and assertions["blind_after_reveals_true_identities"]
+        and assertions["blind_after_winner_highlighted"]
+        and assertions["blind_after_reveal_button_confirmed"]
+        and assertions["gallery_shows_both_new_comparisons"]
+        and disk_checks["normal_manifest_exists"]
+        and disk_checks["normal_slots_count"] == 3
+        and disk_checks["normal_pngs_and_strips_exist"]
+        and disk_checks["blind_manifest_exists"]
+        and disk_checks["blind_state_persisted_revealed"]
+        and disk_checks["blind_state_winner_label"] == "Model A"
+        and len(disk_checks["blind_state_display_order"] or []) == 3
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "compare_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).resolve()
     state_file = state_dir / "server.json"
@@ -1210,6 +1518,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ddpm.add_argument("--steps", type=int, default=16)
     p_ddpm.add_argument("--seed", type=int, default=42)
     p_ddpm.set_defaults(func=cmd_drive_ddpm)
+
+    p_drive_cmp = sub.add_parser(
+        "drive-compare",
+        help="Drive live Compare workspace (3-Slot blend, strips, Blind Mode) via Playwright.",
+    )
+    p_drive_cmp.add_argument("--state-dir", required=True)
+    p_drive_cmp.add_argument("--proof-dir", default=None)
+    p_drive_cmp.set_defaults(func=cmd_drive_compare)
 
     p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
     p_clean.add_argument("--state-dir", required=True)
