@@ -1,0 +1,21 @@
+# Stage 2 SDXL 1.0 Style Adapter LoRA recipe for Riot Data Dragon LoL splash art.
+name: sdxl-lol-splash-style-lora
+adapter_id: lol-splash-sdxl-lora
+base_model_id: sdxl-base-1.0
+dataset_kind: lol_ddragon
+dataset_source: data/lol_splash_manifest
+trigger_word: league champion splash art
+resolution: 768
+rank: 16
+alpha: 16
+train_steps: 1500
+batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 0.0001
+mixed_precision: fp16
+use_8bit_adam: true
+gradient_checkpointing: true
+unet_only: true
+centroid_sample_count: 24
+seed: 42
+output_dir: checkpoints/adapters/lol_splash_sdxl_lora

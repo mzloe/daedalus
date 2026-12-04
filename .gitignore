@@ -1,0 +1,33 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & packaging
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Datasets & heavy model artifacts
+data/
+datasets/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+
+# Working local runs (committed showcase runs under runs/showcase/ remain tracked)
+runs/*
+!runs/showcase/
+
+# Local verification artifacts & audit logs
+.audit/
+decisions.tsv
+.env
+.DS_Store

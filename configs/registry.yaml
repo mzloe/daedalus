@@ -1,0 +1,77 @@
+# Declarative registry of Base Models, Style Adapters, and Scratch Checkpoints.
+# Sources may point to 'local', 'gdrive', or 'huggingface' artifacts.
+
+base_models:
+  - id: sdxl-base-1.0
+    name: Stable Diffusion XL 1.0 Base
+    architecture: sdxl
+    default_resolution: 1024
+    description: Pretrained SDXL 1.0 foundation canvas with fp16-safe VAE.
+    source:
+      kind: huggingface
+      location: stabilityai/stable-diffusion-xl-base-1.0
+    vae_source:
+      kind: huggingface
+      location: madebyollin/sdxl-vae-fp16-fix
+
+style_adapters:
+  - id: pokemon-sdxl-lora
+    name: Pokemon Illustration Style
+    base_model_id: sdxl-base-1.0
+    trigger_word: pokemon style illustration
+    default_strength: 0.8
+    centroid_path: artifacts/centroids/pokemon_clip_centroid.npy
+    description: SDXL 1.0 Style Adapter fine-tuned on captioned Pokemon artwork.
+    source:
+      kind: gdrive
+      location: /content/drive/MyDrive/daedalus/adapters/pokemon_sdxl_lora.safetensors
+
+  - id: lol-splash-sdxl-lora
+    name: League Champion Splash Style
+    base_model_id: sdxl-base-1.0
+    trigger_word: league champion splash art
+    default_strength: 0.8
+    centroid_path: artifacts/centroids/lol_splash_clip_centroid.npy
+    description: SDXL 1.0 Style Adapter fine-tuned on Riot Data Dragon champion splash arts.
+    source:
+      kind: local
+      location: checkpoints/adapters/lol_splash_sdxl_lora.safetensors
+
+  - id: anime-sdxl-lora
+    name: Anime Cel Style (Stretch)
+    base_model_id: sdxl-base-1.0
+    trigger_word: anime cel shading style
+    default_strength: 0.75
+    centroid_path: artifacts/centroids/anime_clip_centroid.npy
+    description: Optional stretch-goal Anime Style Adapter hosted on Hugging Face Hub.
+    source:
+      kind: huggingface
+      location: daedalus-project/anime-sdxl-lora
+      weight_name: pytorch_lora_weights.safetensors
+
+scratch_checkpoints:
+  - id: ddpm-fashion-e15
+    name: Fashion-MNIST Cosine (Epoch 15)
+    dataset: fashion_mnist
+    epoch: 15
+    in_channels: 1
+    image_size: 32
+    noise_schedule: cosine
+    timesteps: 1000
+    description: 1-channel 32x32 CPU smoke-test Scratch Checkpoint.
+    source:
+      kind: local
+      location: checkpoints/ddpm_fashion/epoch_015.pt
+
+  - id: ddpm-sprites-e50
+    name: Pixel Sprites Cosine (Epoch 50)
+    dataset: pixel_sprites
+    epoch: 50
+    in_channels: 3
+    image_size: 32
+    noise_schedule: cosine
+    timesteps: 1000
+    description: 3-channel 32x32 RGB Pixel Sprites Scratch Checkpoint trained on Colab T4.
+    source:
+      kind: gdrive
+      location: /content/drive/MyDrive/daedalus/scratch/ddpm_sprites_e050.pt
