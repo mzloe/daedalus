@@ -224,7 +224,7 @@ def _build_partial_comparison_plan(
         filtered_order = tuple(i for i in plan.blind.display_order if i in completed_indices)
         filtered_labels = tuple(
             lbl
-            for i, lbl in zip(plan.blind.display_order, plan.blind.anonymous_labels, strict=False)
+            for i, lbl in zip(plan.blind.display_order, plan.blind.anonymous_labels, strict=True)
             if i in completed_indices
         )
         partial_blind = replace(
@@ -362,29 +362,14 @@ def create_compare_router(
                     execution_mode=effective_mode,
                     created_at=utc_now_iso(),
                 )
-                saved_record = save_comparison_outcome(
-                    outcome,
-                    runs_dir=config.runs_dir,
-                    origin="local",
-                )
-                yield ndjson_line(
-                    {
-                        "event": "run_saved",
-                        "run_id": saved_record.manifest.run_id,
-                        "partial": False,
-                        "completed_slots": len(collected),
-                        "total_slots": total_slots,
-                        "run": serialize_run_detail(saved_record),
-                        "summary": serialize_run_summary(saved_record),
-                    }
-                )
-            except (InferenceError, RunPersistenceError, Exception) as exc:
+            except InferenceError as exc:
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1
                     yield ndjson_line(serialize_failover_event(fo, include_slot_index=True))
 
                 saved_partial_run_id: str | None = None
+                partial_save_error: str | None = None
                 if collected:
                     try:
                         partial_plan = _build_partial_comparison_plan(plan, collected)
@@ -421,8 +406,9 @@ def create_compare_router(
                                 "summary": serialize_run_summary(saved_partial),
                             }
                         )
-                    except (RunPersistenceError, OSError):
+                    except (RunPersistenceError, OSError) as save_exc:
                         saved_partial_run_id = None
+                        partial_save_error = str(save_exc)
 
                 yield ndjson_line(
                     {
@@ -433,8 +419,43 @@ def create_compare_router(
                         "failed_slot_index": current_slot_index,
                         "saved_run_id": saved_partial_run_id,
                         "partial_saved": saved_partial_run_id is not None,
+                        "partial_save_error": partial_save_error,
                     }
                 )
+                return
+
+            try:
+                saved_record = save_comparison_outcome(
+                    outcome,
+                    runs_dir=config.runs_dir,
+                    origin="local",
+                )
+            except (RunPersistenceError, OSError) as save_exc:
+                yield ndjson_line(
+                    {
+                        "event": "error",
+                        "detail": f"All {total_slots} Slots completed, but saving Run failed: "
+                        f"{save_exc}",
+                        "completed_slots": len(collected),
+                        "total_slots": total_slots,
+                        "failed_slot_index": None,
+                        "saved_run_id": None,
+                        "partial_saved": False,
+                    }
+                )
+                return
+
+            yield ndjson_line(
+                {
+                    "event": "run_saved",
+                    "run_id": saved_record.manifest.run_id,
+                    "partial": False,
+                    "completed_slots": len(collected),
+                    "total_slots": total_slots,
+                    "run": serialize_run_detail(saved_record),
+                    "summary": serialize_run_summary(saved_record),
+                }
+            )
 
         return StreamingResponse(
             _event_stream(),

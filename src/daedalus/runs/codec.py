@@ -126,6 +126,7 @@ def manifest_to_dict(manifest: RunManifest) -> dict[str, object]:
                 "anonymous_labels": list(manifest.blind_state.anonymous_labels),
                 "winner_anonymous_label": manifest.blind_state.winner_anonymous_label,
                 "winner_slot_index": manifest.blind_state.winner_slot_index,
+                "tie": manifest.blind_state.tie,
                 "revealed": manifest.blind_state.revealed,
             }
         ),
@@ -337,6 +338,7 @@ def _parse_blind_state(raw: object) -> RunBlindState | None:
         anonymous_labels=tuple(raw_labels),
         winner_anonymous_label=_opt_str(mapping, "winner_anonymous_label", "blind_state"),
         winner_slot_index=winner_slot_index,
+        tie=_opt_bool(mapping, "tie", "blind_state", False),
         revealed=_opt_bool(mapping, "revealed", "blind_state", False),
     )
 

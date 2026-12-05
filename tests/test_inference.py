@@ -763,3 +763,42 @@ def test_multi_base_model_gpu_cache_selects_requested_base_model(
     assert cli_adapter.config.base_model_id == "sdxl-base-b"
 
 
+def test_blind_mode_tie_persists_through_manifest_and_api(tmp_path: Path) -> None:
+    """Blind Mode Tie pick survives manifest serialization, API update, and reload."""
+    client, runs_dir = _make_studio_client(tmp_path, mode="mock")
+    payload = {
+        "prompt": "an ancient bronze compass on dark obsidian stone",
+        "seed": 19,
+        "steps": 15,
+        "guidance_scale": 7.0,
+        "resolution": 768,
+        "blind_mode": True,
+        "blind_seed": 7,
+        "slots": [
+            {"base_model_id": "sdxl-base-1.0", "adapters": []},
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+            },
+        ],
+    }
+    resp = client.post("/api/compare/run", json=payload)
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    saved = next(ev for ev in events if ev["event"] == "run_saved")
+    run_id = saved["run_id"]
+
+    tie_resp = client.post(f"/api/compare/{run_id}/blind", json={"tie": True, "reveal": True})
+    assert tie_resp.status_code == 200
+    body = tie_resp.json()
+    assert body["blind_state"]["tie"] is True
+    assert body["blind_state"]["revealed"] is True
+    assert body["blind_state"]["winner_slot_index"] is None
+
+    reloaded = load_run(runs_dir / run_id)
+    assert reloaded.manifest.blind_state is not None
+    assert reloaded.manifest.blind_state.tie is True
+    assert reloaded.manifest.blind_state.revealed is True
+
+
+

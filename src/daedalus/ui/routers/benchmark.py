@@ -321,6 +321,7 @@ def create_benchmark_router(
                     resolved_scorer,
                     max_prompts=max_prompts,
                     centroids=loaded_centroids,
+                    merge_suite_centroids=False,
                 ):
                     while emitted_failovers < len(failover_events):
                         fo = failover_events[emitted_failovers]
@@ -372,32 +373,14 @@ def create_benchmark_router(
                     created_at=utc_now_iso(),
                     missing_centroid_adapters=missing_centroids,
                 )
-                saved_record = save_benchmark_outcome(
-                    outcome,
-                    runs_dir=config.runs_dir,
-                    origin="local",
-                )
-                yield ndjson_line(
-                    {
-                        "event": "benchmark_saved",
-                        "run_id": saved_record.manifest.run_id,
-                        "partial": False,
-                        "completed_cells": len(collected),
-                        "total_cells": total_cells,
-                        "scorer_model": scorer_model,
-                        "missing_centroid_adapters": list(missing_centroids),
-                        "aggregates": serialize_aggregates(final_aggs),
-                        "run": serialize_run_detail(saved_record),
-                        "summary": serialize_run_summary(saved_record),
-                    }
-                )
-            except (EvaluationError, InferenceError, RunPersistenceError, Exception) as exc:
+            except (EvaluationError, InferenceError) as exc:
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1
                     yield ndjson_line(serialize_failover_event(fo, include_slot_index=False))
 
                 saved_partial_run_id: str | None = None
+                partial_save_error: str | None = None
                 if collected:
                     try:
                         partial_aggs = aggregate_benchmark_scores(collected)
@@ -439,8 +422,9 @@ def create_benchmark_router(
                                 "summary": serialize_run_summary(saved_partial),
                             }
                         )
-                    except (RunPersistenceError, OSError):
+                    except (RunPersistenceError, OSError) as save_exc:
                         saved_partial_run_id = None
+                        partial_save_error = str(save_exc)
 
                 yield ndjson_line(
                     {
@@ -450,8 +434,45 @@ def create_benchmark_router(
                         "total_cells": total_cells,
                         "saved_run_id": saved_partial_run_id,
                         "partial_saved": saved_partial_run_id is not None,
+                        "partial_save_error": partial_save_error,
                     }
                 )
+                return
+
+            try:
+                saved_record = save_benchmark_outcome(
+                    outcome,
+                    runs_dir=config.runs_dir,
+                    origin="local",
+                )
+            except (RunPersistenceError, OSError) as save_exc:
+                yield ndjson_line(
+                    {
+                        "event": "error",
+                        "detail": f"All {total_cells} Benchmark cells completed, but saving Run "
+                        f"failed: {save_exc}",
+                        "completed_cells": len(collected),
+                        "total_cells": total_cells,
+                        "saved_run_id": None,
+                        "partial_saved": False,
+                    }
+                )
+                return
+
+            yield ndjson_line(
+                {
+                    "event": "benchmark_saved",
+                    "run_id": saved_record.manifest.run_id,
+                    "partial": False,
+                    "completed_cells": len(collected),
+                    "total_cells": total_cells,
+                    "scorer_model": scorer_model,
+                    "missing_centroid_adapters": list(missing_centroids),
+                    "aggregates": serialize_aggregates(final_aggs),
+                    "run": serialize_run_detail(saved_record),
+                    "summary": serialize_run_summary(saved_record),
+                }
+            )
 
         return StreamingResponse(
             _event_stream(),

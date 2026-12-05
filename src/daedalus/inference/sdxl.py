@@ -415,6 +415,20 @@ class SdxlCudaAdapter:
             self._loaded_adapters.clear()
             self._lora_active = False
 
+    def unload_pipeline(self) -> None:
+        """Release the loaded SDXL pipeline from VRAM so another Base Model can load cleanly."""
+        with self._lock:
+            self._pipe = None
+            self._loaded_adapters.clear()
+            self._lora_active = False
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _build_generator(self, seed: int) -> Any | None:
         try:
             torch_mod = importlib.import_module("torch")

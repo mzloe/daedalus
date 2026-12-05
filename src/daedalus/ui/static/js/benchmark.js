@@ -83,20 +83,34 @@ function getSelectedSuite() {
   return b.suites.find((s) => s.id === b.selectedSuiteId) || b.suites[0];
 }
 
+export function resizeBenchmarkChart() {
+  if (state.view !== "benchmark" || !window.Plotly) return;
+  const chartEl = document.getElementById("benchmark-plotly-chart");
+  if (chartEl && chartEl.classList.contains("js-plotly-plot")) {
+    window.Plotly.Plots.resize(chartEl);
+  }
+}
+
 export function handleBenchmarkWorkerPoolUpdated() {
   const b = state.benchmark;
-  const hasRemoteWorkers =
+  const hasHealthyWorkers = (state.workerPool?.healthy_workers ?? 0) > 0;
+  const hasAnyWorkers =
     (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (hasRemoteWorkers) {
+  if (hasHealthyWorkers) {
     b.executionAvailable = true;
     b.unavailableReason = null;
     b.mode = "remote";
-    if (b.error && b.error.toLowerCase().includes("worker")) {
+    if (b.errorIsUnavailableNotice) {
       b.error = null;
+      b.errorIsUnavailableNotice = false;
     }
     renderNoticeBanner();
     renderBenchmarkHeader();
     renderOverview();
+  } else if (!hasAnyWorkers && state.mode === "local") {
+    b.executionAvailable = false;
+    renderNoticeBanner();
+    renderBenchmarkHeader();
   }
   if (b.loaded && !b.running) {
     loadBenchmarkSuites();
@@ -865,6 +879,7 @@ export async function startBenchmarkRun() {
             const savedRunId = ev.saved_run_id || b.savedRun?.run_id;
             const partialSaved = Boolean(ev.partial_saved || (completedCount > 0 && savedRunId));
             b.partial = partialSaved;
+            b.errorIsUnavailableNotice = false;
             const baseDetail = ev.detail || "Benchmark execution failed.";
             b.error = partialSaved
               ? `${baseDetail} · ${completedCount}/${totalCount} completed cells saved to Runs Gallery (${savedRunId}).`
@@ -917,11 +932,6 @@ export function bindBenchmarkEvents() {
   });
 
   window.addEventListener("resize", () => {
-    if (state.view === "benchmark" && window.Plotly) {
-      const chartEl = document.getElementById("benchmark-plotly-chart");
-      if (chartEl && chartEl.querySelector(".js-plotly-plot")) {
-        window.Plotly.Plots.resize(chartEl);
-      }
-    }
+    resizeBenchmarkChart();
   });
 }

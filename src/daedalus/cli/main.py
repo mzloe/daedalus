@@ -8,7 +8,12 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from daedalus.evaluation.records import ClipScorer
+    from daedalus.inference.engine import SlotGenerator
+    from daedalus.inference.records import InferenceAdapter, ResolvedSlot
 
 from daedalus import __version__
 from daedalus.ddpm import (
@@ -389,17 +394,15 @@ def _handle_lora_centroid(args: argparse.Namespace) -> int:
 def _setup_benchmark_backends(
     args: argparse.Namespace,
     registry: Registry,
-    slots: Sequence[object],
-) -> tuple[object, object, str]:
+    slots: Sequence[ResolvedSlot],
+) -> tuple[InferenceAdapter | SlotGenerator, ClipScorer, str]:
     """Resolve CLI Benchmark (adapter, scorer, mode) without hardcoding `base_models[0]`."""
     from daedalus.evaluation import (
-        ClipScorer,
         MockClipScorer,
         OpenClipScorer,
         RemoteWorkerClipScorer,
     )
     from daedalus.inference import (
-        InferenceAdapter,
         InferenceError,
         MockAdapter,
         RemoteWorkerAdapter,
@@ -407,7 +410,6 @@ def _setup_benchmark_backends(
         SdxlCudaAdapter,
         SlotGenerationRequest,
         SlotGenerationResult,
-        SlotGenerator,
         WorkerPoolEntry,
         WorkerPoolState,
         validate_worker_endpoint,
@@ -493,7 +495,6 @@ def _setup_benchmark_backends(
 def _handle_benchmark(args: argparse.Namespace) -> int:
     from daedalus.evaluation import (
         BenchmarkRunOutcome,
-        ClipScorer,
         EvaluationError,
         aggregate_benchmark_scores,
         find_missing_suite_centroids,
@@ -505,9 +506,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         save_benchmark_outcome,
     )
     from daedalus.inference import (
-        InferenceAdapter,
         InferenceError,
-        SlotGenerator,
         WorkerValidationError,
     )
     from daedalus.runs import RunPersistenceError
@@ -533,9 +532,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
 
     try:
         slots = resolve_benchmark_slots(effective_cfg, registry)
-        raw_adapter, raw_scorer, mode = _setup_benchmark_backends(args, registry, slots)
-        adapter = cast(InferenceAdapter | SlotGenerator, raw_adapter)
-        scorer = cast(ClipScorer, raw_scorer)
+        adapter, scorer, mode = _setup_benchmark_backends(args, registry, slots)
 
         loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
         missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
@@ -553,6 +550,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             scorer,
             max_prompts=args.max_prompts,
             centroids=loaded_centroids,
+            merge_suite_centroids=False,
         ):
             cell = event.cell
             cells.append(cell)

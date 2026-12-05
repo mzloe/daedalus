@@ -475,6 +475,7 @@ def serialize_run_detail(record: RunRecord) -> dict[str, object]:
             "anonymous_labels": list(bs.anonymous_labels),
             "winner_anonymous_label": bs.winner_anonymous_label,
             "winner_slot_index": bs.winner_slot_index,
+            "tie": bs.tie,
             "revealed": bs.revealed,
         }
 

@@ -171,6 +171,7 @@ def run_benchmark_stream(
     max_prompts: int | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
+    merge_suite_centroids: bool = True,
 ) -> Iterator[BenchmarkProgressEvent]:
     """Execute a Benchmark prompt suite sequentially across Slots, yielding live cell events."""
     if max_prompts is not None:
@@ -184,7 +185,7 @@ def run_benchmark_stream(
         raise EvaluationError(f"Benchmark suite '{config.name}' has no prompts to evaluate.")
 
     slots = resolve_benchmark_slots(config, registry)
-    if centroids is not None:
+    if centroids is not None and not merge_suite_centroids:
         resolved_centroids: dict[str, tuple[float, ...]] = {
             aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
         }
@@ -193,6 +194,9 @@ def run_benchmark_stream(
             slots,
             base_dir=centroid_base_dir,
         )
+        if centroids is not None:
+            for aid, vec in centroids.items():
+                resolved_centroids[aid] = tuple(float(x) for x in vec)
 
     # Unique ordered adapter IDs referenced anywhere in the suite
     suite_adapter_ids: list[str] = []
@@ -296,6 +300,7 @@ def run_benchmark(
             scorer,
             max_prompts=max_prompts,
             centroids=resolved_centroids,
+            merge_suite_centroids=False,
         )
     )
     aggregates = aggregate_benchmark_scores(cells)

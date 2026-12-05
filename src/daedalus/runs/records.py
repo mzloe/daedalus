@@ -69,6 +69,7 @@ class RunBlindState:
     anonymous_labels: tuple[str, ...] = ()
     winner_anonymous_label: str | None = None
     winner_slot_index: int | None = None
+    tie: bool = False
     revealed: bool = False
 
 

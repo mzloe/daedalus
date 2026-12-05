@@ -82,7 +82,12 @@ def record_blind_vote(
         raise ComparisonValidationError("Cannot record a Blind Mode vote when Blind Mode is off.")
 
     if tie or (anonymous_label is None and slot_index is None):
-        return replace(blind, winner_anonymous_label=None, winner_slot_index=None)
+        return replace(
+            blind,
+            winner_anonymous_label=None,
+            winner_slot_index=None,
+            tie=bool(tie),
+        )
 
     resolved_label: str | None = None
     resolved_slot: int | None = None
@@ -117,6 +122,7 @@ def record_blind_vote(
         blind,
         winner_anonymous_label=resolved_label,
         winner_slot_index=resolved_slot,
+        tie=False,
     )
 
 
@@ -133,6 +139,7 @@ def blind_assignment_to_run_state(blind: BlindAssignment) -> RunBlindState:
         anonymous_labels=blind.anonymous_labels,
         winner_anonymous_label=blind.winner_anonymous_label,
         winner_slot_index=blind.winner_slot_index,
+        tie=blind.tie,
         revealed=blind.revealed,
     )
 
@@ -145,6 +152,7 @@ def blind_assignment_from_run_state(state: RunBlindState) -> BlindAssignment:
         anonymous_labels=state.anonymous_labels,
         winner_anonymous_label=state.winner_anonymous_label,
         winner_slot_index=state.winner_slot_index,
+        tie=state.tie,
         revealed=state.revealed,
     )
 

@@ -90,7 +90,10 @@ class GpuBackendCache:
         return tuple(self._sdxl_adapters.keys())
 
     def get_sdxl_adapter(self, base_model: BaseModel) -> SdxlCudaAdapter:
-        """Return the cached SdxlCudaAdapter for `base_model.id`, creating it on first request."""
+        """Return the cached SdxlCudaAdapter, evicting other resident pipelines to cap VRAM."""
+        for existing_id, existing_adapter in self._sdxl_adapters.items():
+            if existing_id != base_model.id and existing_adapter.is_loaded:
+                existing_adapter.unload_pipeline()
         cached = self._sdxl_adapters.get(base_model.id)
         if cached is None:
             cached = self._adapter_factory(base_model)

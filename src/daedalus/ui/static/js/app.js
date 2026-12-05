@@ -10,6 +10,7 @@ import {
   handleBenchmarkWorkerPoolUpdated,
   loadBenchmarkSuites,
   renderBenchmarkWorkspace,
+  resizeBenchmarkChart,
 } from "./benchmark.js";
 import {
   bindCompareEvents,
@@ -86,6 +87,7 @@ function setActiveView(viewName, { preserveInspector = false } = {}) {
   }
   if (viewName === "benchmark") {
     loadBenchmarkSuites();
+    window.requestAnimationFrame(() => resizeBenchmarkChart());
   }
   if (viewName === "ddpm") {
     if (!state.ddpm.loaded) {
@@ -155,12 +157,7 @@ function bindGlobalEvents() {
     toggleBtn.title = state.sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar";
     // Resize Plotly chart cleanly after sidebar transition
     window.setTimeout(() => {
-      if (state.view === "benchmark" && window.Plotly) {
-        const chartEl = document.getElementById("benchmark-plotly-chart");
-        if (chartEl && chartEl.querySelector(".js-plotly-plot")) {
-          window.Plotly.Plots.resize(chartEl);
-        }
-      }
+      resizeBenchmarkChart();
     }, 210);
   });
 
