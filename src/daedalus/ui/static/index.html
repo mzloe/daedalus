@@ -740,7 +740,7 @@
 
             <div class="inspector-section">
               <div class="section-heading">
-                <h2>Slot Outputs</h2>
+                <h2 id="run-outputs-title">Slot Outputs</h2>
                 <span class="section-hint">Click any image to open Lightbox</span>
               </div>
               <div id="run-slot-grid" class="run-slot-grid"></div>
@@ -813,12 +813,18 @@
               <div class="benchmark-chart-card">
                 <div class="benchmark-card-header">
                   <div>
-                    <h2 class="benchmark-card-title">Alignment vs. Style Trade-off</h2>
+                    <h2 id="benchmark-chart-title" class="benchmark-card-title">Prompt Accuracy vs. Style Match</h2>
                     <p id="benchmark-chart-subtitle" class="benchmark-card-sub">
-                      CLIP Text-Image Alignment (X) vs. Style Centroid Similarity (Y) · Error bars show ±1 std
+                      Higher is better · Compares Prompt Accuracy (blue) vs. Style Match (coral) per Slot (±1 std)
                     </p>
                   </div>
-                  <div id="benchmark-chart-badges" class="chip-row"></div>
+                  <div class="benchmark-chart-controls">
+                    <div id="benchmark-chart-mode" class="segmented-group" role="group" aria-label="Benchmark chart view">
+                      <button class="seg-btn is-active" type="button" data-chart-mode="bars" aria-pressed="true">Bars</button>
+                      <button class="seg-btn" type="button" data-chart-mode="scatter" aria-pressed="false">Trade-off</button>
+                    </div>
+                    <div id="benchmark-chart-badges" class="chip-row"></div>
+                  </div>
                 </div>
                 <div id="benchmark-plotly-chart" class="benchmark-plotly-chart"></div>
               </div>

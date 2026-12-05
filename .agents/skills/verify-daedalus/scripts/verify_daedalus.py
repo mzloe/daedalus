@@ -2288,7 +2288,17 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
         page.wait_for_selector(
             "#run-benchmark-section:not([hidden])", state="visible", timeout=15_000
         )
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(250)
+        assertions["saved_inspector_prompt_groups_count"] = page.locator(
+            "#run-slot-grid.is-benchmark-matrix .bench-prompt-group"
+        ).count()
+        assertions["saved_inspector_shows_all_cells"] = (
+            page.locator("#run-slot-grid.is-benchmark-matrix .slot-output-card").count()
+            >= 20
+        )
+        assertions["saved_inspector_detail_table_thumbnails"] = (
+            page.locator("#run-benchmark-detail-table .benchmark-thumb-btn img").count() >= 20
+        )
         capture(page, "bench_05_saved_in_gallery.png")
 
         browser.close()

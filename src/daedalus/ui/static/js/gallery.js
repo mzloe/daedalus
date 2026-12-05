@@ -167,6 +167,7 @@ function renderRunInspector(detail) {
   const reloadBtn = document.getElementById("gallery-reload-btn");
   const slotGrid = document.getElementById("run-slot-grid");
   const stripsSection = document.getElementById("run-strips-section");
+  const outputsTitleEl = document.getElementById("run-outputs-title");
   const stripsRoot = document.getElementById("run-strips");
   const benchSection = document.getElementById("run-benchmark-section");
   const benchSuite = document.getElementById("run-benchmark-suite");
@@ -225,44 +226,127 @@ function renderRunInspector(detail) {
     `;
   }
 
-  // Lightbox items combine slot images then denoising strips
+  // Lightbox items combine slot/benchmark images then denoising strips
   const lightboxItems = [];
+  const lightboxIndexByUrl = new Map();
+  const registerLightboxItem = (url, caption) => {
+    if (!url) return -1;
+    if (lightboxIndexByUrl.has(url)) return lightboxIndexByUrl.get(url);
+    const idx = lightboxItems.push({ url, caption }) - 1;
+    lightboxIndexByUrl.set(url, idx);
+    return idx;
+  };
+
+  const benchRows = Array.isArray(detail.benchmark?.rows) ? detail.benchmark.rows : [];
+  const hasBenchmarkMatrix =
+    detail.kind === "benchmark" && benchRows.some((row) => Boolean(row.image_url));
 
   if (slotGrid) {
-    slotGrid.innerHTML = detail.slots
-      .map((slot) => {
-        const lbIndex = slot.image_url
-          ? lightboxItems.push({ url: slot.image_url, caption: slot.caption || slot.label }) - 1
-          : -1;
-        const specText = slot.scratch_checkpoint_id
-          ? `Scratch: ${slot.scratch_checkpoint_id}`
-          : slot.adapters?.length
-            ? slot.adapters.map((a) => `${a.adapter_id}@${a.strength}`).join(", ")
-            : slot.base_model_id || "—";
+    if (hasBenchmarkMatrix) {
+      const promptOrder = [];
+      const promptGroups = new Map();
+      for (const row of benchRows) {
+        const key = row.prompt_id || row.prompt || "prompt";
+        if (!promptGroups.has(key)) {
+          const group = { prompt_id: row.prompt_id || key, prompt: row.prompt || "", rows: [] };
+          promptGroups.set(key, group);
+          promptOrder.push(group);
+        }
+        promptGroups.get(key).rows.push(row);
+      }
 
-        return `
-          <div class="slot-output-card">
-            ${
-              slot.image_url
-                ? `
-                  <button class="slot-image-trigger" type="button" data-lb-index="${lbIndex}">
-                    <img src="${escapeHtml(slot.image_url)}" alt="${escapeHtml(slot.caption || slot.label)}" />
-                    <span class="slot-zoom-hint">Zoom</span>
-                  </button>
-                `
-                : `<div class="slot-image-trigger"><div class="run-card-placeholder">Image missing</div></div>`
-            }
-            <div class="slot-output-meta">
-              <div class="slot-output-title-row">
-                <span class="slot-output-label">${escapeHtml(slot.label)}</span>
-                <span class="slot-output-timing">${slot.elapsed_seconds != null ? `${Number(slot.elapsed_seconds).toFixed(1)}s` : ""}</span>
+      const imageCount = benchRows.filter((r) => Boolean(r.image_url)).length;
+      if (outputsTitleEl) {
+        outputsTitleEl.textContent = `Benchmark Outputs · ${promptOrder.length} prompt${promptOrder.length === 1 ? "" : "s"} × ${detail.slots.length} slot${detail.slots.length === 1 ? "" : "s"} (${imageCount} images)`;
+      }
+      slotGrid.classList.add("is-benchmark-matrix");
+      slotGrid.innerHTML = promptOrder
+        .map((group) => {
+          const cardsHtml = group.rows
+            .map((row) => {
+              const styleStr =
+                row.clip_style_score == null
+                  ? ""
+                  : ` · Style ${Number(row.clip_style_score).toFixed(4)}`;
+              const caption = `${row.slot_label} · ${group.prompt_id} · Text ${Number(row.clip_text_score).toFixed(4)}${styleStr}`;
+              const lbIndex = registerLightboxItem(row.image_url, caption);
+              return `
+                <div class="slot-output-card">
+                  ${
+                    row.image_url
+                      ? `
+                        <button class="slot-image-trigger" type="button" data-lb-index="${lbIndex}">
+                          <img src="${escapeHtml(row.image_url)}" alt="${escapeHtml(caption)}" loading="lazy" />
+                          <span class="slot-zoom-hint">Zoom</span>
+                        </button>
+                      `
+                      : `<div class="slot-image-trigger"><div class="run-card-placeholder">Image missing</div></div>`
+                  }
+                  <div class="slot-output-meta">
+                    <div class="slot-output-title-row">
+                      <span class="slot-output-label">${escapeHtml(row.slot_label)}</span>
+                    </div>
+                    <div class="slot-score-pills mono">
+                      <span class="slot-score-pill">Text <strong>${Number(row.clip_text_score).toFixed(4)}</strong></span>
+                      ${
+                        row.clip_style_score != null
+                          ? `<span class="slot-score-pill is-style">Style <strong>${Number(row.clip_style_score).toFixed(4)}</strong></span>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+          return `
+            <div class="bench-prompt-group" data-prompt-id="${escapeHtml(group.prompt_id)}">
+              <div class="bench-prompt-group-header">
+                <span class="bench-prompt-id-pill mono">${escapeHtml(group.prompt_id)}</span>
+                <span class="bench-prompt-group-text">${escapeHtml(group.prompt)}</span>
               </div>
-              <div class="slot-output-sub">${escapeHtml(specText)}${slot.worker_label ? ` · ${escapeHtml(slot.worker_label)}` : ""}</div>
+              <div class="bench-prompt-group-grid">${cardsHtml}</div>
             </div>
-          </div>
-        `;
-      })
-      .join("");
+          `;
+        })
+        .join("");
+    } else {
+      if (outputsTitleEl) outputsTitleEl.textContent = "Slot Outputs";
+      slotGrid.classList.remove("is-benchmark-matrix");
+      slotGrid.innerHTML = detail.slots
+        .map((slot) => {
+          const lbIndex = registerLightboxItem(slot.image_url, slot.caption || slot.label);
+          const specText = slot.scratch_checkpoint_id
+            ? `Scratch: ${slot.scratch_checkpoint_id}`
+            : slot.adapters?.length
+              ? slot.adapters.map((a) => `${a.adapter_id}@${a.strength}`).join(", ")
+              : slot.base_model_id || "—";
+
+          return `
+            <div class="slot-output-card">
+              ${
+                slot.image_url
+                  ? `
+                    <button class="slot-image-trigger" type="button" data-lb-index="${lbIndex}">
+                      <img src="${escapeHtml(slot.image_url)}" alt="${escapeHtml(slot.caption || slot.label)}" />
+                      <span class="slot-zoom-hint">Zoom</span>
+                    </button>
+                  `
+                  : `<div class="slot-image-trigger"><div class="run-card-placeholder">Image missing</div></div>`
+              }
+              <div class="slot-output-meta">
+                <div class="slot-output-title-row">
+                  <span class="slot-output-label">${escapeHtml(slot.label)}</span>
+                  <span class="slot-output-timing">${slot.elapsed_seconds != null ? `${Number(slot.elapsed_seconds).toFixed(1)}s` : ""}</span>
+                </div>
+                <div class="slot-output-sub">${escapeHtml(specText)}${slot.worker_label ? ` · ${escapeHtml(slot.worker_label)}` : ""}</div>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
   }
 
   // Denoising Progression Strips
@@ -271,8 +355,7 @@ function renderRunInspector(detail) {
       stripsSection.hidden = false;
       stripsRoot.innerHTML = detail.strips
         .map((strip) => {
-          const lbIndex =
-            lightboxItems.push({ url: strip.strip_url, caption: strip.caption }) - 1;
+          const lbIndex = registerLightboxItem(strip.strip_url, strip.caption);
           return `
             <div class="strip-card">
               <div class="strip-caption">${escapeHtml(strip.caption)}</div>
@@ -288,16 +371,6 @@ function renderRunInspector(detail) {
       stripsRoot.innerHTML = "";
     }
   }
-
-  // Bind Lightbox triggers
-  document
-    .querySelectorAll("#run-inspector [data-lb-index]")
-    .forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.lbIndex);
-        openLightbox(lightboxItems, idx);
-      });
-    });
 
   // Benchmark CLIP section
   if (benchSection) {
@@ -386,6 +459,7 @@ function renderRunInspector(detail) {
         benchDetailTable.innerHTML = `
           <thead>
             <tr>
+              <th>Preview</th>
               <th>Prompt ID</th>
               <th>Slot</th>
               <th>CLIP Text</th>
@@ -395,17 +469,32 @@ function renderRunInspector(detail) {
           </thead>
           <tbody>
             ${(bench.rows || [])
-              .map(
-                (row) => `
-                <tr>
-                  <td class="num">${escapeHtml(row.prompt_id)}</td>
-                  <td>${escapeHtml(row.slot_label)}</td>
-                  <td class="num">${Number(row.clip_text_score).toFixed(4)}</td>
-                  <td class="num">${row.clip_style_score == null ? "—" : Number(row.clip_style_score).toFixed(4)}</td>
-                  <td>${escapeHtml(row.prompt)}</td>
-                </tr>
-              `
-              )
+              .map((row) => {
+                const styleStr =
+                  row.clip_style_score == null
+                    ? ""
+                    : ` · Style ${Number(row.clip_style_score).toFixed(4)}`;
+                const caption = `${row.slot_label} · ${row.prompt_id} · Text ${Number(row.clip_text_score).toFixed(4)}${styleStr}`;
+                const lbIndex = registerLightboxItem(row.image_url, caption);
+                return `
+                  <tr>
+                    <td class="benchmark-thumb-cell">
+                      ${
+                        row.image_url
+                          ? `<button class="benchmark-thumb-btn" type="button" data-lb-index="${lbIndex}" title="Zoom ${escapeHtml(row.slot_label)} · ${escapeHtml(row.prompt_id)}">
+                               <img src="${escapeHtml(row.image_url)}" alt="${escapeHtml(caption)}" loading="lazy" />
+                             </button>`
+                          : `<span class="section-hint">—</span>`
+                      }
+                    </td>
+                    <td class="num">${escapeHtml(row.prompt_id)}</td>
+                    <td>${escapeHtml(row.slot_label)}</td>
+                    <td class="num">${Number(row.clip_text_score).toFixed(4)}</td>
+                    <td class="num">${row.clip_style_score == null ? "—" : Number(row.clip_style_score).toFixed(4)}</td>
+                    <td>${escapeHtml(row.prompt)}</td>
+                  </tr>
+                `;
+              })
               .join("")}
           </tbody>
         `;
@@ -414,6 +503,16 @@ function renderRunInspector(detail) {
       benchSection.hidden = true;
     }
   }
+
+  // Bind Lightbox triggers across slot matrix, denoising strips, and per-prompt table thumbnails
+  document
+    .querySelectorAll("#run-inspector [data-lb-index]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.lbIndex);
+        if (idx >= 0) openLightbox(lightboxItems, idx);
+      });
+    });
 
   // Manifest JSON (collapsed by default)
   if (manifestDetails) manifestDetails.open = false;

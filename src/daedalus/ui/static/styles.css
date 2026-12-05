@@ -2031,6 +2031,77 @@ button {
   gap: 16px;
 }
 
+.run-slot-grid.is-benchmark-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.bench-prompt-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 16px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.015);
+  border: 1px solid var(--border-subtle);
+}
+
+.bench-prompt-group-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bench-prompt-id-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(226, 120, 120, 0.12);
+  border: 1px solid rgba(226, 120, 120, 0.28);
+  border-radius: var(--radius-pill);
+  padding: 2px 9px;
+  flex-shrink: 0;
+}
+
+.bench-prompt-group-text {
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.bench-prompt-group-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.slot-score-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.slot-score-pill strong {
+  color: #7aa7f7;
+  font-weight: 600;
+}
+
+.slot-score-pill.is-style strong {
+  color: var(--accent);
+}
+
+.benchmark-chart-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .slot-output-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
