@@ -1086,6 +1086,10 @@ button {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.45;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .compare-notice-actions {
@@ -1314,6 +1318,12 @@ button {
   border-radius: var(--radius-pill);
   background: rgba(12, 13, 16, 0.72);
   border: 1px solid var(--border-subtle);
+  max-width: calc(100% - 24px);
+  max-height: 96px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: center;
 }
 
 .arena-pane-img-btn {
@@ -2533,6 +2543,10 @@ button {
 .worker-row-health {
   font-family: var(--font-mono);
   font-size: 11px;
+  max-height: 72px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .worker-row-health.is-ok {

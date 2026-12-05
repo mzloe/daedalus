@@ -517,3 +517,126 @@ def test_colab_worker_notebook_is_valid_nbformat_4() -> None:
     assert ".[gpu]" in joined_source
     assert "threading.Thread" in joined_source
     assert "daemon=True" in joined_source
+    assert "--preload" in joined_source
+
+
+def test_sdxl_adapter_normalizes_legacy_peft_base_model_lora_keys_on_load(tmp_path: Path) -> None:
+    from daedalus.inference.sdxl import normalize_lora_state_dict_for_diffusers
+
+    k_down = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.down.weight"
+    k_up = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.up.weight"
+    legacy_state = {
+        f"unet.base_model.model.{k_down}": "w_down",
+        f"unet.base_model.model.{k_up}": "w_up",
+    }
+    normalized = normalize_lora_state_dict_for_diffusers(legacy_state)
+    assert normalized == {
+        f"unet.{k_down}": "w_down",
+        f"unet.{k_up}": "w_up",
+    }
+
+    class _LegacyStateDictPipeline(_FakeSdxlPipeline):
+        def lora_state_dict(
+            self,
+            pretrained_model_name_or_path: str,
+            **kwargs: Any,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            self.events.append(("lora_state_dict", pretrained_model_name_or_path, kwargs))
+            return dict(legacy_state), {}
+
+        def load_lora_weights(
+            self,
+            pretrained_model_name_or_path: Any,
+            *,
+            adapter_name: str,
+            weight_name: str | None = None,
+        ) -> None:
+            self.events.append(("load", pretrained_model_name_or_path, adapter_name, weight_name))
+
+    registry = _sample_registry(tmp_path)
+    base = registry.base_models[0]
+    poke = registry.style_adapters[0]
+    pipe = _LegacyStateDictPipeline()
+    adapter = SdxlCudaAdapter(
+        base_model=base,
+        worker_label="t4-legacy",
+        pipeline_factory=lambda _c: pipe,
+    )
+
+    adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(
+                slot_index=0,
+                label="Pokemon",
+                base_model=base,
+                adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+            ),
+            prompt="a flame-tailed fox",
+            negative_prompt="",
+            seed=42,
+            steps=10,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    load_events = [e for e in pipe.events if e[0] == "load"]
+    assert len(load_events) == 1
+    loaded_payload = load_events[0][1]
+    assert isinstance(loaded_payload, dict)
+    assert all("base_model.model." not in k for k in loaded_payload)
+    assert f"unet.{k_down}" in loaded_payload
+
+
+def test_sdxl_adapter_preload_and_worker_cli_preload_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _sample_registry(tmp_path)
+    base = registry.base_models[0]
+    factory_calls: list[SdxlAdapterConfig] = []
+    fake_pipe = _FakeSdxlPipeline()
+
+    def _factory(cfg: SdxlAdapterConfig) -> _FakeSdxlPipeline:
+        factory_calls.append(cfg)
+        return fake_pipe
+
+    adapter = SdxlCudaAdapter(base_model=base, worker_label="t4-preload", pipeline_factory=_factory)
+    assert adapter.is_loaded is False
+    adapter.preload()
+    assert adapter.is_loaded is True
+    assert len(factory_calls) == 1
+    # Calling preload again is a no-op
+    adapter.preload()
+    assert len(factory_calls) == 1
+
+    captured: list[WorkerConfig] = []
+    monkeypatch.setattr("daedalus.inference.worker.launch_worker", captured.append)
+    rc = cli_main(["worker", "--preload", "--port", "8124"])
+    assert rc == 0
+    assert len(captured) == 1
+    assert captured[0].preload is True
+
+
+def test_extract_http_error_detail_clamps_huge_worker_tracebacks() -> None:
+    import httpx
+
+    from daedalus.inference.remote import MAX_HTTP_ERROR_DETAIL_CHARS, extract_http_error_detail
+
+    huge_modules = ", ".join(f"'base_model.model.up_blocks.{i}.attn1.to_q'" for i in range(600))
+    huge_detail = (
+        f"Worker inference failed: Target modules {{{huge_modules}}} "
+        "not found in the base model. Please check the target modules and try again."
+    )
+    assert len(huge_detail) > 20_000
+
+    resp = httpx.Response(
+        status_code=500,
+        json={"detail": huge_detail},
+        request=httpx.Request("POST", "https://worker.example/v1/generate"),
+    )
+    extracted = extract_http_error_detail(resp)
+    assert len(extracted) <= MAX_HTTP_ERROR_DETAIL_CHARS
+    assert extracted.startswith("Worker inference failed:")
+    assert extracted.endswith("…")
+

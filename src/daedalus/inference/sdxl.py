@@ -12,7 +12,7 @@ import importlib
 import importlib.util
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,26 @@ from daedalus.registry import BaseModel, StyleAdapter
 
 DEFAULT_SDXL_BASE_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
 DEFAULT_SDXL_FP16_VAE = "madebyollin/sdxl-vae-fp16-fix"
+
+
+def normalize_lora_state_dict_for_diffusers[T](
+    state_dict: Mapping[str, T],
+) -> dict[str, T]:
+    """Normalize legacy PEFT-wrapped `unet.base_model.model.*` LoRA keys to `unet.*`."""
+    normalized: dict[str, T] = {}
+    for key, value in state_dict.items():
+        if key.startswith("unet.base_model.model."):
+            clean_key = "unet." + key[len("unet.base_model.model.") :]
+        elif key.startswith("base_model.model."):
+            clean_key = "unet." + key[len("base_model.model.") :]
+        else:
+            clean_key = key
+        if clean_key in normalized:
+            raise InferenceError(
+                f"Duplicate LoRA weight key '{clean_key}' after normalizing legacy PEFT prefixes."
+            )
+        normalized[clean_key] = value
+    return normalized
 
 _REQUIRED_GPU_PACKAGES: tuple[tuple[str, str], ...] = (
     ("torch", "torch"),
@@ -377,6 +397,28 @@ class SdxlCudaAdapter:
             self._pipe = self._pipeline_factory(self._config)
         return self._pipe
 
+    def preload(self) -> None:
+        """Eagerly download and load the SDXL Base Model into GPU VRAM before serving traffic."""
+        with self._lock:
+            self._ensure_pipeline_loaded()
+
+    def _load_single_lora(
+        self,
+        pipe: Any,
+        *,
+        source_path: str,
+        peft_name: str,
+        load_kwargs: dict[str, str],
+    ) -> None:
+        if hasattr(pipe, "lora_state_dict"):
+            raw_loaded = pipe.lora_state_dict(source_path, **load_kwargs)
+            raw_state = raw_loaded[0] if isinstance(raw_loaded, tuple) else raw_loaded
+            if isinstance(raw_state, Mapping):
+                normalized_state = normalize_lora_state_dict_for_diffusers(raw_state)
+                pipe.load_lora_weights(normalized_state, adapter_name=peft_name)
+                return
+        pipe.load_lora_weights(source_path, adapter_name=peft_name, **load_kwargs)
+
     def _apply_swap_plan(self, pipe: Any, plan: AdapterSwapPlan) -> None:
         if not plan.use_lora:
             if self._lora_active or self._loaded_adapters:
@@ -399,7 +441,12 @@ class SdxlCudaAdapter:
                     f"Style Adapter '{adapter.id}' weights not found at "
                     f"'{adapter.source.location}'."
                 )
-            pipe.load_lora_weights(source_path, adapter_name=peft_name, **load_kwargs)
+            self._load_single_lora(
+                pipe,
+                source_path=source_path,
+                peft_name=peft_name,
+                load_kwargs=load_kwargs,
+            )
             self._loaded_adapters.add(peft_name)
 
         if hasattr(pipe, "enable_lora"):

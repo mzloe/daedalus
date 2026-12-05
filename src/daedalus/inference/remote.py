@@ -32,6 +32,7 @@ from daedalus.inference.worker import (
 DEFAULT_WORKER_TIMEOUT_SECONDS = 95.0
 MAX_WORKER_TIMEOUT_SECONDS = 120.0
 DEFAULT_HEALTH_TIMEOUT_SECONDS = 8.0
+MAX_HTTP_ERROR_DETAIL_CHARS = 320
 
 
 class WorkerValidationError(ValueError):
@@ -352,8 +353,21 @@ def should_failover_http_status(status_code: int) -> bool:
     return status_code >= 500 or status_code in {401, 403, 408, 429}
 
 
+def clamp_error_detail(
+    message: str,
+    *,
+    max_chars: int = MAX_HTTP_ERROR_DETAIL_CHARS,
+) -> str:
+    """Collapse excessive whitespace and bound error detail strings for UI/log safety."""
+    normalized = " ".join(message.split())
+    if len(normalized) <= max_chars:
+        return normalized
+    budget = max(1, max_chars - 1)
+    return normalized[:budget].rstrip() + "…"
+
+
 def extract_http_error_detail(response: httpx.Response) -> str:
-    """Extract a concise error detail string from an HTTP error response."""
+    """Extract a concise, bounded error detail string from an HTTP error response."""
     try:
         data = response.json()
         if (
@@ -361,12 +375,12 @@ def extract_http_error_detail(response: httpx.Response) -> str:
             and isinstance(data.get("detail"), str)
             and data["detail"].strip()
         ):
-            return str(data["detail"]).strip()
+            return clamp_error_detail(str(data["detail"]).strip())
     except Exception:
         pass
     text = response.text.strip()
     if text:
-        return text[:220]
+        return clamp_error_detail(text)
     return f"HTTP {response.status_code}"
 
 

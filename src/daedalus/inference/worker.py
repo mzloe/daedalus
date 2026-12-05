@@ -20,6 +20,7 @@ import inspect
 import io
 import math
 import secrets
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,7 @@ class WorkerConfig:
     mock: bool = False
     worker_label: str | None = None
     base_model_id: str | None = None
+    preload: bool = False
 
 
 def generate_worker_token() -> str:
@@ -466,6 +468,7 @@ def create_worker_app(
             "mode": resolved_mode,
             "worker_label": resolved_adapter.label,
             "loaded_base_model": loaded_base_id,
+            "pipeline_loaded": bool(getattr(resolved_adapter, "is_loaded", True)),
             "capabilities": capabilities,
             "adapters_registered": len(registry.style_adapters),
         }
@@ -555,6 +558,17 @@ def launch_worker(config: WorkerConfig) -> None:
         worker_label=config.worker_label,
         base_model_id=config.base_model_id,
     )
+    if config.preload and not config.mock and hasattr(app.state.adapter, "preload"):
+        print(
+            f"[worker] Preloading Base Model '{app.state.adapter.config.base_model_location}' "
+            "into GPU VRAM before accepting HTTP requests...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        app.state.adapter.preload()
+        elapsed = time.perf_counter() - t0
+        print(f"[worker] SDXL pipeline ready in GPU VRAM ({elapsed:.1f}s).", flush=True)
+
     mode_tag = "MOCK" if config.mock else "CUDA SDXL"
     display_host = "127.0.0.1" if config.host == "0.0.0.0" else config.host
     print(f"Daedalus Worker ({mode_tag}) listening on http://{display_host}:{config.port}")

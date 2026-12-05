@@ -715,3 +715,24 @@ def test_ddragon_skips_chroma_parent_skins_and_unavailable_403_splashes(tmp_path
         if line.strip()
     ]
     assert [r["file_name"] for r in rows] == ["Aatrox_0.jpg", "Aatrox_2.jpg", "Aatrox_7.jpg"]
+
+
+def test_normalize_peft_unet_lora_state_dict_strips_base_model_prefix() -> None:
+    from daedalus.lora.trainer import normalize_peft_unet_lora_state_dict
+
+    k_down = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_k.lora.down.weight"
+    k_up = "up_blocks.0.attentions.0.transformer_blocks.0.attn1.to_q.lora.up.weight"
+    k_clean = "down_blocks.2.attentions.0.transformer_blocks.0.attn1.to_v.lora.down.weight"
+    raw = {
+        f"base_model.model.{k_down}": "t1",
+        f"unet.base_model.model.{k_up}": "t2",
+        k_clean: "t3",
+    }
+    cleaned = normalize_peft_unet_lora_state_dict(raw)
+    assert cleaned == {
+        k_down: "t1",
+        k_up: "t2",
+        k_clean: "t3",
+    }
+    assert all("base_model.model." not in k for k in cleaned)
+
