@@ -191,8 +191,9 @@ function renderGenerateHeader() {
   }
   if (toggleEl) {
     toggleEl.querySelectorAll(".seg-btn").forEach((btn) => {
-      const target = btn.dataset.computeTarget;
-      btn.classList.toggle("is-active", target === g.computeTarget);
+      const active = btn.dataset.computeTarget === g.computeTarget;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
     });
   }
 }
@@ -454,7 +455,7 @@ function renderGenerateNotice() {
     <div class="compare-notice-actions">
       ${
         notice.showSwitchToRemote
-          ? `<button id="generate-notice-remote-btn" class="ghost-btn-sm" type="button">Use Remote GPU</button>`
+          ? `<button id="generate-notice-remote-btn" class="ghost-btn-sm" type="button">Use Remote Worker</button>`
           : ""
       }
       ${
@@ -812,13 +813,26 @@ async function submitSdxlGeneration() {
   }
 
   const workerPresent = hasConfiguredRemoteWorkers();
+  if (state.mode !== "mock" && g.computeTarget === "cpu") {
+    setGenerateNotice({
+      kind: "warning",
+      title: "SDXL 1.0 requires Remote Worker (cannot run on Local CPU)",
+      detail: workerPresent
+        ? "Switch Compute to Remote Worker to run SDXL on your connected GPU Worker, or pick a Scratch Checkpoint for Local CPU."
+        : "Attach a Remote Worker in Worker Pool (or launch with 'daedalus ui --mock'). You can also select a Scratch Checkpoint to sample on Local CPU.",
+      showSwitchToRemote: workerPresent,
+      showWorkerAction: !workerPresent,
+      isUnavailableNotice: true,
+    });
+    return;
+  }
   if (state.mode !== "mock" && !workerPresent) {
     setGenerateNotice({
       kind: "warning",
-      title: "SDXL generation requires a Remote GPU Worker or Mock mode",
+      title: "SDXL generation requires a Remote Worker or Mock mode",
       detail:
-        "Attach a Colab GPU Worker in Worker Pool (or launch with 'daedalus ui --mock'). " +
-        "You can also switch the top model picker to a Scratch DDPM checkpoint to sample on Local CPU.",
+        "Attach a GPU Worker in Worker Pool (or launch with 'daedalus ui --mock'). " +
+        "You can also switch the top picker to a Scratch Checkpoint to sample on Local CPU.",
       showWorkerAction: true,
       isUnavailableNotice: true,
     });

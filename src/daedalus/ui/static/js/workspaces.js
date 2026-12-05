@@ -134,7 +134,7 @@ export function renderWorkerStatusButton() {
     if (dot) dot.className = `status-dot status-${ws.kind}`;
     if (lbl) {
       if (ws.kind === "connected") {
-        lbl.textContent = `Remote GPU (${ws.active_workers || 1})`;
+        lbl.textContent = `Remote Worker (${ws.active_workers || 1})`;
       } else if (ws.kind === "mock") {
         lbl.textContent = "Mock Mode";
       } else if (ws.kind === "degraded") {
@@ -142,7 +142,7 @@ export function renderWorkerStatusButton() {
       } else if (ws.kind === "local_gpu") {
         lbl.textContent = "Local GPU";
       } else {
-        lbl.textContent = "Local CPU · Connect GPU";
+        lbl.textContent = "Local CPU · Connect Worker";
       }
     }
     el.title = ws.detail;

@@ -163,10 +163,10 @@
           <div class="header-right-meta">
             <span id="generate-mock-pill" class="header-status-pill" hidden>Mock Mode</span>
             <div id="generate-compute-toggle" class="segmented-group" role="group" aria-label="Compute target">
-              <button class="seg-btn is-active" type="button" data-compute-target="cpu">Local CPU</button>
-              <button class="seg-btn seg-btn-with-dot" type="button" data-compute-target="remote">
+              <button class="seg-btn is-active" type="button" data-compute-target="cpu" aria-pressed="true">Local CPU</button>
+              <button class="seg-btn seg-btn-with-dot" type="button" data-compute-target="remote" aria-pressed="false">
                 <span id="generate-remote-dot" class="status-dot status-idle" aria-hidden="true"></span>
-                <span>Remote GPU</span>
+                <span>Remote Worker</span>
               </button>
             </div>
           </div>
@@ -911,8 +911,8 @@
                   <div class="ddpm-control-group">
                     <span class="ddpm-field-label">Compute</span>
                     <div id="ddpm-compute-target" class="segmented-group" role="group" aria-label="DDPM compute target">
-                      <button class="seg-btn is-active" type="button" data-target="cpu">Local CPU</button>
-                      <button class="seg-btn" type="button" data-target="remote">Remote Worker</button>
+                      <button class="seg-btn is-active" type="button" data-target="cpu" aria-pressed="true">Local CPU</button>
+                      <button class="seg-btn" type="button" data-target="remote" aria-pressed="false">Remote Worker</button>
                     </div>
                   </div>
 

@@ -255,7 +255,7 @@ def discover_checkpoints(
                 ),
                 resolved_path=resolved,
                 available=available,
-                remote_available=sc.source.kind in {"huggingface", "gdrive"},
+                remote_available=sc.source.kind == "huggingface",
                 loss=loss,
                 description=sc.description,
             )

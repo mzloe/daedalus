@@ -117,7 +117,7 @@ export async function loadDdpmCheckpoints({ showNotice = false } = {}) {
         ...sc,
         base_channels: 64,
         available: false,
-        remote_available: sc.source_kind === "huggingface" || sc.source_kind === "gdrive",
+        remote_available: sc.source_kind === "huggingface",
         loss: null,
       }));
     }
@@ -272,7 +272,9 @@ function renderDdpmControls() {
   });
 
   document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.target === state.ddpm.computeTarget);
+    const active = btn.dataset.target === state.ddpm.computeTarget;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
   });
 
   const isRemote = state.ddpm.computeTarget === "remote";
