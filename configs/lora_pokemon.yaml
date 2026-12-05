@@ -3,7 +3,7 @@ name: sdxl-pokemon-style-lora
 adapter_id: pokemon-sdxl-lora
 base_model_id: sdxl-base-1.0
 dataset_kind: huggingface
-dataset_source: lambdalabs/pokemon-blip-captions
+dataset_source: diffusers/pokemon-gpt4-captions
 trigger_word: pokemon style illustration
 resolution: 768
 rank: 16
