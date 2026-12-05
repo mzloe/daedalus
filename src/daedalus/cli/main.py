@@ -181,7 +181,50 @@ def _handle_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_duration_compact(seconds: float) -> str:
+    total_sec = max(0, round(seconds))
+    mins, secs = divmod(total_sec, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours}h{mins:02d}m{secs:02d}s"
+    if mins:
+        return f"{mins}m{secs:02d}s"
+    return f"{seconds:.1f}s"
+
+
 def _handle_ddpm_train(args: argparse.Namespace) -> int:
+    import time
+
+    from daedalus.ddpm.records import TrainingEpochSummary
+
+    train_start = [0.0]
+
+    def _on_dataset_progress(done: int, total: int) -> None:
+        print(f"  [dataset] prepared {done:,}/{total:,} images", flush=True)
+
+    def _on_epoch_complete(
+        ep_summary: TrainingEpochSummary,
+        total_epochs: int,
+        epoch_elapsed: float,
+    ) -> None:
+        if train_start[0] <= 0.0:
+            train_start[0] = time.monotonic() - epoch_elapsed
+        elapsed = time.monotonic() - train_start[0]
+        remaining_epochs = max(0, total_epochs - ep_summary.epoch)
+        eta_sec = (elapsed / max(1, ep_summary.epoch)) * remaining_epochs
+        saved_note = (
+            f" | saved {ep_summary.checkpoint_path}"
+            if ep_summary.checkpoint_path is not None
+            else ""
+        )
+        print(
+            f"  [Epoch {ep_summary.epoch:02d}/{total_epochs:02d}] "
+            f"loss={ep_summary.mean_loss:.4f} | batches={ep_summary.batches} | "
+            f"{epoch_elapsed:.1f}s (elapsed {_format_duration_compact(elapsed)}, "
+            f"eta {_format_duration_compact(eta_sec)}){saved_note}",
+            flush=True,
+        )
+
     try:
         ddpm_cfg = load_ddpm_config(args.config)
         summary = train_ddpm(
@@ -195,6 +238,8 @@ def _handle_ddpm_train(args: argparse.Namespace) -> int:
             synthetic_samples=int(args.synthetic_samples),
             data_dir=args.data_dir,
             dataset_dir=args.dataset_dir,
+            on_dataset_progress=_on_dataset_progress,
+            on_epoch_complete=_on_epoch_complete,
         )
     except (ConfigValidationError, DdpmError, OSError) as exc:
         print(str(exc), file=sys.stderr)
@@ -300,6 +345,10 @@ def _handle_lora_prepare_lol(args: argparse.Namespace) -> int:
 
         fetcher = _fixture_fetcher
 
+    def _on_lol_progress(done: int, total: int, file_name: str) -> None:
+        if done == 1 or done == total or done % 20 == 0:
+            print(f"  [prepare-lol] {done}/{total} saved (latest: {file_name})", flush=True)
+
     try:
         summary = prepare_lol_dataset(
             output_dir=args.output_dir,
@@ -310,6 +359,7 @@ def _handle_lora_prepare_lol(args: argparse.Namespace) -> int:
             trigger_word=args.trigger_word,
             captioner=cast(CaptionerKind, args.captioner),
             fetcher=fetcher,
+            on_progress=_on_lol_progress,
         )
     except (DataDragonParseError, LoraPipelineError, OSError) as exc:
         print(str(exc), file=sys.stderr)

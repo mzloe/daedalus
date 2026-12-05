@@ -294,6 +294,8 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
     """Execute the 16 GB Colab T4 SDXL 1.0 UNet-only LoRA fine-tuning loop."""
     _check_gpu_training_imports(config)
 
+    import time
+
     import numpy as np
     import torch
     import torch.nn.functional as functional
@@ -326,6 +328,11 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
     torch.manual_seed(plan.seed)
     torch.cuda.manual_seed_all(plan.seed)
 
+    print(
+        f"[lora] loading SDXL Base Model '{plan.base_model_location}' "
+        f"and VAE '{plan.vae_location}' ({plan.mixed_precision})...",
+        flush=True,
+    )
     tokenizer_one = transformers_mod.CLIPTokenizer.from_pretrained(
         plan.base_model_location,
         subfolder="tokenizer",
@@ -387,9 +394,19 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
     use_autocast = plan.mixed_precision in ("fp16", "bf16")
     scaler = torch.amp.GradScaler("cuda", enabled=(plan.mixed_precision == "fp16"))
 
+    print(
+        f"[lora] models ready on CUDA; loading dataset '{plan.dataset_source}'...",
+        flush=True,
+    )
     samples = list(iter_training_samples(config))
     if not samples:
         raise LoraPipelineError(f"Loaded zero training samples from {plan.dataset_source}")
+    print(
+        f"[lora] starting SDXL LoRA training '{plan.adapter_id}' "
+        f"({len(samples)} samples, {plan.train_steps} steps, "
+        f"res={plan.resolution}, rank={plan.rank}, precision={plan.mixed_precision})",
+        flush=True,
+    )
 
     def _preprocess_image(img: Image.Image) -> torch.Tensor:
         width, height = img.size
@@ -442,6 +459,9 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
     sample_idx = 0
     order = list(range(len(samples)))
     random.shuffle(order)
+    train_t0 = time.monotonic()
+    accum_loss = 0.0
+    log_every = max(1, min(25, plan.train_steps // 20 or 1))
 
     while completed_steps < plan.train_steps:
         batch_images: list[torch.Tensor] = []
@@ -491,6 +511,7 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
 
         scaled_loss = scaler.scale(loss)
         scaled_loss.backward()  # type: ignore[no-untyped-call]
+        accum_loss += float(loss.detach().item())
         micro_step += 1
 
         if micro_step % plan.gradient_accumulation_steps == 0:
@@ -500,7 +521,28 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
             completed_steps += 1
+            step_loss = accum_loss
+            accum_loss = 0.0
+            if (
+                completed_steps == 1
+                or completed_steps == plan.train_steps
+                or completed_steps % log_every == 0
+            ):
+                elapsed = time.monotonic() - train_t0
+                sec_per_step = elapsed / completed_steps
+                eta_min = (sec_per_step * max(0, plan.train_steps - completed_steps)) / 60.0
+                print(
+                    f"  [Step {completed_steps:04d}/{plan.train_steps:04d}] "
+                    f"loss={step_loss:.4f} | {sec_per_step:.2f}s/step | "
+                    f"elapsed {elapsed / 60.0:.1f}m | eta {eta_min:.1f}m",
+                    flush=True,
+                )
 
+    print(
+        f"[lora] training complete ({completed_steps} steps); "
+        f"saving Style Adapter to '{plan.adapter_output_path}'...",
+        flush=True,
+    )
     plan.output_dir.mkdir(parents=True, exist_ok=True)
     unet_lora_state = diffusers_utils.convert_state_dict_to_diffusers(
         peft_mod.get_peft_model_state_dict(unet)
