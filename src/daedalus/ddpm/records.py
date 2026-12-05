@@ -60,6 +60,7 @@ class DiscoveredCheckpoint:
     source_location: str
     resolved_path: Path | None
     available: bool
+    remote_available: bool = False
     loss: float | None = None
     description: str = ""
 

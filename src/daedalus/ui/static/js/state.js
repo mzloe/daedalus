@@ -74,6 +74,9 @@ export const state = {
     ddimSteps: 50,
     gridSize: "2x2",
     captureStrip: true,
+    computeTarget: "cpu", // "cpu" | "remote"
+    userSelectedTarget: false,
+    workerConnected: false,
     running: false,
     lastRun: null,
     error: null,

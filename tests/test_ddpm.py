@@ -632,3 +632,189 @@ def test_cross_dataset_ddpm_comparison_title_lists_all_datasets(tmp_path: Path) 
         capture_strip=False,
     )
     assert record.manifest.title == "Scratch DDPM Fashion-MNIST + Pixel Sprites (E1 vs E1)"
+
+
+def test_full_fashion_mnist_config_and_remote_worker_ddpm_sampling_with_failover(
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from daedalus.ddpm import compare_remote_checkpoints_and_save_run
+    from daedalus.inference import (
+        WorkerEndpoint,
+        WorkerFailoverEvent,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        create_worker_app,
+    )
+    from daedalus.registry import load_ddpm_config, load_registry
+    from daedalus.runs import load_run
+    from daedalus.ui import StudioConfig, WorkerPoolStore, create_studio_app
+
+    # 1. Verify full 30-epoch Fashion-MNIST showcase config validates cleanly
+    full_cfg = load_ddpm_config("configs/ddpm_fashion_mnist_full.yaml")
+    assert full_cfg.dataset == "fashion_mnist"
+    assert full_cfg.in_channels == 1
+    assert full_cfg.base_channels == 64
+    assert full_cfg.epochs == 30
+    assert full_cfg.max_batches_per_epoch is None
+    assert full_cfg.milestone_epochs == (5, 10, 20, 30)
+
+    # 2. Worker exposes authenticated POST /v1/ddpm/sample and advertises 'ddpm' capability
+    registry = load_registry("configs/registry.yaml")
+    worker_app = create_worker_app(
+        registry=registry,
+        token="ddpm-secret-token",
+        mock=True,
+        worker_label="Backup T4",
+    )
+    worker_client = TestClient(worker_app)
+
+    unauth = worker_client.post(
+        "/v1/ddpm/sample",
+        json={"checkpoint_id": "ddpm-sprites-e05"},
+    )
+    assert unauth.status_code == 401
+
+    health = worker_client.get(
+        "/health",
+        headers={"Authorization": "Bearer ddpm-secret-token"},
+    )
+    assert health.status_code == 200
+    assert "ddpm" in health.json()["capabilities"]
+
+    ok_sample = worker_client.post(
+        "/v1/ddpm/sample",
+        headers={"Authorization": "Bearer ddpm-secret-token"},
+        json={
+            "checkpoint_id": "ddpm-sprites-e50",
+            "ddim_steps": 10,
+            "seed": 42,
+            "grid_size": "2x2",
+            "capture_strip": True,
+        },
+    )
+    assert ok_sample.status_code == 200
+    sample_body = ok_sample.json()
+    assert sample_body["checkpoint_id"] == "ddpm-sprites-e50"
+    assert sample_body["worker_label"] == "Backup T4"
+    assert sample_body["grid_png_b64"]
+    assert sample_body["strip_png_b64"]
+
+    # 3. Failover pool routes DDPM sampling from offline Worker 1 -> healthy Worker 2
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "dead-worker.local":
+            raise httpx.ConnectError("simulated disconnect", request=request)
+        res = worker_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    pool = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint("w1", "http://dead-worker.local", "tok-1", "Primary T4")
+            ),
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint(
+                    "w2", "http://live-worker.local", "ddpm-secret-token", "Backup T4"
+                )
+            ),
+        ),
+        active_worker_id="w1",
+    )
+    failovers: list[WorkerFailoverEvent] = []
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        record, results, updated_pool = compare_remote_checkpoints_and_save_run(
+            ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            pool_state=pool,
+            runs_dir=tmp_path / "remote_runs",
+            ddim_steps=10,
+            seed=42,
+            grid_size="2x2",
+            capture_strip=True,
+            client=http_client,
+            on_failover=failovers.append,
+        )
+
+    assert len(failovers) == 1
+    assert updated_pool.active_worker_id == "w2"
+    assert len(results) == 2
+    assert record.manifest.parameters.execution_mode == "remote"
+    assert all(s.worker_label == "Backup T4" for s in record.manifest.slots)
+    reloaded = load_run(record.root_dir)
+    assert (reloaded.root_dir / "slots/slot_00.png").is_file()
+    assert (reloaded.root_dir / "strips/slot_00_strip.png").is_file()
+
+    # 4. Studio API /api/ddpm/checkpoints + /api/ddpm/compare supports remote execution target
+    store = WorkerPoolStore(
+        initial_state=pool,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(_dispatch),
+            timeout=timeout,
+        ),
+    )
+    studio_app = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=Path("configs/registry.yaml"),
+            runs_dir=tmp_path / "studio_runs",
+            showcase_dir=tmp_path / "studio_runs" / "showcase",
+        ),
+        registry=registry,
+        worker_pool=store,
+    )
+    studio_client = TestClient(studio_app)
+
+    list_resp = studio_client.get("/api/ddpm/checkpoints")
+    assert list_resp.status_code == 200
+    list_data = list_resp.json()
+    assert list_data["worker_connected"] is True
+    assert list_data["remote_available_count"] >= 4
+
+    cmp_resp = studio_client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            "seed": 42,
+            "ddim_steps": 10,
+            "grid_size": "2x2",
+            "capture_strip": True,
+            "execution_target": "remote",
+        },
+    )
+    assert cmp_resp.status_code == 200
+    cmp_data = cmp_resp.json()
+    assert cmp_data["parameters"]["execution_mode"] == "remote"
+    assert len(cmp_data["slots"]) == 2
+    assert all(s["worker_label"] == "Backup T4" for s in cmp_data["slots"])
+
+    # Empty Worker Pool rejects execution_target="remote" cleanly with 503
+    no_worker_app = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=Path("configs/registry.yaml"),
+            runs_dir=tmp_path / "studio_runs_empty",
+            showcase_dir=tmp_path / "studio_runs_empty" / "showcase",
+        ),
+        registry=registry,
+    )
+    no_worker_client = TestClient(no_worker_app)
+    no_worker_resp = no_worker_client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            "execution_target": "remote",
+        },
+    )
+    assert no_worker_resp.status_code == 503
+

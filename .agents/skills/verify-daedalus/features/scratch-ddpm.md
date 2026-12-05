@@ -4,7 +4,7 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 
 ## Source entry points
 
-- Core math, U-Net, trainer, checkpoint I/O, and CPU DDIM sampler: `src/daedalus/ddpm/` (`schedule.py`, `unet.py`, `datasets.py`, `checkpoint.py`, `trainer.py`, `sampler.py`)
+- Core math, U-Net, trainer, checkpoint I/O, CPU DDIM sampler, and Remote Worker DDPM transport: `src/daedalus/ddpm/` (`schedule.py`, `unet.py`, `datasets.py`, `checkpoint.py`, `trainer.py`, `sampler.py`, `worker_routes.py`, `remote.py`)
 - CLI subcommands: `src/daedalus/cli/main.py` (`daedalus ddpm train`, `daedalus ddpm sample`)
 - FastAPI router: `src/daedalus/ui/routers/ddpm.py` (`GET /api/ddpm/checkpoints`, `POST /api/ddpm/compare`) mounted at `/api/ddpm` in `src/daedalus/ui/app.py`
 - Studio SPA workspace: `src/daedalus/ui/static/js/ddpm.js`, `#header-ddpm-bar`, `#view-ddpm`, `#ddpm-workspace` in `src/daedalus/ui/static/index.html`
@@ -14,7 +14,7 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 
 - Header checkpoint bar & actions: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `.ddpm-ckpt-pill`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`
 - Canvas overview & live results: `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-run-header`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-inspect-run-btn`
-- Bottom-docked Odysseus-style control bar: `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-steps-value`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-selected-count`, `#ddpm-run-status`, `#ddpm-reset-btn`, `#ddpm-run-btn`
+- Bottom-docked Odysseus-style control bar: `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-steps-value`, `#ddpm-compute-target`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-selected-count`, `#ddpm-run-status`, `#ddpm-reset-btn`, `#ddpm-run-btn`
 
 ## Verification recipe
 
@@ -49,5 +49,5 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 
 ## Gotchas
 
-- `POST /api/ddpm/compare` enforces 2 to 4 distinct locally available `.pt` Scratch Checkpoints; when fewer than 2 local `.pt` files exist, `#ddpm-run-btn` remains disabled and `#ddpm-empty-hint` displays the smoke-train CLI command.
+- `POST /api/ddpm/compare` supports `execution_target` (`"cpu"`, `"remote"`, or `"auto"`): Local CPU runs against local `.pt` files; Remote Worker sends authenticated `POST /v1/ddpm/sample` calls with automatic multi-Worker failover so Hugging Face–hosted checkpoints can be sampled on Colab GPU without downloading `.pt` files locally.
 - Default `base_channels=64` produces a ~3.91M parameter U-Net; use `--base-channels 16` for fast <5s CPU verification smoke runs.

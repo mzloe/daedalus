@@ -445,7 +445,7 @@ def create_worker_app(
             worker_label=resolved_label,
         )
 
-    capabilities = list(dict.fromkeys(["generate", "score", *extra_capabilities]))
+    capabilities = list(dict.fromkeys(["generate", "score", "ddpm", *extra_capabilities]))
     loaded_base_id = primary_base.id if primary_base is not None else "sdxl-base-1.0"
 
     app = _build_worker_fastapi()
@@ -493,13 +493,17 @@ def create_worker_app(
 
     # Mount explicit extension routers first so custom overrides take precedence.
     has_custom_score_route = False
+    has_custom_ddpm_route = False
     if extra_routers:
         for prefix, router in extra_routers.items():
             normalized_prefix = prefix.rstrip("/")
             for route in router.routes:
                 route_path = getattr(route, "path", "")
-                if f"{normalized_prefix}{route_path}" == "/v1/score":
+                full_path = f"{normalized_prefix}{route_path}"
+                if full_path == "/v1/score":
                     has_custom_score_route = True
+                elif full_path == "/v1/ddpm/sample":
+                    has_custom_ddpm_route = True
             app.include_router(
                 router,
                 prefix=prefix,
@@ -518,6 +522,21 @@ def create_worker_app(
         )
         app.include_router(
             score_router,
+            prefix="/v1",
+            dependencies=[Depends(require_auth)],
+        )
+
+    # Automatically mount discrete Scratch DDPM sampling (`POST /v1/ddpm/sample`) unless overridden.
+    if not has_custom_ddpm_route:
+        from daedalus.ddpm.worker_routes import create_ddpm_worker_router
+
+        ddpm_router = create_ddpm_worker_router(
+            registry=registry,
+            mock=mock,
+            worker_label=resolved_adapter.label,
+        )
+        app.include_router(
+            ddpm_router,
             prefix="/v1",
             dependencies=[Depends(require_auth)],
         )
@@ -542,7 +561,10 @@ def launch_worker(config: WorkerConfig) -> None:
     print(f"  Label   : {app.state.worker_label}")
     print(f"  Registry: {config.registry_path}")
     print(f"  Token   : {token}")
-    print("  Routes  : GET /health, POST /v1/generate, POST /v1/score (Bearer auth required)")
+    print(
+        "  Routes  : GET /health, POST /v1/generate, POST /v1/score, "
+        "POST /v1/ddpm/sample (Bearer auth required)"
+    )
     uvicorn.run(
         app,
         host=config.host,

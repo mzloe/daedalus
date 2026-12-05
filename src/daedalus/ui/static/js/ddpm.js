@@ -13,25 +13,75 @@ import { openLightbox } from "./workspaces.js";
 
 let onDdpmRunCreated = async () => {};
 let onInspectRun = async () => {};
+let onOpenWorkerModal = () => {};
+let onWorkerPoolChanged = async () => {};
 
-export function configureDdpmCallbacks({ runCreated, inspectRun }) {
+export function configureDdpmCallbacks({
+  runCreated,
+  inspectRun,
+  openWorkerModal,
+  workerPoolChanged,
+}) {
   if (runCreated) onDdpmRunCreated = runCreated;
   if (inspectRun) onInspectRun = inspectRun;
+  if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
+  if (workerPoolChanged) onWorkerPoolChanged = workerPoolChanged;
 }
 
-function getAvailableCheckpoints() {
-  return (state.ddpm.checkpoints || []).filter((c) => c.available);
+function isWorkerConnected() {
+  return (
+    (state.workerPool?.healthy_workers ?? 0) > 0 ||
+    Boolean(state.ddpm.workerConnected)
+  );
 }
 
-function reconcileSelection() {
-  const availableIds = new Set(getAvailableCheckpoints().map((c) => c.id));
+function isCheckpointReadyForTarget(ckpt, target = state.ddpm.computeTarget) {
+  if (!ckpt) return false;
+  if (target === "remote") {
+    return Boolean(ckpt.remote_available) && isWorkerConnected();
+  }
+  return Boolean(ckpt.available);
+}
+
+function getAvailableCheckpoints(target = state.ddpm.computeTarget) {
+  return (state.ddpm.checkpoints || []).filter((c) => isCheckpointReadyForTarget(c, target));
+}
+
+function reconcileTargetAndSelection() {
+  const localReady = getAvailableCheckpoints("cpu");
+  const remoteReady = getAvailableCheckpoints("remote");
+
+  // Auto-prefer Remote Worker when connected and fewer than 2 local .pt files exist
+  if (!state.ddpm.userSelectedTarget) {
+    if (remoteReady.length >= 2 && localReady.length < 2) {
+      state.ddpm.computeTarget = "remote";
+    } else if (state.ddpm.computeTarget === "remote" && !isWorkerConnected() && localReady.length > 0) {
+      state.ddpm.computeTarget = "cpu";
+    }
+  } else if (state.ddpm.computeTarget === "remote" && !isWorkerConnected() && localReady.length >= 2) {
+    state.ddpm.computeTarget = "cpu";
+    state.ddpm.userSelectedTarget = false;
+  }
+
+  const available = getAvailableCheckpoints();
+  const availableIds = new Set(available.map((c) => c.id));
   state.ddpm.selectedIds = state.ddpm.selectedIds.filter((id) => availableIds.has(id));
 
-  // Auto-select first 2 available checkpoints when user hasn't picked enough yet
-  if (state.ddpm.selectedIds.length === 0 && availableIds.size >= 2) {
-    state.ddpm.selectedIds = getAvailableCheckpoints()
-      .slice(0, Math.min(2, availableIds.size))
+  // Auto-select first 2 ready checkpoints when user hasn't picked enough yet
+  if (state.ddpm.selectedIds.length === 0 && available.length >= 2) {
+    state.ddpm.selectedIds = available
+      .slice(0, Math.min(2, available.length))
       .map((c) => c.id);
+  }
+}
+
+export function handleDdpmWorkerPoolUpdated() {
+  state.ddpm.workerConnected = (state.workerPool?.healthy_workers ?? 0) > 0;
+  reconcileTargetAndSelection();
+  if (state.ddpm.loaded && !state.ddpm.running) {
+    loadDdpmCheckpoints();
+  } else {
+    renderDdpmWorkspace();
   }
 }
 
@@ -39,14 +89,16 @@ export async function loadDdpmCheckpoints({ showNotice = false } = {}) {
   try {
     const payload = await fetchDdpmCheckpoints();
     state.ddpm.checkpoints = payload.checkpoints || [];
+    state.ddpm.workerConnected = Boolean(payload.worker_connected);
     state.ddpm.loaded = true;
     state.ddpm.error = null;
-    reconcileSelection();
+    reconcileTargetAndSelection();
     renderDdpmWorkspace();
     if (showNotice) {
       const readyCount = getAvailableCheckpoints().length;
+      const targetLabel = state.ddpm.computeTarget === "remote" ? "Remote Worker" : "Local CPU";
       showToast(
-        `Found ${readyCount} local Scratch Checkpoint${readyCount === 1 ? "" : "s"} ready for CPU DDIM.`
+        `Found ${readyCount} Scratch Checkpoint${readyCount === 1 ? "" : "s"} ready for ${targetLabel}.`
       );
     }
   } catch (err) {
@@ -56,6 +108,7 @@ export async function loadDdpmCheckpoints({ showNotice = false } = {}) {
         ...sc,
         base_channels: 64,
         available: false,
+        remote_available: true,
         loss: null,
       }));
     }
@@ -67,9 +120,27 @@ export async function loadDdpmCheckpoints({ showNotice = false } = {}) {
 function toggleCheckpointSelection(ckptId) {
   const ckpt = state.ddpm.checkpoints.find((c) => c.id === ckptId);
   if (!ckpt) return;
-  if (!ckpt.available) {
+  const ready = isCheckpointReadyForTarget(ckpt);
+  if (!ready) {
+    if (state.ddpm.computeTarget === "remote") {
+      if (!isWorkerConnected()) {
+        showToast("Connect a remote GPU Worker in Worker Pool first, or switch Compute to Local CPU.");
+        onOpenWorkerModal();
+      } else {
+        showToast(
+          `"${ckpt.name}" is local-only and not registered in configs/registry.yaml. Switch Compute to Local CPU to sample it.`
+        );
+      }
+      return;
+    }
+    if (ckpt.remote_available && isWorkerConnected()) {
+      showToast(
+        `"${ckpt.name}" is hosted remotely (${ckpt.source_kind}). Switch Compute to Remote Worker to sample it on GPU.`
+      );
+      return;
+    }
     showToast(
-      `"${ckpt.name}" is not on local disk (${ckpt.source_kind}: ${ckpt.source_location}). Train or download a .pt file first.`
+      `"${ckpt.name}" is not on local disk (${ckpt.source_kind}: ${ckpt.source_location}). Connect a Remote Worker or download the .pt file.`
     );
     return;
   }
@@ -96,7 +167,8 @@ function renderDdpmHeader() {
   const available = getAvailableCheckpoints();
 
   if (pill) {
-    pill.textContent = `Local CPU · ${available.length} ready / ${checkpoints.length} total`;
+    const modeLabel = state.ddpm.computeTarget === "remote" ? "Remote Worker" : "Local CPU";
+    pill.textContent = `${modeLabel} · ${available.length} ready / ${checkpoints.length} total`;
   }
   if (!bar) return;
 
@@ -109,12 +181,13 @@ function renderDdpmHeader() {
     .map((ckpt) => {
       const selectedIdx = state.ddpm.selectedIds.indexOf(ckpt.id);
       const isSelected = selectedIdx >= 0;
-      const availClass = ckpt.available ? "is-available" : "is-unavailable";
+      const isReady = isCheckpointReadyForTarget(ckpt);
+      const availClass = isReady ? "is-available" : "is-unavailable";
       const selClass = isSelected ? "is-selected" : "";
       const badgeText = isSelected ? `#${selectedIdx + 1}` : `E${ckpt.epoch}`;
-      const titleText = ckpt.available
+      const titleText = isReady
         ? `${ckpt.name} · ${ckpt.in_channels}x${ckpt.image_size}x${ckpt.image_size} · ${ckpt.noise_schedule} (click to ${isSelected ? "deselect" : "select"})`
-        : `${ckpt.name} · Not found locally (${ckpt.source_kind}: ${ckpt.source_location})`;
+        : `${ckpt.name} · Not ready for ${state.ddpm.computeTarget === "remote" ? "Remote Worker" : "Local CPU"} (${ckpt.source_kind}: ${ckpt.source_location})`;
 
       const shortName = ckpt.name
         .replace(" Cosine ", " · ")
@@ -167,6 +240,12 @@ function renderDdpmControls() {
     btn.classList.toggle("is-active", btn.dataset.grid === state.ddpm.gridSize);
   });
 
+  document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.target === state.ddpm.computeTarget);
+  });
+
+  const isRemote = state.ddpm.computeTarget === "remote";
+  const targetLabel = isRemote ? "Remote Worker" : "Local CPU";
   const selCount = state.ddpm.selectedIds.length;
   const availCount = getAvailableCheckpoints().length;
   if (countEl) {
@@ -178,26 +257,34 @@ function renderDdpmControls() {
     runBtn.disabled = !canRun;
     runBtn.classList.toggle("is-loading", state.ddpm.running);
     runBtn.title = canRun
-      ? `Run deterministic CPU DDIM (${state.ddpm.ddimSteps} steps) across ${selCount} Scratch Checkpoints`
-      : availCount < 2
-        ? "Train or place at least 2 local .pt Scratch Checkpoints first"
-        : "Select 2 to 4 ready Scratch Checkpoints";
+      ? `Run deterministic ${targetLabel} DDIM (${state.ddpm.ddimSteps} steps) across ${selCount} Scratch Checkpoints`
+      : isRemote && !isWorkerConnected()
+        ? "Connect a remote GPU Worker in Worker Pool first, or switch Compute to Local CPU"
+        : availCount < 2
+          ? "Need at least 2 ready Scratch Checkpoints for this compute target"
+          : "Select 2 to 4 ready Scratch Checkpoints";
   }
   if (runBtnLabel) {
     runBtnLabel.textContent = state.ddpm.running
-      ? "Sampling on CPU…"
+      ? isRemote
+        ? "Sampling on Worker…"
+        : "Sampling on CPU…"
       : "Sample Checkpoints";
   }
   if (statusEl) {
     if (state.ddpm.running) {
-      statusEl.textContent = `Running ${state.ddpm.ddimSteps}-step DDIM across ${selCount} checkpoints (seed ${state.ddpm.seed})…`;
-    } else if (availCount < 2) {
+      statusEl.textContent = `Running ${state.ddpm.ddimSteps}-step DDIM on ${targetLabel} across ${selCount} checkpoints (seed ${state.ddpm.seed})…`;
+    } else if (isRemote && !isWorkerConnected()) {
       statusEl.textContent =
-        "Need 2+ local .pt Scratch Checkpoints — run `daedalus ddpm train --synthetic` to create smoke checkpoints";
+        "No Remote Worker connected — open Worker Pool to attach a Colab GPU Worker, or switch to Local CPU";
+    } else if (availCount < 2) {
+      statusEl.textContent = isRemote
+        ? "Need 2+ registered Scratch Checkpoints in configs/registry.yaml for Remote Worker sampling"
+        : "Need 2+ local .pt Scratch Checkpoints — switch Compute to Remote Worker or run `daedalus ddpm train`";
     } else if (selCount < 2) {
-      statusEl.textContent = "Select at least 2 ready Scratch Checkpoints above to compare";
+      statusEl.textContent = `Select at least 2 ready Scratch Checkpoints above (${targetLabel})`;
     } else {
-      statusEl.textContent = `Ready · Shared seed ${state.ddpm.seed} · ${state.ddpm.gridSize} grid · saves Run automatically`;
+      statusEl.textContent = `Ready (${targetLabel}) · Shared seed ${state.ddpm.seed} · ${state.ddpm.gridSize} grid · saves Run automatically`;
     }
   }
   if (resetBtn) {
@@ -227,6 +314,9 @@ function renderRunResultsHtml(run) {
   const extra = p.extra || {};
   const totalElapsed = slots.reduce((acc, s) => acc + (Number(s.elapsed_seconds) || 0), 0);
 
+  const isRemoteRun = p.execution_mode === "remote" || extra.compute_target === "remote";
+  const timeChipLabel = isRemoteRun ? "Worker Time" : "CPU Time";
+
   return `
     <div id="ddpm-run-header" class="ddpm-run-header" data-ddpm-run-id="${escapeHtml(run.run_id)}">
       <div class="ddpm-run-header-left">
@@ -239,7 +329,7 @@ function renderRunResultsHtml(run) {
           <span class="param-chip">DDIM <strong>${escapeHtml(p.steps)} steps</strong></span>
           <span class="param-chip">Grid <strong>${escapeHtml(extra.grid_size || "2x2")}</strong></span>
           <span class="param-chip">Schedule <strong>${escapeHtml(extra.noise_schedule || "cosine")}</strong></span>
-          <span class="param-chip">CPU Time <strong>${totalElapsed.toFixed(2)}s</strong></span>
+          <span class="param-chip">${timeChipLabel} <strong>${totalElapsed.toFixed(2)}s</strong></span>
         </div>
       </div>
       <div class="ddpm-run-header-actions">
@@ -277,7 +367,9 @@ function renderRunResultsHtml(run) {
               <div class="slot-output-title-row">
                 <span class="slot-output-label">${escapeHtml(slot.label)}</span>
                 <span class="slot-output-timing">${
-                  slot.elapsed_seconds != null ? `${Number(slot.elapsed_seconds).toFixed(2)}s CPU` : ""
+                  slot.elapsed_seconds != null
+                    ? `${Number(slot.elapsed_seconds).toFixed(2)}s · ${escapeHtml(slot.worker_label || (isRemoteRun ? "Worker" : "CPU"))}`
+                    : ""
                 }</span>
               </div>
               <div class="slot-output-sub">${escapeHtml(slot.scratch_checkpoint_id || "Scratch Checkpoint")}</div>
@@ -330,15 +422,24 @@ function renderCheckpointOverviewHtml() {
   const checkpoints = state.ddpm.checkpoints || [];
   const available = getAvailableCheckpoints();
 
+  const isRemote = state.ddpm.computeTarget === "remote";
+  const workerReady = isWorkerConnected();
   const missingHintHtml =
     available.length < 2
       ? `
       <div id="ddpm-empty-hint" class="ddpm-hint-banner">
         <div>
-          <div class="info-card-title">Generate local Scratch Checkpoints in seconds</div>
+          <div class="info-card-title">${
+            isRemote && !workerReady
+              ? "Connect a Remote GPU Worker for instant Scratch DDPM sampling"
+              : "Generate local Scratch Checkpoints or connect a Remote GPU Worker"
+          }</div>
           <p class="info-card-desc">
-            ${available.length === 0 ? "No local <code>.pt</code> Scratch Checkpoints were found on disk yet." : "Only 1 local <code>.pt</code> Scratch Checkpoint is ready; select 2–4 checkpoints for side-by-side comparison."}
-            Run a quick offline CPU smoke train, then click <strong>Scan</strong> above:
+            ${
+              isRemote && !workerReady
+                ? "Registered Hugging Face Scratch Checkpoints can be sampled directly on a Colab GPU Worker without downloading `.pt` files locally."
+                : `${available.length === 0 ? "No local <code>.pt</code> Scratch Checkpoints were found on disk yet." : "Only 1 local <code>.pt</code> Scratch Checkpoint is ready; select 2–4 checkpoints for side-by-side comparison."} Switch Compute to <strong>Remote Worker</strong> (with a Worker connected) or run a quick offline CPU smoke train:`
+            }
           </p>
           <pre class="ddpm-cli-hint mono">daedalus ddpm train --config configs/ddpm_fashion_mnist.yaml --synthetic --epochs 2 --base-channels 16 --max-batches 2</pre>
         </div>
@@ -355,10 +456,11 @@ function renderCheckpointOverviewHtml() {
       <div>
         <h2 class="ddpm-overview-title">Stage 1 From-Scratch DDPM / DDIM Lab</h2>
         <p class="ddpm-overview-desc">
-          Select 2 to 4 <strong>Scratch Checkpoints</strong> to sample side-by-side on local CPU from a shared Gaussian seed and inspect how pure noise denoises into images.
+          Select 2 to 4 <strong>Scratch Checkpoints</strong> to sample side-by-side on <strong>${isRemote ? "Remote GPU Worker" : "Local CPU"}</strong> from a shared Gaussian seed and inspect how pure noise denoises into images.
         </p>
       </div>
       <div class="chip-row">
+        <span class="param-chip">Compute <strong>${isRemote ? "Remote Worker" : "Local CPU"}</strong></span>
         <span class="param-chip">Ready <strong>${available.length}</strong></span>
         <span class="param-chip">Registered <strong>${checkpoints.length}</strong></span>
         <span class="param-chip">Sampler <strong>DDIM (η=0)</strong></span>
@@ -375,14 +477,26 @@ function renderCheckpointOverviewHtml() {
               .map((ckpt) => {
                 const selectedIdx = state.ddpm.selectedIds.indexOf(ckpt.id);
                 const isSelected = selectedIdx >= 0;
-                const statusBadge = ckpt.available
-                  ? isSelected
-                    ? `<span class="badge badge-kind-ddpm">Selected #${selectedIdx + 1}</span>`
-                    : `<span class="badge badge-local">Ready on Disk</span>`
-                  : `<span class="badge badge-subtle">Not on Disk (${escapeHtml(ckpt.source_kind)})</span>`;
+                const isReady = isCheckpointReadyForTarget(ckpt);
+                let statusBadge;
+                if (isReady) {
+                  if (isSelected) {
+                    statusBadge = `<span class="badge badge-kind-ddpm">Selected #${selectedIdx + 1}</span>`;
+                  } else if (ckpt.available && ckpt.remote_available && workerReady) {
+                    statusBadge = `<span class="badge badge-local">Disk + Worker</span>`;
+                  } else if (isRemote) {
+                    statusBadge = `<span class="badge badge-local">Ready on Worker</span>`;
+                  } else {
+                    statusBadge = `<span class="badge badge-local">Ready on Disk</span>`;
+                  }
+                } else if (ckpt.remote_available) {
+                  statusBadge = `<span class="badge badge-subtle">${workerReady ? "Switch to Worker" : `Worker / ${escapeHtml(ckpt.source_kind)}`}</span>`;
+                } else {
+                  statusBadge = `<span class="badge badge-subtle">${isRemote ? "Local CPU Only" : `Not on Disk (${escapeHtml(ckpt.source_kind)})`}</span>`;
+                }
                 return `
                   <button
-                    class="info-card ddpm-ckpt-card ${ckpt.available ? "is-available" : "is-unavailable"} ${isSelected ? "is-selected" : ""}"
+                    class="info-card ddpm-ckpt-card ${isReady ? "is-available" : "is-unavailable"} ${isSelected ? "is-selected" : ""}"
                     type="button"
                     data-ddpm-card-id="${escapeHtml(ckpt.id)}"
                     aria-pressed="${isSelected ? "true" : "false"}"
@@ -472,12 +586,16 @@ async function handleRunSampling() {
       ddimSteps: state.ddpm.ddimSteps,
       gridSize: state.ddpm.gridSize,
       captureStrip: state.ddpm.captureStrip,
+      executionTarget: state.ddpm.computeTarget,
     });
     state.ddpm.lastRun = runDetail;
     state.ddpm.running = false;
     renderDdpmWorkspace();
     showToast(`Saved DDPM Run '${runDetail.title}' (${runDetail.slots?.length || 0} checkpoints).`);
     await onDdpmRunCreated(runDetail);
+    if (state.ddpm.computeTarget === "remote") {
+      await onWorkerPoolChanged();
+    }
   } catch (err) {
     state.ddpm.running = false;
     state.ddpm.error = err.message;
@@ -514,6 +632,21 @@ export function bindDdpmEvents() {
     btn.addEventListener("click", () => {
       state.ddpm.gridSize = btn.dataset.grid || "2x2";
       renderDdpmControls();
+    });
+  });
+
+  document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.target === "remote" ? "remote" : "cpu";
+      if (target === "remote" && !isWorkerConnected()) {
+        showToast("Connect a Remote GPU Worker in Worker Pool to sample DDPM on GPU.");
+        onOpenWorkerModal();
+        return;
+      }
+      state.ddpm.computeTarget = target;
+      state.ddpm.userSelectedTarget = true;
+      reconcileTargetAndSelection();
+      renderDdpmWorkspace();
     });
   });
 

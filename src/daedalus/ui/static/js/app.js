@@ -27,6 +27,7 @@ import {
 import {
   bindDdpmEvents,
   configureDdpmCallbacks,
+  handleDdpmWorkerPoolUpdated,
   loadDdpmCheckpoints,
   renderDdpmWorkspace,
 } from "./ddpm.js";
@@ -265,6 +266,8 @@ async function init() {
       setActiveView("gallery", { preserveInspector: true });
       await openRunInspector(runId, origin);
     },
+    openWorkerModal,
+    workerPoolChanged: refreshWorkerPool,
   });
 
   configureGalleryCallbacks({
@@ -294,6 +297,7 @@ async function init() {
     poolUpdated: () => {
       handleCompareWorkerPoolUpdated();
       handleBenchmarkWorkerPoolUpdated();
+      handleDdpmWorkerPoolUpdated();
     },
   });
 

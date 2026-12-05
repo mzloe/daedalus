@@ -1,0 +1,16 @@
+# Stage 1 from-scratch DDPM full Colab T4 configuration (1-channel 32x32 Fashion-MNIST).
+name: ddpm-fashion-mnist-full-cosine
+dataset: fashion_mnist
+in_channels: 1
+image_size: 32
+noise_schedule: cosine
+timesteps: 1000
+ddim_steps: 50
+epochs: 30
+batch_size: 128
+learning_rate: 0.0002
+milestone_epochs: [5, 10, 20, 30]
+base_channels: 64
+max_batches_per_epoch: null
+seed: 42
+output_dir: checkpoints/ddpm_fashion_full

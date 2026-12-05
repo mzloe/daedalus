@@ -250,7 +250,7 @@ def test_worker_supports_authenticated_extension_router_for_ticket_8() -> None:
     assert client.post("/v1/score").status_code == 401
     auth = {"Authorization": f"Bearer {token}"}
     health = client.get("/health", headers=auth).json()
-    assert health["capabilities"] == ["generate", "score"]
+    assert health["capabilities"] == ["generate", "score", "ddpm"]
 
     scored = client.post("/v1/score", headers=auth)
     assert scored.status_code == 200

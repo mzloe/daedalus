@@ -68,6 +68,7 @@ export async function runDdpmComparison({
   ddimSteps = 50,
   gridSize = "2x2",
   captureStrip = true,
+  executionTarget = "auto",
 }) {
   const res = await fetch("/api/ddpm/compare", {
     method: "POST",
@@ -81,6 +82,7 @@ export async function runDdpmComparison({
       ddim_steps: ddimSteps,
       grid_size: gridSize,
       capture_strip: captureStrip,
+      execution_target: executionTarget,
     }),
   });
   const payload = await res.json().catch(() => ({}));

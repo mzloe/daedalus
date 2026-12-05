@@ -24,6 +24,11 @@ from daedalus.ddpm.records import (
     TrainingEpochSummary,
     TrainingSummary,
 )
+from daedalus.ddpm.remote import (
+    DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
+    compare_remote_checkpoints_and_save_run,
+    sample_checkpoint_remote,
+)
 from daedalus.ddpm.sampler import (
     compare_checkpoints_and_save_run,
     parse_grid_spec,
@@ -41,11 +46,25 @@ from daedalus.ddpm.schedule import (
 )
 from daedalus.ddpm.trainer import resolve_device, train_ddpm, train_ddpm_step
 from daedalus.ddpm.unet import DdpmUNet, count_parameters
+from daedalus.ddpm.worker_routes import (
+    DdpmWorkerSampleRequest,
+    DdpmWorkerSampleResult,
+    create_ddpm_worker_router,
+    parse_ddpm_sample_request,
+    parse_ddpm_sample_result,
+    resolve_worker_checkpoint_path,
+    sample_checkpoint_mock,
+    serialize_ddpm_sample_request,
+    serialize_ddpm_sample_result,
+)
 
 __all__ = [
+    "DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS",
     "DdimSampleResult",
     "DdpmError",
     "DdpmUNet",
+    "DdpmWorkerSampleRequest",
+    "DdpmWorkerSampleResult",
     "DiscoveredCheckpoint",
     "ImageFolderDataset",
     "NoiseSchedule",
@@ -57,21 +76,30 @@ __all__ = [
     "build_noise_schedule",
     "checkpoint_filename",
     "compare_checkpoints_and_save_run",
+    "compare_remote_checkpoints_and_save_run",
     "count_parameters",
+    "create_ddpm_worker_router",
     "ddim_reverse_step",
     "discover_checkpoints",
     "inspect_scratch_checkpoint",
     "load_ddpm_dataset",
     "load_scratch_checkpoint",
     "make_synthetic_dataset",
+    "parse_ddpm_sample_request",
+    "parse_ddpm_sample_result",
     "parse_grid_spec",
     "q_sample",
     "render_denoising_strip",
     "resolve_device",
+    "resolve_worker_checkpoint_path",
     "sample_checkpoint",
+    "sample_checkpoint_mock",
+    "sample_checkpoint_remote",
     "sample_ddim",
     "save_scratch_checkpoint",
     "select_strip_step_indices",
+    "serialize_ddpm_sample_request",
+    "serialize_ddpm_sample_result",
     "tensor_to_pil_grid",
     "train_ddpm",
     "train_ddpm_step",
