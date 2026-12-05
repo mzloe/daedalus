@@ -6,8 +6,9 @@
 - Authenticated remote Worker CLIP scoring endpoint (`POST /v1/score`, HTTP `401` on missing/invalid bearer token, no SSE per ADR-0003) and local `--mock` / lazy OpenCLIP scorers.
 - CLI execution (`daedalus benchmark --config ... --mock [--slot <label-or-index>]`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
 - Live streaming NDJSON Benchmark execution in Studio UI (`POST /api/benchmark/run`) with progress strip (`#benchmark-progress`).
-- 100% offline interactive Plotly Alignment-vs-Style trade-off scatter plot (`#benchmark-plotly-chart`, bundled `/api/vendor/plotly.min.js`, error bars `±1 std`).
+- 100% offline interactive Plotly grouped bar chart (`#benchmark-plotly-chart`, bundled `/api/vendor/plotly.min.js`, `±1 std` whiskers) comparing Prompt Accuracy (CLIP Text) vs. Style Match (CLIP Style) per Slot, with a `Bars | Trade-off` view toggle (`#benchmark-chart-mode`).
 - Ranked Slot Summary table (`#benchmark-ranking-table`), Per-Prompt Breakdown table (`#benchmark-per-prompt-table`) with Lightbox thumbnails, `scores.csv` / `scores.json` export links, and automatic persistence into Runs Gallery.
+- Full Saved Benchmark Run Inspector in Runs Gallery (`#run-slot-grid.is-benchmark-matrix`, `#run-benchmark-bars`, `#run-benchmark-detail-table`) displaying all `prompts × slots` generated images grouped by prompt alongside the summary bar cards and clickable per-prompt Lightbox thumbnails.
 
 ## How to get to it (user POV)
 

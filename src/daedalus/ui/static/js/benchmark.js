@@ -26,6 +26,7 @@ let onBenchmarkSaved = async () => {};
 let onOpenWorkerModal = () => {};
 let onInspectRun = async () => {};
 let onWorkerPoolChanged = async () => {};
+let chartViewMode = "bars";
 
 export function configureBenchmarkCallbacks({
   benchmarkSaved,
@@ -482,29 +483,49 @@ function renderOverview() {
   });
 }
 
-async function renderPlotlyChart() {
-  const chartEl = document.getElementById("benchmark-plotly-chart");
-  const badgesEl = document.getElementById("benchmark-chart-badges");
-  const subtitleEl = document.getElementById("benchmark-chart-subtitle");
-  if (!chartEl) return;
+export async function renderBenchmarkScatterChart(
+  chartEl,
+  aggregates,
+  cells,
+  { subtitleEl = null, titleEl = null, mode = "bars" } = {}
+) {
+  if (!chartEl || !Array.isArray(aggregates) || !aggregates.length) return;
 
-  const b = state.benchmark;
-  const aggregates = b.aggregates || [];
-  if (!aggregates.length) return;
+  const normalizedAggs = aggregates.map((agg, idx) => {
+    const slotIndex = agg.slot_index ?? idx;
+    const rank = agg.rank ?? idx + 1;
+    const composite =
+      agg.composite_score ??
+      (agg.mean_clip_style != null
+        ? 0.5 * (Number(agg.mean_clip_text) + Number(agg.mean_clip_style))
+        : Number(agg.mean_clip_text));
+    return {
+      ...agg,
+      slot_index: slotIndex,
+      rank,
+      composite_score: composite,
+    };
+  });
+  const safeCells = Array.isArray(cells) ? cells : [];
+  const hasStyle = normalizedAggs.some((a) => a.mean_clip_style != null);
+  const useScatter = mode === "scatter" && hasStyle;
 
-  const hasStyle = aggregates.some((a) => a.mean_clip_style != null);
-  const sampleN = aggregates[0]?.sample_count ?? 0;
-
-  if (badgesEl) {
-    badgesEl.innerHTML = `
-      <span class="param-chip">n = <strong>${sampleN}</strong> prompts/slot</span>
-      <span class="param-chip">Scorer <strong>${escapeHtml(b.scorerModel || "CLIP")}</strong></span>
-    `;
+  if (titleEl) {
+    titleEl.textContent = useScatter
+      ? "Prompt vs. Style Trade-off"
+      : "Prompt Accuracy vs. Style Match";
   }
   if (subtitleEl) {
-    subtitleEl.textContent = hasStyle
-      ? "CLIP Text-Image Alignment (X) vs. Style Centroid Similarity (Y) · Error bars show ±1 std"
-      : "CLIP Text-Image Alignment across Slots · Error bars show ±1 std";
+    if (useScatter) {
+      subtitleEl.textContent =
+        "Top-right is best · Right = better prompt accuracy (CLIP Text), Up = stronger target style (CLIP Style)";
+    } else if (hasStyle) {
+      subtitleEl.textContent =
+        "Higher is better · Compares Prompt Accuracy (blue) and Style Match (coral) per Slot, ranked #1 to last (±1 std)";
+    } else {
+      subtitleEl.textContent =
+        "Higher is better · Mean CLIP Text-Image alignment per Slot (±1 std)";
+    }
   }
 
   let Plotly;
@@ -515,107 +536,74 @@ async function renderPlotlyChart() {
     return;
   }
 
-  const traces = [];
-  const sortedBySlotIdx = [...aggregates].sort((a, z) => a.slot_index - z.slot_index);
+  const config = {
+    responsive: true,
+    displaylogo: false,
+    modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
+  };
 
-  if (hasStyle) {
-    sortedBySlotIdx.forEach((agg) => {
-      const color = SLOT_COLORS[agg.slot_index % SLOT_COLORS.length];
-      const slotCells = b.cells.filter(
-        (c) => c.slot_index === agg.slot_index && c.clip_style_score != null
-      );
-
-      // Subtle individual per-prompt points for transparent spread visibility
-      if (slotCells.length) {
-        traces.push({
-          type: "scatter",
-          mode: "markers",
-          name: `${agg.slot_label} (prompts)`,
-          legendgroup: String(agg.slot_index),
-          showlegend: false,
-          x: slotCells.map((c) => c.clip_text_score),
-          y: slotCells.map((c) => c.clip_style_score),
-          text: slotCells.map((c) => `${c.slot_label} · ${c.prompt_id}`),
-          hovertemplate:
-            "<b>%{text}</b><br>CLIP Text: %{x:.4f}<br>CLIP Style: %{y:.4f}<extra></extra>",
-          marker: {
-            size: 7,
-            color,
-            opacity: 0.35,
-            line: { width: 1, color: "rgba(255,255,255,0.25)" },
-          },
-        });
-      }
-
-      // Prominent aggregate mean marker with ±1 std horizontal & vertical error bars
-      traces.push({
-        type: "scatter",
-        mode: "markers",
-        name: `#${agg.rank} ${agg.slot_label} (n=${agg.sample_count})`,
-        legendgroup: String(agg.slot_index),
-        x: [agg.mean_clip_text],
-        y: [agg.mean_clip_style],
-        error_x: {
-          type: "data",
-          array: [agg.std_clip_text],
-          visible: agg.std_clip_text > 0,
-          color,
-          thickness: 1.8,
-          width: 5,
-        },
+  if (!useScatter) {
+    // Default crystal-clear Grouped Bar Chart sorted by rank (#1 first)
+    const ranked = [...normalizedAggs].sort((a, z) => a.rank - z.rank);
+    const labels = ranked.map((a) => `#${a.rank} ${a.slot_label}`);
+    const traces = [
+      {
+        type: "bar",
+        name: "Prompt Accuracy (CLIP Text)",
+        x: labels,
+        y: ranked.map((a) => Number(a.mean_clip_text)),
         error_y: {
           type: "data",
-          array: [agg.std_clip_style ?? 0],
-          visible: (agg.std_clip_style ?? 0) > 0,
-          color,
-          thickness: 1.8,
-          width: 5,
+          array: ranked.map((a) => Number(a.std_clip_text || 0)),
+          visible: true,
+          color: "rgba(236,238,244,0.65)",
+          thickness: 1.5,
+          width: 4,
         },
-        customdata: [
-          [
-            agg.slot_label,
-            agg.rank,
-            agg.sample_count,
-            agg.std_clip_text,
-            agg.std_clip_style ?? 0,
-            agg.composite_score,
-          ],
-        ],
+        text: ranked.map((a) => Number(a.mean_clip_text).toFixed(3)),
+        textposition: "outside",
+        textfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#93c5fd" },
+        marker: { color: "#60a5fa", line: { width: 0 } },
         hovertemplate:
-          "<b>#%{customdata[1]} %{customdata[0]}</b> (n=%{customdata[2]})<br>" +
-          "CLIP Text: %{x:.4f} ± %{customdata[3]:.4f}<br>" +
-          "CLIP Style: %{y:.4f} ± %{customdata[4]:.4f}<br>" +
-          "Composite: %{customdata[5]:.4f}<extra></extra>",
-        marker: {
-          size: 14,
-          color,
-          line: { width: 2, color: "#0c0d10" },
-        },
-      });
-    });
+          "<b>%{x}</b><br>Prompt Accuracy (CLIP Text): %{y:.4f} ± %{error_y.array:.4f}<extra></extra>",
+      },
+    ];
 
-    const allX = [
-      ...b.cells.map((c) => c.clip_text_score),
-      ...aggregates.map((a) => a.mean_clip_text - a.std_clip_text),
-      ...aggregates.map((a) => a.mean_clip_text + a.std_clip_text),
-    ];
-    const allY = [
-      ...b.cells.filter((c) => c.clip_style_score != null).map((c) => c.clip_style_score),
-      ...aggregates
-        .filter((a) => a.mean_clip_style != null)
-        .map((a) => a.mean_clip_style - (a.std_clip_style ?? 0)),
-      ...aggregates
-        .filter((a) => a.mean_clip_style != null)
-        .map((a) => a.mean_clip_style + (a.std_clip_style ?? 0)),
-    ];
-    const minX = Math.min(...allX);
-    const maxX = Math.max(...allX);
-    const minY = Math.min(...allY);
-    const maxY = Math.max(...allY);
-    const padX = Math.max(0.025, (maxX - minX) * 0.22);
-    const padY = Math.max(0.035, (maxY - minY) * 0.2);
+    if (hasStyle) {
+      traces.push({
+        type: "bar",
+        name: "Style Match (CLIP Style)",
+        x: labels,
+        y: ranked.map((a) => Number(a.mean_clip_style ?? 0)),
+        error_y: {
+          type: "data",
+          array: ranked.map((a) => Number(a.std_clip_style ?? 0)),
+          visible: true,
+          color: "rgba(236,238,244,0.65)",
+          thickness: 1.5,
+          width: 4,
+        },
+        text: ranked.map((a) =>
+          a.mean_clip_style == null ? "—" : Number(a.mean_clip_style).toFixed(3)
+        ),
+        textposition: "outside",
+        textfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#fca5a5" },
+        marker: { color: "#e27878", line: { width: 0 } },
+        hovertemplate:
+          "<b>%{x}</b><br>Style Match (CLIP Style): %{y:.4f} ± %{error_y.array:.4f}<extra></extra>",
+      });
+    }
+
+    const maxBar = Math.max(
+      ...ranked.map((a) => Number(a.mean_clip_text) + Number(a.std_clip_text || 0)),
+      ...ranked.map((a) => Number(a.mean_clip_style ?? 0) + Number(a.std_clip_style ?? 0)),
+      0.5
+    );
 
     const layout = {
+      barmode: "group",
+      bargap: 0.28,
+      bargroupgap: 0.12,
       paper_bgcolor: "rgba(0,0,0,0)",
       plot_bgcolor: "#111318",
       font: {
@@ -623,19 +611,16 @@ async function renderPlotlyChart() {
         size: 12,
         color: "#eceef4",
       },
-      margin: { l: 68, r: 28, t: 56, b: 56 },
+      margin: { l: 58, r: 24, t: 54, b: 56 },
       xaxis: {
-        title: { text: "CLIP Text-Image Alignment (cosine)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
-        range: [Math.max(-1, minX - padX), Math.min(1, maxX + padX)],
-        gridcolor: "rgba(255,255,255,0.08)",
-        zerolinecolor: "rgba(255,255,255,0.14)",
-        tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
+        tickfont: { size: 12, color: "#eceef4" },
+        gridcolor: "rgba(255,255,255,0.04)",
       },
       yaxis: {
-        title: { text: "CLIP Style Centroid Similarity (cosine)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
-        range: [Math.max(-1, minY - padY), Math.min(1, maxY + padY)],
+        title: { text: "CLIP Cosine Score (higher = better)", standoff: 10, font: { color: "#a1a8b8", size: 12 } },
+        range: [0, Math.min(1.0, maxBar * 1.2)],
         gridcolor: "rgba(255,255,255,0.08)",
-        zerolinecolor: "rgba(255,255,255,0.14)",
+        zerolinecolor: "rgba(255,255,255,0.16)",
         tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
       },
       legend: {
@@ -644,9 +629,8 @@ async function renderPlotlyChart() {
         y: 1.15,
         xanchor: "left",
         yanchor: "bottom",
-        groupclick: "togglegroup",
         bgcolor: "rgba(0,0,0,0)",
-        font: { size: 11.5, color: "#eceef4" },
+        font: { size: 12, color: "#eceef4" },
       },
       hoverlabel: {
         bgcolor: "#14171e",
@@ -655,47 +639,175 @@ async function renderPlotlyChart() {
       },
     };
 
-    const config = {
-      responsive: true,
-      displaylogo: false,
-      modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
-    };
-
     Plotly.react(chartEl, traces, layout, config);
-  } else {
-    // Text-only fallback bar chart
+    return;
+  }
+
+  // Optional 2D Trade-off Scatter view with direct point labels & clear "Best" corner cue
+  const traces = [];
+  const sortedBySlotIdx = [...normalizedAggs].sort((a, z) => a.slot_index - z.slot_index);
+
+  sortedBySlotIdx.forEach((agg) => {
+    const color = SLOT_COLORS[agg.slot_index % SLOT_COLORS.length];
+    const slotCells = safeCells.filter((c) => {
+      if (c.clip_style_score == null) return false;
+      if (c.slot_index != null) return c.slot_index === agg.slot_index;
+      return c.slot_label === agg.slot_label;
+    });
+
+    if (slotCells.length) {
+      traces.push({
+        type: "scatter",
+        mode: "markers",
+        name: `${agg.slot_label} (prompts)`,
+        legendgroup: String(agg.slot_index),
+        showlegend: false,
+        x: slotCells.map((c) => c.clip_text_score),
+        y: slotCells.map((c) => c.clip_style_score),
+        text: slotCells.map((c) => `${c.slot_label} · ${c.prompt_id}`),
+        hovertemplate:
+          "<b>%{text}</b><br>Prompt Accuracy: %{x:.4f}<br>Style Match: %{y:.4f}<extra></extra>",
+        marker: {
+          size: 6,
+          color,
+          opacity: 0.28,
+          line: { width: 1, color: "rgba(255,255,255,0.2)" },
+        },
+      });
+    }
+
     traces.push({
-      type: "bar",
-      orientation: "h",
-      y: aggregates.map((a) => a.slot_label),
-      x: aggregates.map((a) => a.mean_clip_text),
-      error_x: {
-        type: "data",
-        array: aggregates.map((a) => a.std_clip_text),
-        visible: true,
-        color: "#eceef4",
-      },
+      type: "scatter",
+      mode: "markers+text",
+      name: `#${agg.rank} ${agg.slot_label} (n=${agg.sample_count})`,
+      legendgroup: String(agg.slot_index),
+      x: [agg.mean_clip_text],
+      y: [agg.mean_clip_style],
+      text: [`#${agg.rank} ${agg.slot_label}`],
+      textposition: "top center",
+      textfont: { size: 11, color: "#eceef4" },
+      customdata: [
+        [
+          agg.slot_label,
+          agg.rank,
+          agg.sample_count,
+          agg.std_clip_text,
+          agg.std_clip_style ?? 0,
+          agg.composite_score,
+        ],
+      ],
+      hovertemplate:
+        "<b>#%{customdata[1]} %{customdata[0]}</b> (n=%{customdata[2]})<br>" +
+        "Prompt Accuracy: %{x:.4f} ± %{customdata[3]:.4f}<br>" +
+        "Style Match: %{y:.4f} ± %{customdata[4]:.4f}<br>" +
+        "Composite: %{customdata[5]:.4f}<extra></extra>",
       marker: {
-        color: aggregates.map((a) => SLOT_COLORS[a.slot_index % SLOT_COLORS.length]),
+        size: 14,
+        color,
+        line: { width: 2, color: "#0c0d10" },
       },
     });
-    Plotly.react(
-      chartEl,
-      traces,
+  });
+
+  const allX = [
+    ...safeCells.map((c) => c.clip_text_score),
+    ...normalizedAggs.map((a) => a.mean_clip_text),
+  ];
+  const allY = [
+    ...safeCells.filter((c) => c.clip_style_score != null).map((c) => c.clip_style_score),
+    ...normalizedAggs.filter((a) => a.mean_clip_style != null).map((a) => a.mean_clip_style),
+  ];
+  const minX = Math.min(...allX);
+  const maxX = Math.max(...allX);
+  const minY = Math.min(...allY);
+  const maxY = Math.max(...allY);
+  const padX = Math.max(0.025, (maxX - minX) * 0.25);
+  const padY = Math.max(0.04, (maxY - minY) * 0.25);
+
+  const layout = {
+    paper_bgcolor: "rgba(0,0,0,0)",
+    plot_bgcolor: "#111318",
+    font: {
+      family: "Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
+      size: 12,
+      color: "#eceef4",
+    },
+    margin: { l: 68, r: 28, t: 56, b: 56 },
+    xaxis: {
+      title: { text: "Prompt Accuracy (CLIP Text · right = better)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
+      range: [Math.max(-1, minX - padX), Math.min(1, maxX + padX)],
+      gridcolor: "rgba(255,255,255,0.08)",
+      zerolinecolor: "rgba(255,255,255,0.14)",
+      tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
+    },
+    yaxis: {
+      title: { text: "Style Match (CLIP Style · up = better)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
+      range: [Math.max(-1, minY - padY), Math.min(1, maxY + padY)],
+      gridcolor: "rgba(255,255,255,0.08)",
+      zerolinecolor: "rgba(255,255,255,0.14)",
+      tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
+    },
+    annotations: [
       {
-        paper_bgcolor: "rgba(0,0,0,0)",
-        plot_bgcolor: "#111318",
-        font: { color: "#eceef4", size: 12 },
-        margin: { l: 150, r: 28, t: 24, b: 52 },
-        xaxis: {
-          title: { text: "CLIP Text-Image Alignment (cosine)", font: { color: "#a1a8b8" } },
-          gridcolor: "rgba(255,255,255,0.08)",
-        },
-        yaxis: { automargin: true },
+        xref: "paper",
+        yref: "paper",
+        x: 0.99,
+        y: 0.98,
+        xanchor: "right",
+        yanchor: "top",
+        text: "↗ Best (Accurate + Styled)",
+        showarrow: false,
+        font: { size: 11, color: "#4ade80" },
+        bgcolor: "rgba(17, 19, 24, 0.85)",
+        bordercolor: "rgba(74, 222, 128, 0.3)",
+        borderwidth: 1,
+        borderpad: 4,
       },
-      { responsive: true, displaylogo: false }
-    );
+    ],
+    legend: {
+      orientation: "h",
+      x: 0,
+      y: 1.15,
+      xanchor: "left",
+      yanchor: "bottom",
+      groupclick: "togglegroup",
+      bgcolor: "rgba(0,0,0,0)",
+      font: { size: 11.5, color: "#eceef4" },
+    },
+    hoverlabel: {
+      bgcolor: "#14171e",
+      bordercolor: "rgba(255,255,255,0.16)",
+      font: { color: "#eceef4", size: 12 },
+    },
+  };
+
+  Plotly.react(chartEl, traces, layout, config);
+}
+
+async function renderPlotlyChart() {
+  const chartEl = document.getElementById("benchmark-plotly-chart");
+  const badgesEl = document.getElementById("benchmark-chart-badges");
+  const titleEl = document.getElementById("benchmark-chart-title");
+  const subtitleEl = document.getElementById("benchmark-chart-subtitle");
+  if (!chartEl) return;
+
+  const b = state.benchmark;
+  const aggregates = b.aggregates || [];
+  if (!aggregates.length) return;
+
+  const sampleN = aggregates[0]?.sample_count ?? 0;
+  if (badgesEl) {
+    badgesEl.innerHTML = `
+      <span class="param-chip">n = <strong>${sampleN}</strong> prompts/slot</span>
+      <span class="param-chip">Scorer <strong>${escapeHtml(b.scorerModel || "CLIP")}</strong></span>
+    `;
   }
+
+  await renderBenchmarkScatterChart(chartEl, aggregates, b.cells || [], {
+    subtitleEl,
+    titleEl,
+    mode: chartViewMode,
+  });
 }
 
 function renderRankingTable() {
@@ -1036,6 +1148,20 @@ export function bindBenchmarkEvents() {
     window.dispatchEvent(
       new CustomEvent("daedalus:open-gallery-filter", { detail: { kind: "benchmark" } })
     );
+  });
+
+  document.getElementById("benchmark-chart-mode")?.addEventListener("click", (evt) => {
+    const btn = evt.target.closest("[data-chart-mode]");
+    if (!btn) return;
+    const nextMode = btn.dataset.chartMode === "scatter" ? "scatter" : "bars";
+    if (nextMode === chartViewMode) return;
+    chartViewMode = nextMode;
+    document.querySelectorAll("#benchmark-chart-mode [data-chart-mode]").forEach((el) => {
+      const active = el.dataset.chartMode === chartViewMode;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-pressed", String(active));
+    });
+    renderPlotlyChart();
   });
 
   window.addEventListener("resize", () => {
