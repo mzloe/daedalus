@@ -236,6 +236,8 @@ function renderProgressStrip() {
       const currentPrompt = Math.floor(nextIdx / totalSlots) + 1;
       const currentSlot = (nextIdx % totalSlots) + 1;
       statusEl.textContent = `Running · Prompt ${currentPrompt}/${b.totalPrompts} · Slot ${currentSlot}/${b.totalSlots}`;
+    } else if (b.savedRun && b.partial) {
+      statusEl.textContent = `Partial · ${done}/${total} cells · Saved Run ${b.savedRun.run_id}`;
     } else if (b.savedRun) {
       statusEl.textContent = `Completed · ${b.totalPrompts} prompts × ${b.totalSlots} slots · Saved Run ${b.savedRun.run_id}`;
     } else {
@@ -786,6 +788,7 @@ export async function startBenchmarkRun() {
   }
 
   b.running = true;
+  b.partial = false;
   b.error = null;
   b.cells = [];
   b.aggregates = [];
@@ -836,7 +839,9 @@ export async function startBenchmarkRun() {
               renderPlotlyChart();
             }
           } else if (ev.event === "benchmark_saved") {
+            const isPartial = Boolean(ev.partial);
             b.running = false;
+            b.partial = isPartial;
             b.savedRun = ev.run || null;
             b.scorerModel = ev.scorer_model || b.scorerModel;
             if (Array.isArray(ev.aggregates)) {
@@ -850,12 +855,26 @@ export async function startBenchmarkRun() {
               }
             });
             renderBenchmarkWorkspace();
-            showToast(`Saved CLIP Benchmark Run: ${ev.run_id}`);
+            if (!isPartial) {
+              showToast(`Saved CLIP Benchmark Run: ${ev.run_id}`);
+            }
           } else if (ev.event === "error") {
             b.running = false;
-            b.error = ev.detail || "Benchmark execution failed.";
+            const completedCount = ev.completed_cells ?? b.cells.length;
+            const totalCount = ev.total_cells ?? b.totalCells;
+            const savedRunId = ev.saved_run_id || b.savedRun?.run_id;
+            const partialSaved = Boolean(ev.partial_saved || (completedCount > 0 && savedRunId));
+            b.partial = partialSaved;
+            const baseDetail = ev.detail || "Benchmark execution failed.";
+            b.error = partialSaved
+              ? `${baseDetail} · ${completedCount}/${totalCount} completed cells saved to Runs Gallery (${savedRunId}).`
+              : baseDetail;
             renderBenchmarkWorkspace();
-            showToast(b.error);
+            showToast(
+              partialSaved
+                ? `Benchmark interrupted — ${completedCount}/${totalCount} cells saved (${savedRunId}).`
+                : b.error
+            );
           }
         },
       }
@@ -881,6 +900,7 @@ export function bindBenchmarkEvents() {
       state.benchmark.cells = [];
       state.benchmark.aggregates = [];
       state.benchmark.savedRun = null;
+      state.benchmark.partial = false;
       state.benchmark.completedCells = 0;
     }
     renderBenchmarkWorkspace();

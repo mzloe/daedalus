@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import base64
-import io
-import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
-from PIL import Image
 
 from daedalus.evaluation import (
     BenchmarkCellResult,
@@ -21,30 +16,21 @@ from daedalus.evaluation import (
     BenchmarkSlotAggregate,
     ClipScorer,
     EvaluationError,
-    MockClipScorer,
-    OpenClipScorer,
-    RemoteWorkerClipScorer,
     aggregate_benchmark_scores,
     find_missing_suite_centroids,
     load_suite_centroids,
-    probe_openclip_availability,
     resolve_benchmark_slots,
+    resolve_centroid_base_dir,
     run_benchmark_stream,
     save_benchmark_outcome,
 )
 from daedalus.inference import (
     InferenceAdapter,
     InferenceError,
-    MissingGpuRuntimeError,
-    MockAdapter,
-    RemoteWorkerAdapter,
-    SdxlCudaAdapter,
     SlotGenerator,
     WorkerFailoverEvent,
-    WorkerPoolState,
-    probe_cuda_sdxl_availability,
+    utc_now_iso,
 )
-from daedalus.lora.errors import MissingGpuDependenciesError
 from daedalus.registry import (
     BenchmarkConfig,
     ConfigValidationError,
@@ -55,22 +41,18 @@ from daedalus.registry import (
 from daedalus.runs import RunPersistenceError
 from daedalus.ui.presenter import serialize_run_detail, serialize_run_summary
 from daedalus.ui.records import StudioConfig
+from daedalus.ui.routers.common import (
+    GpuBackendCache,
+    image_to_png_data_url,
+    ndjson_line,
+    resolve_benchmark_backends,
+    serialize_failover_event,
+)
 from daedalus.ui.routers.workers import WorkerPoolStore
 
 
-def _image_to_png_data_url(image: Image.Image) -> str:
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
-
-
-def _ndjson_line(payload: Mapping[str, object]) -> str:
-    return json.dumps(payload, separators=(",", ":")) + "\n"
-
-
-def _candidate_configs_dirs(config: StudioConfig) -> tuple[Path, ...]:
-    dirs: list[Path] = []
+def _benchmark_config_dirs(config: StudioConfig) -> tuple[Path, ...]:
+    config_dirs: list[Path] = []
     seen: set[Path] = set()
     for raw in (config.registry_path.parent, Path("configs")):
         if not raw.is_dir():
@@ -78,19 +60,19 @@ def _candidate_configs_dirs(config: StudioConfig) -> tuple[Path, ...]:
         resolved = raw.resolve()
         if resolved not in seen:
             seen.add(resolved)
-            dirs.append(raw)
-    return tuple(dirs)
+            config_dirs.append(raw)
+    return tuple(config_dirs)
 
 
 def discover_benchmark_suites(
     config: StudioConfig,
     registry: Registry,
 ) -> tuple[tuple[str, Path, BenchmarkConfig], ...]:
-    """Discover and validate declarative Benchmark YAML suites from configs directories."""
+    """Discover and validate declarative Benchmark YAML suites from config directories."""
     found: list[tuple[str, Path, BenchmarkConfig]] = []
     seen_ids: set[str] = set()
 
-    for directory in _candidate_configs_dirs(config):
+    for directory in _benchmark_config_dirs(config):
         yaml_paths = sorted(
             p
             for p in directory.iterdir()
@@ -192,97 +174,6 @@ def serialize_aggregates(
     ]
 
 
-def _resolve_centroid_base_dir(config: StudioConfig) -> Path:
-    parent = config.registry_path.resolve().parent
-    if parent.name == "configs" and parent.parent.is_dir():
-        return parent.parent
-    return parent
-
-
-def _resolve_benchmark_backends(
-    config: StudioConfig,
-    registry: Registry,
-    *,
-    override_adapter: InferenceAdapter | SlotGenerator | None,
-    override_scorer: ClipScorer | None,
-    worker_pool: WorkerPoolStore | None,
-    gpu_cache: list[tuple[SdxlCudaAdapter, OpenClipScorer] | None] | None = None,
-    failover_sink: list[WorkerFailoverEvent] | None = None,
-) -> tuple[InferenceAdapter | SlotGenerator | None, ClipScorer | None, str, str | None]:
-    if override_adapter is not None and override_scorer is not None:
-        return override_adapter, override_scorer, config.mode, None
-    if worker_pool is not None and worker_pool.state.entries:
-        remote_adapter: RemoteWorkerAdapter | None = None
-        remote_scorer: RemoteWorkerClipScorer | None = None
-
-        def _sync_pool_state(new_state: WorkerPoolState) -> None:
-            worker_pool.set_state(new_state)
-            if remote_adapter is not None:
-                remote_adapter.set_pool_state(new_state)
-            if remote_scorer is not None:
-                remote_scorer.set_pool_state(new_state)
-
-        initial_state = worker_pool.state
-        remote_adapter = RemoteWorkerAdapter(
-            initial_state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=_sync_pool_state,
-        )
-        remote_scorer = RemoteWorkerClipScorer(
-            initial_state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=_sync_pool_state,
-        )
-        return remote_adapter, remote_scorer, "remote", None
-    if config.mode == "mock":
-        return MockAdapter(), MockClipScorer(), "mock", None
-    if config.mode == "local":
-        return (
-            None,
-            None,
-            "local",
-            (
-                "Live CLIP Benchmarks are unavailable in Local CPU mode with no remote Workers. "
-                "Attach a remote GPU Worker in Worker Pool or launch with 'daedalus ui --mock'."
-            ),
-        )
-    if config.mode == "remote":
-        return (
-            None,
-            None,
-            "remote",
-            (
-                "No remote GPU Worker is connected yet. "
-                "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
-            ),
-        )
-    cuda_ok, cuda_reason = probe_cuda_sdxl_availability()
-    if not cuda_ok:
-        return None, None, "gpu", cuda_reason
-    clip_ok, clip_reason = probe_openclip_availability()
-    if not clip_ok:
-        return None, None, "gpu", clip_reason
-    try:
-        if gpu_cache is not None and gpu_cache[0] is not None:
-            cached_adapter, cached_scorer = gpu_cache[0]
-            return cached_adapter, cached_scorer, "gpu", None
-        primary_base = registry.base_models[0] if registry.base_models else None
-        gpu_adapter = SdxlCudaAdapter(base_model=primary_base)
-        gpu_scorer = OpenClipScorer()
-        if gpu_cache is not None:
-            gpu_cache[0] = (gpu_adapter, gpu_scorer)
-        return gpu_adapter, gpu_scorer, "gpu", None
-    except (
-        MissingGpuRuntimeError,
-        MissingGpuDependenciesError,
-        InferenceError,
-        EvaluationError,
-    ) as exc:
-        return None, None, "gpu", str(exc)
-
-
 def create_benchmark_router(
     config: StudioConfig,
     registry: Registry,
@@ -290,22 +181,25 @@ def create_benchmark_router(
     adapter: InferenceAdapter | SlotGenerator | None = None,
     scorer: ClipScorer | None = None,
     worker_pool: WorkerPoolStore | None = None,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> APIRouter:
     """Create the FastAPI router mounted at `/api/benchmark`."""
     router = APIRouter(tags=["benchmark"])
-    gpu_backend_cache: list[tuple[SdxlCudaAdapter, OpenClipScorer] | None] = [None]
+    backend_cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
 
     @router.get("/suites")
     def api_list_suites() -> dict[str, object]:
         suites = discover_benchmark_suites(config, registry)
+        probe_slots = resolve_benchmark_slots(suites[0][2], registry) if suites else ()
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
-            _resolve_benchmark_backends(
+            resolve_benchmark_backends(
                 config,
                 registry,
+                slots=probe_slots,
                 override_adapter=adapter,
                 override_scorer=scorer,
                 worker_pool=worker_pool,
-                gpu_cache=gpu_backend_cache,
+                gpu_cache=backend_cache,
             )
         )
         return {
@@ -368,15 +262,24 @@ def create_benchmark_router(
                 )
             max_prompts = max_prompts_raw
 
+        suite_id, suite_path, bench_cfg = selected
+        effective_cfg = (
+            replace(bench_cfg, prompts=bench_cfg.prompts[:max_prompts])
+            if max_prompts is not None
+            else bench_cfg
+        )
+        slots = resolve_benchmark_slots(effective_cfg, registry)
+
         failover_events: list[WorkerFailoverEvent] = []
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
-            _resolve_benchmark_backends(
+            resolve_benchmark_backends(
                 config,
                 registry,
+                slots=slots,
                 override_adapter=adapter,
                 override_scorer=scorer,
                 worker_pool=worker_pool,
-                gpu_cache=gpu_backend_cache,
+                gpu_cache=backend_cache,
                 failover_sink=failover_events,
             )
         )
@@ -387,14 +290,7 @@ def create_benchmark_router(
                 or "No inference adapter / CLIP scorer is available for live Benchmark execution.",
             )
 
-        suite_id, suite_path, bench_cfg = selected
-        effective_cfg = (
-            replace(bench_cfg, prompts=bench_cfg.prompts[:max_prompts])
-            if max_prompts is not None
-            else bench_cfg
-        )
-        slots = resolve_benchmark_slots(effective_cfg, registry)
-        centroid_base_dir = _resolve_centroid_base_dir(config)
+        centroid_base_dir = resolve_centroid_base_dir(config.registry_path)
         loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
         missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
         total_prompts = len(effective_cfg.prompts)
@@ -402,7 +298,7 @@ def create_benchmark_router(
         total_cells = total_prompts * total_slots
 
         def _event_stream() -> Iterator[str]:
-            yield _ndjson_line(
+            yield ndjson_line(
                 {
                     "event": "benchmark_started",
                     "suite": serialize_benchmark_suite(suite_id, suite_path, effective_cfg),
@@ -425,26 +321,16 @@ def create_benchmark_router(
                     resolved_scorer,
                     max_prompts=max_prompts,
                     centroids=loaded_centroids,
-                    centroid_base_dir=centroid_base_dir,
                 ):
                     while emitted_failovers < len(failover_events):
                         fo = failover_events[emitted_failovers]
                         emitted_failovers += 1
-                        yield _ndjson_line(
-                            {
-                                "event": "worker_failover",
-                                "from_worker_id": fo.from_worker_id,
-                                "from_worker_label": fo.from_worker_label,
-                                "to_worker_id": fo.to_worker_id,
-                                "to_worker_label": fo.to_worker_label,
-                                "reason": fo.reason,
-                            }
-                        )
+                        yield ndjson_line(serialize_failover_event(fo, include_slot_index=False))
 
                     cell = progress.cell
                     collected.append(cell)
                     partial_aggs = aggregate_benchmark_scores(collected)
-                    yield _ndjson_line(
+                    yield ndjson_line(
                         {
                             "event": "cell_completed",
                             "prompt_index": cell.prompt_index,
@@ -467,7 +353,7 @@ def create_benchmark_router(
                             "total_cells": progress.total_cells,
                             "total_prompts": progress.total_prompts,
                             "total_slots": progress.total_slots,
-                            "image_data_url": _image_to_png_data_url(cell.image),
+                            "image_data_url": image_to_png_data_url(cell.image),
                             "partial_aggregates": serialize_aggregates(partial_aggs),
                         }
                     )
@@ -483,7 +369,7 @@ def create_benchmark_router(
                     aggregates=final_aggs,
                     execution_mode=effective_mode,
                     scorer_model=scorer_model,
-                    created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+                    created_at=utc_now_iso(),
                     missing_centroid_adapters=missing_centroids,
                 )
                 saved_record = save_benchmark_outcome(
@@ -491,10 +377,13 @@ def create_benchmark_router(
                     runs_dir=config.runs_dir,
                     origin="local",
                 )
-                yield _ndjson_line(
+                yield ndjson_line(
                     {
                         "event": "benchmark_saved",
                         "run_id": saved_record.manifest.run_id,
+                        "partial": False,
+                        "completed_cells": len(collected),
+                        "total_cells": total_cells,
                         "scorer_model": scorer_model,
                         "missing_centroid_adapters": list(missing_centroids),
                         "aggregates": serialize_aggregates(final_aggs),
@@ -506,21 +395,61 @@ def create_benchmark_router(
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1
-                    yield _ndjson_line(
-                        {
-                            "event": "worker_failover",
-                            "from_worker_id": fo.from_worker_id,
-                            "from_worker_label": fo.from_worker_label,
-                            "to_worker_id": fo.to_worker_id,
-                            "to_worker_label": fo.to_worker_label,
-                            "reason": fo.reason,
-                        }
-                    )
-                yield _ndjson_line(
+                    yield ndjson_line(serialize_failover_event(fo, include_slot_index=False))
+
+                saved_partial_run_id: str | None = None
+                if collected:
+                    try:
+                        partial_aggs = aggregate_benchmark_scores(collected)
+                        scorer_model = collected[-1].scorer_model or resolved_scorer.model_name
+                        partial_title = f"[Partial] CLIP Benchmark: {effective_cfg.name}"
+                        partial_notes = (
+                            f"Partial Benchmark ({len(collected)}/{total_cells} cells completed): "
+                            f"{exc}"
+                        )
+                        partial_outcome = BenchmarkRunOutcome(
+                            config=effective_cfg,
+                            slots=slots,
+                            cells=tuple(collected),
+                            aggregates=partial_aggs,
+                            execution_mode=effective_mode,
+                            scorer_model=scorer_model,
+                            created_at=utc_now_iso(),
+                            missing_centroid_adapters=missing_centroids,
+                        )
+                        saved_partial = save_benchmark_outcome(
+                            partial_outcome,
+                            runs_dir=config.runs_dir,
+                            title=partial_title,
+                            notes=partial_notes,
+                            origin="local",
+                        )
+                        saved_partial_run_id = saved_partial.manifest.run_id
+                        yield ndjson_line(
+                            {
+                                "event": "benchmark_saved",
+                                "run_id": saved_partial_run_id,
+                                "partial": True,
+                                "completed_cells": len(collected),
+                                "total_cells": total_cells,
+                                "scorer_model": scorer_model,
+                                "missing_centroid_adapters": list(missing_centroids),
+                                "aggregates": serialize_aggregates(partial_aggs),
+                                "run": serialize_run_detail(saved_partial),
+                                "summary": serialize_run_summary(saved_partial),
+                            }
+                        )
+                    except (RunPersistenceError, OSError):
+                        saved_partial_run_id = None
+
+                yield ndjson_line(
                     {
                         "event": "error",
                         "detail": str(exc),
                         "completed_cells": len(collected),
+                        "total_cells": total_cells,
+                        "saved_run_id": saved_partial_run_id,
+                        "partial_saved": saved_partial_run_id is not None,
                     }
                 )
 

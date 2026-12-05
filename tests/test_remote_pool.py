@@ -1,4 +1,4 @@
-"""Seam #4 tests for the multi-Worker failover pool, RemoteColabAdapter, and `/api/workers`."""
+"""Seam #4 tests for the multi-Worker failover pool, RemoteWorkerAdapter, and `/api/workers`."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from daedalus.inference import (
     AdapterWeight,
     ComparisonRequest,
-    RemoteColabAdapter,
+    RemoteWorkerAdapter,
     SlotSpec,
     WorkerEndpoint,
     WorkerFailoverEvent,
@@ -344,7 +344,7 @@ def test_remote_colab_adapter_mid_comparison_failover_preserves_completed_slots(
     )
 
     with httpx.Client(transport=transport) as client:
-        adapter = RemoteColabAdapter(
+        adapter = RemoteWorkerAdapter(
             endpoints,
             timeout_seconds=30.0,
             client=client,
@@ -371,7 +371,7 @@ def test_remote_colab_adapter_mid_comparison_failover_preserves_completed_slots(
     assert adapter.pool_state.active_worker_id == "w2"
 
 
-def test_remote_colab_adapter_raises_diagnostic_error_when_pool_exhausted() -> None:
+def test_remote_worker_adapter_raises_diagnostic_error_when_pool_exhausted() -> None:
     registry = _sample_registry()
     plan = _three_slot_plan(registry)
 
@@ -388,20 +388,20 @@ def test_remote_colab_adapter_raises_diagnostic_error_when_pool_exhausted() -> N
         }
     )
     endpoints = (
-        WorkerEndpoint("w1", "http://w1.local", "tok-1", "Colab Primary"),
-        WorkerEndpoint("w2", "http://w2.local", "tok-2", "Colab Backup"),
+        WorkerEndpoint("w1", "http://w1.local", "tok-1", "Worker Primary"),
+        WorkerEndpoint("w2", "http://w2.local", "tok-2", "Worker Backup"),
     )
 
     with httpx.Client(transport=transport) as client:
-        adapter = RemoteColabAdapter(endpoints, timeout_seconds=30.0, client=client)
+        adapter = RemoteWorkerAdapter(endpoints, timeout_seconds=30.0, client=client)
         with pytest.raises(WorkerPoolExhaustedError) as exc_info:
             list(run_comparison_stream(plan, adapter))
 
     err = exc_info.value
     assert len(err.failures) == 2
     msg = str(err)
-    assert "Colab Primary" in msg
-    assert "Colab Backup" in msg
+    assert "Worker Primary" in msg
+    assert "Worker Backup" in msg
     assert "502" in msg
     assert "Connection" in msg
 
@@ -555,3 +555,127 @@ def test_studio_workers_api_crud_and_remote_compare_failover(tmp_path: Path) -> 
     assert after_del["total_workers"] == 0
     assert after_del["worker_status"]["kind"] == "local_cpu"
     assert after_del["worker_status"]["label"] == "Local CPU"
+
+
+def test_studio_compare_persists_partial_slots_when_worker_pool_exhausted(tmp_path: Path) -> None:
+    """ADR-0003: completed Slots must be persisted on disk & emitted before error on exhaustion."""
+    registry_path = _write_registry_yaml(tmp_path)
+    registry = _sample_registry()
+    runs_dir = tmp_path / "runs"
+    showcase_dir = runs_dir / "showcase"
+
+    app_w1 = create_worker_app(registry=registry, token="tok-1", mock=True, worker_label="W1")
+    client_w1 = TestClient(app_w1)
+    w1_gen_calls = 0
+
+    def _w1_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal w1_gen_calls
+        if req.url.path == "/v1/generate":
+            w1_gen_calls += 1
+            if w1_gen_calls >= 2:
+                raise httpx.ConnectError("Worker 1 disconnected mid-comparison", request=req)
+        res = client_w1.request(
+            req.method,
+            req.url.path,
+            headers=dict(req.headers),
+            content=req.content,
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=req,
+        )
+
+    def _w2_dead_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "mode": "mock"}, request=req)
+        return httpx.Response(503, json={"detail": "Worker 2 overloaded"}, request=req)
+
+    transport = _multi_app_transport(
+        {
+            "http://w1.local": _w1_handler,
+            "http://w2.local": _w2_dead_handler,
+        }
+    )
+    pool_store = WorkerPoolStore(
+        client_factory=lambda timeout: httpx.Client(transport=transport, timeout=timeout)
+    )
+    studio = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=registry_path,
+            runs_dir=runs_dir,
+            showcase_dir=showcase_dir,
+        ),
+        registry=registry,
+        worker_pool=pool_store,
+    )
+    client = TestClient(studio)
+
+    client.post(
+        "/api/workers",
+        json={"url": "http://w1.local", "token": "tok-1", "label": "Worker 1"},
+    )
+    client.post(
+        "/api/workers",
+        json={"url": "http://w2.local", "token": "tok-2", "label": "Worker 2"},
+    )
+
+    payload = {
+        "prompt": "partial progress storm castle",
+        "seed": 77,
+        "steps": 15,
+        "resolution": 768,
+        "blind_mode": True,
+        "slots": [
+            {"base_model_id": "sdxl-base-1.0", "adapters": []},
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+            },
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [{"adapter_id": "lol-splash-sdxl-lora", "strength": 0.8}],
+            },
+        ],
+    }
+
+    resp = client.post("/api/compare/run", json=payload)
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    event_types = [e["event"] for e in events]
+
+    # Slot 0 succeeded, Slot 1 failed over W1 -> W2 and exhausted pool -> run_saved BEFORE error!
+    assert event_types.count("slot_completed") == 1
+    assert "run_saved" in event_types
+    assert "error" in event_types
+    saved_idx = event_types.index("run_saved")
+    error_idx = event_types.index("error")
+    assert saved_idx < error_idx
+
+    saved_ev = events[saved_idx]
+    error_ev = events[error_idx]
+    assert saved_ev["partial"] is True
+    assert saved_ev["completed_slots"] == 1
+    assert saved_ev["total_slots"] == 3
+    assert saved_ev["run"]["title"].startswith("[Partial]")
+    assert len(saved_ev["run"]["slots"]) == 1
+    assert saved_ev["run"]["blind_state"]["display_order"] == [0]
+    assert error_ev["partial_saved"] is True
+    assert error_ev["saved_run_id"] == saved_ev["run_id"]
+    assert error_ev["failed_slot_index"] == 1
+    assert error_ev["completed_slots"] == 1
+
+    # Persisted on disk and visible via /api/runs!
+    persisted = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    assert len(persisted) == 1
+    rec = persisted[0]
+    assert rec.manifest.run_id == saved_ev["run_id"]
+    assert rec.manifest.title.startswith("[Partial]")
+    assert "Partial Comparison (1/3 Slots completed" in rec.manifest.notes
+    assert len(rec.manifest.slots) == 1
+    assert (rec.root_dir / "slots/slot_00.png").is_file()
+
+    runs_api = client.get("/api/runs").json()
+    assert any(r["run_id"] == saved_ev["run_id"] for r in runs_api["runs"])

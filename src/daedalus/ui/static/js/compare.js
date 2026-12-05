@@ -58,9 +58,9 @@ function makeSlotLabel(baseModelId, adapters) {
   return parts.join(" + ");
 }
 
-function getAnonymousLabel(session, displayIdx) {
-  if (session.anonymousLabels && session.anonymousLabels[displayIdx]) {
-    return session.anonymousLabels[displayIdx];
+function getAnonymousLabel(comparison, displayIdx) {
+  if (comparison.anonymousLabels && comparison.anonymousLabels[displayIdx]) {
+    return comparison.anonymousLabels[displayIdx];
   }
   return BLIND_LABELS[displayIdx] || `Model ${displayIdx + 1}`;
 }
@@ -505,7 +505,7 @@ export function resetCompareToHero() {
     activeAbortController = null;
   }
   state.compareRunning = false;
-  state.compareSession = null;
+  state.activeComparison = null;
   state.params.prompt = "";
   setCompareNotice(null);
   setSettingsPopoverOpen(false);
@@ -545,7 +545,7 @@ export function reloadRunIntoCompare(runDetail) {
   const blindEnabled = Boolean(runDetail.blind_state?.enabled);
   state.params.blind_mode = blindEnabled;
 
-  const sessionSlots = (runDetail.slots || []).map((s, idx) => ({
+  const comparisonSlots = (runDetail.slots || []).map((s, idx) => ({
     slot_index: s.slot_index ?? idx,
     label: s.label,
     caption: s.caption,
@@ -559,21 +559,22 @@ export function reloadRunIntoCompare(runDetail) {
   }));
 
   const displayOrder =
-    runDetail.blind_state?.display_order?.length === sessionSlots.length
+    runDetail.blind_state?.display_order?.length === comparisonSlots.length
       ? [...runDetail.blind_state.display_order]
-      : sessionSlots.map((_, i) => i);
+      : comparisonSlots.map((_, i) => i);
 
   const anonymousLabels =
-    runDetail.blind_state?.anonymous_labels?.length === sessionSlots.length
+    runDetail.blind_state?.anonymous_labels?.length === comparisonSlots.length
       ? [...runDetail.blind_state.anonymous_labels]
-      : sessionSlots.map((_, i) => BLIND_LABELS[i] || `Model ${i + 1}`);
+      : comparisonSlots.map((_, i) => BLIND_LABELS[i] || `Model ${i + 1}`);
 
   setCompareNotice(null);
-  state.compareSession = {
+  state.activeComparison = {
     sourceRunId: runDetail.run_id,
     sourceTitle: runDetail.title,
     sourceOrigin: runDetail.origin,
     isReloaded: true,
+    partial: false,
     status: "completed",
     prompt: rp.prompt || runDetail.title,
     params: {
@@ -591,7 +592,7 @@ export function reloadRunIntoCompare(runDetail) {
     tieSelected: false,
     displayOrder,
     anonymousLabels,
-    slots: sessionSlots,
+    slots: comparisonSlots,
   };
 
   renderSlotBar();
@@ -713,12 +714,13 @@ function handleStreamEvent(evt) {
       status: "queued",
     }));
 
-    state.compareSession = {
+    state.activeComparison = {
       sourceRunId: null,
       sourceTitle: plan.title,
       sourceOrigin: "local",
       executionMode: plan.mode || state.mode,
       isReloaded: false,
+      partial: false,
       status: "running",
       prompt: plan.prompt,
       params: {
@@ -747,14 +749,14 @@ function handleStreamEvent(evt) {
     return;
   }
 
-  const session = state.compareSession;
-  if (!session) return;
+  const comparison = state.activeComparison;
+  if (!comparison) return;
 
   if (evt.event === "worker_failover") {
     const noticeMsg =
       `Slot ${(evt.slot_index ?? 0) + 1}: ${evt.from_worker_label} disconnected ` +
       `(${evt.reason}) — automatically failed over to ${evt.to_worker_label}.`;
-    session.failovers = [...(session.failovers || []), evt];
+    comparison.failovers = [...(comparison.failovers || []), evt];
     setCompareNotice({
       kind: "warning",
       title: `Worker Failover → ${evt.to_worker_label}`,
@@ -767,7 +769,7 @@ function handleStreamEvent(evt) {
   }
 
   if (evt.event === "slot_started") {
-    const target = session.slots.find((s) => s.slot_index === evt.slot_index);
+    const target = comparison.slots.find((s) => s.slot_index === evt.slot_index);
     if (target) {
       target.status = "generating";
       renderCompareView();
@@ -776,7 +778,7 @@ function handleStreamEvent(evt) {
   }
 
   if (evt.event === "slot_completed") {
-    const target = session.slots.find((s) => s.slot_index === evt.slot_index);
+    const target = comparison.slots.find((s) => s.slot_index === evt.slot_index);
     if (target) {
       target.status = evt.error ? "error" : "done";
       target.image_url = evt.image_data_url || target.image_url;
@@ -791,15 +793,17 @@ function handleStreamEvent(evt) {
 
   if (evt.event === "run_saved" && evt.run) {
     const run = evt.run;
-    session.sourceRunId = run.run_id;
-    session.sourceTitle = run.title;
-    session.sourceOrigin = run.origin || "local";
-    session.createdAt = run.created_at || session.createdAt;
-    session.status = "completed";
+    const isPartial = Boolean(evt.partial);
+    comparison.sourceRunId = run.run_id;
+    comparison.sourceTitle = run.title;
+    comparison.sourceOrigin = run.origin || "local";
+    comparison.createdAt = run.created_at || comparison.createdAt;
+    comparison.partial = isPartial;
+    comparison.status = isPartial ? "partial" : "completed";
 
-    if (run.slots && run.slots.length === session.slots.length) {
+    if (Array.isArray(run.slots)) {
       run.slots.forEach((persisted) => {
-        const target = session.slots.find((s) => s.slot_index === persisted.slot_index);
+        const target = comparison.slots.find((s) => s.slot_index === persisted.slot_index);
         if (target) {
           target.label = persisted.label;
           target.caption = persisted.caption;
@@ -815,38 +819,78 @@ function handleStreamEvent(evt) {
     renderCompareView();
     onComparisonSaved(run);
 
-    if (session.blindEnabled) {
-      showToast("Blind Comparison ready — pick a preferred pane or click Reveal.");
-    } else {
-      showToast(`Comparison saved (${session.slots.length} Slots) to Runs Gallery.`);
+    if (!isPartial) {
+      if (comparison.blindEnabled) {
+        showToast("Blind Comparison ready — pick a preferred pane or click Reveal.");
+      } else {
+        showToast(`Comparison saved (${comparison.slots.length} Slots) to Runs Gallery.`);
+      }
     }
     return;
   }
 
   if (evt.event === "error") {
-    session.status = "error";
+    const failedIdx = evt.failed_slot_index;
+    comparison.slots.forEach((slot) => {
+      if (slot.status === "done") return;
+      if (
+        (failedIdx != null && slot.slot_index === failedIdx) ||
+        slot.status === "generating"
+      ) {
+        slot.status = "error";
+        slot.error = evt.detail || "Worker failed";
+      } else if (slot.status === "queued") {
+        slot.status = "error";
+        slot.error = "Skipped after interruption";
+      }
+    });
+
+    const completedCount =
+      evt.completed_slots ?? comparison.slots.filter((s) => s.status === "done").length;
+    const totalCount = evt.total_slots ?? comparison.slots.length;
+    const savedRunId = evt.saved_run_id || comparison.sourceRunId;
+    const partialSaved = Boolean(evt.partial_saved || (completedCount > 0 && savedRunId));
+
+    comparison.partial = partialSaved;
+    comparison.status = partialSaved ? "partial" : "error";
+
+    const failedLabel =
+      failedIdx != null ? `Slot ${Number(failedIdx) + 1}` : `Slot ${completedCount + 1}`;
+    const title = partialSaved
+      ? `${failedLabel} failed — ${completedCount}/${totalCount} completed Slot${completedCount === 1 ? "" : "s"} saved`
+      : "Comparison generation interrupted";
+    const baseDetail = evt.detail || "An adapter error occurred while generating Slots.";
+    const detail = partialSaved
+      ? `${baseDetail} · Completed Slot${completedCount === 1 ? "" : "s"} kept visible and saved to Runs Gallery (${savedRunId}).`
+      : baseDetail;
+
     setCompareNotice({
       kind: "error",
-      title: "Comparison generation interrupted",
-      detail: evt.detail || "An adapter error occurred while generating Slots.",
+      title,
+      detail,
       showWorkerAction: state.mode !== "mock",
     });
+    if (partialSaved) {
+      showToast(
+        `${failedLabel} failed — ${completedCount}/${totalCount} completed Slot(s) saved.`
+      );
+    }
     onWorkerPoolChanged();
     renderCompareView();
   }
 }
 
-async function persistBlindUpdate(session, payload, toastMessage) {
-  if (!session.sourceRunId || session.sourceOrigin !== "local") {
+async function persistBlindUpdate(comparison, payload, toastMessage) {
+  if (!comparison.sourceRunId || comparison.sourceOrigin !== "local") {
     if (toastMessage) showToast(toastMessage);
     return;
   }
   try {
-    const updated = await updateComparisonBlind(session.sourceRunId, payload);
+    const updated = await updateComparisonBlind(comparison.sourceRunId, payload);
     if (updated?.blind_state) {
-      session.revealed = Boolean(updated.blind_state.revealed);
-      session.winnerIndex = updated.blind_state.winner_slot_index ?? null;
-      session.winnerLabel = updated.blind_state.winner_anonymous_label ?? null;
+      comparison.revealed = Boolean(updated.blind_state.revealed);
+      comparison.winnerIndex = updated.blind_state.winner_slot_index ?? null;
+      comparison.winnerLabel = updated.blind_state.winner_anonymous_label ?? null;
     }
     renderCompareView();
     onComparisonSaved(updated);
@@ -863,46 +907,48 @@ export function renderCompareView() {
 
   renderCompareNotice();
 
-  const session = state.compareSession;
-  if (!session) {
+  const comparison = state.activeComparison;
+  if (!comparison) {
     section.classList.add("is-hero");
     feed.innerHTML = "";
     return;
   }
 
   section.classList.remove("is-hero");
-  const p = session.params || state.params;
+  const p = comparison.params || state.params;
   const order =
-    session.displayOrder?.length === session.slots.length
-      ? session.displayOrder
-      : session.slots.map((_, i) => i);
+    comparison.displayOrder?.length === comparison.slots.length
+      ? comparison.displayOrder
+      : comparison.slots.map((_, i) => i);
   const orderedSlots = order
-    .map((slotIdx) => session.slots.find((s) => s.slot_index === slotIdx))
+    .map((slotIdx) => comparison.slots.find((s) => s.slot_index === slotIdx))
     .filter(Boolean);
 
-  const isBlindMasked = Boolean(session.blindEnabled && !session.revealed);
-  const isRunning = session.status === "running";
-  const doneCount = session.slots.filter((s) => s.status === "done").length;
+  const isBlindMasked = Boolean(comparison.blindEnabled && !comparison.revealed);
+  const isRunning = comparison.status === "running";
+  const doneCount = comparison.slots.filter((s) => s.status === "done").length;
 
   let metaTag = "";
   if (isRunning) {
-    metaTag = session.blindEnabled
-      ? `Generating Blind Comparison · ${doneCount}/${session.slots.length} Slots`
-      : `Generating Comparison · ${doneCount}/${session.slots.length} Slots`;
-  } else if (session.isReloaded) {
-    metaTag = `Reloaded · ${session.sourceTitle}`;
-  } else if (session.blindEnabled) {
-    metaTag = session.revealed
+    metaTag = comparison.blindEnabled
+      ? `Generating Blind Comparison · ${doneCount}/${comparison.slots.length} Slots`
+      : `Generating Comparison · ${doneCount}/${comparison.slots.length} Slots`;
+  } else if (comparison.status === "partial") {
+    metaTag = `Partial Comparison · ${doneCount}/${comparison.slots.length} Slots · Saved`;
+  } else if (comparison.isReloaded) {
+    metaTag = `Reloaded · ${comparison.sourceTitle}`;
+  } else if (comparison.blindEnabled) {
+    metaTag = comparison.revealed
       ? `Blind Comparison · Revealed · Saved`
       : `Blind Comparison · Labels Hidden`;
   } else {
-    const execMode = (session.executionMode || state.mode || "local").toUpperCase();
+    const execMode = (comparison.executionMode || state.mode || "local").toUpperCase();
     metaTag = `Comparison · ${execMode} · Saved`;
   }
 
   const panesHtml = orderedSlots
     .map((slot, displayIdx) => {
-      const anonLabel = getAnonymousLabel(session, displayIdx);
+      const anonLabel = getAnonymousLabel(comparison, displayIdx);
       const title = isBlindMasked ? anonLabel : slot.label;
 
       let timing = "";
@@ -920,12 +966,12 @@ export function renderCompareView() {
           : slot.base_model_id || "Base Model";
 
       const isWinner =
-        session.blindEnabled &&
-        session.winnerIndex !== null &&
-        session.winnerIndex === slot.slot_index;
+        comparison.blindEnabled &&
+        comparison.winnerIndex !== null &&
+        comparison.winnerIndex === slot.slot_index;
 
       const headerSubRow =
-        session.blindEnabled && session.revealed
+        comparison.blindEnabled && comparison.revealed
           ? `
             <div class="arena-pane-subbadges">
               <span class="pane-anon-tag">${escapeHtml(anonLabel)}</span>
@@ -965,7 +1011,7 @@ export function renderCompareView() {
       }
 
       let footerHtml = "";
-      if (session.blindEnabled && !session.revealed) {
+      if (comparison.blindEnabled && !comparison.revealed) {
         footerHtml = `
           <div class="arena-pane-footer">
             <button
@@ -980,7 +1026,7 @@ export function renderCompareView() {
             </button>
           </div>
         `;
-      } else if (session.blindEnabled && session.revealed) {
+      } else if (comparison.blindEnabled && comparison.revealed) {
         footerHtml = `
           <div class="arena-pane-footer is-revealed">
             <span class="arena-revealed-spec mono" title="${escapeHtml(specSummary)}">${escapeHtml(specSummary)}</span>
@@ -1002,7 +1048,7 @@ export function renderCompareView() {
 
       return `
         <div
-          class="arena-pane ${session.revealed && isWinner ? "is-winner" : ""}"
+          class="arena-pane ${comparison.revealed && isWinner ? "is-winner" : ""}"
           data-display-index="${displayIdx}"
           data-slot-status="${escapeHtml(slot.status || "done")}"
         >
@@ -1023,23 +1069,23 @@ export function renderCompareView() {
   const controlsHtml = `
     <div id="arena-controls-bar" class="arena-controls-bar">
       ${
-        session.blindEnabled
+        comparison.blindEnabled
           ? `
             <button
               id="arena-tie-btn"
-              class="arena-action-pill ${session.tieSelected ? "is-selected" : ""}"
+              class="arena-action-pill ${comparison.tieSelected ? "is-selected" : ""}"
               type="button"
-              ${isRunning || session.revealed ? "disabled" : ""}
+              ${isRunning || comparison.revealed ? "disabled" : ""}
             >
               Tie
             </button>
             <button
               id="arena-reveal-btn"
-              class="arena-action-pill ${session.revealed ? "is-revealed-pill" : "is-primary"}"
+              class="arena-action-pill ${comparison.revealed ? "is-revealed-pill" : "is-primary"}"
               type="button"
-              ${isRunning || session.revealed ? "disabled" : ""}
+              ${isRunning || comparison.revealed ? "disabled" : ""}
             >
-              ${session.revealed ? "✓ Revealed" : "👁 Reveal"}
+              ${comparison.revealed ? "✓ Revealed" : "👁 Reveal"}
             </button>
           `
           : ""
@@ -1053,7 +1099,7 @@ export function renderCompareView() {
     .map((slot, displayIdx) => ({
       slot,
       displayIdx,
-      anonLabel: getAnonymousLabel(session, displayIdx),
+      anonLabel: getAnonymousLabel(comparison, displayIdx),
     }))
     .filter((entry) => Boolean(entry.slot.strip_url));
 
@@ -1093,14 +1139,14 @@ export function renderCompareView() {
     <div class="feed-prompt-row">
       <div
         class="feed-prompt-bubble"
-        data-reloaded-run-id="${escapeHtml(session.sourceRunId || "")}"
+        data-reloaded-run-id="${escapeHtml(comparison.sourceRunId || "")}"
         data-blind-masked="${String(isBlindMasked)}"
       >
         <div class="feed-prompt-meta">
           <span>${escapeHtml(metaTag)}</span>
           <span>Seed ${escapeHtml(p.seed)} · ${escapeHtml(p.steps)} steps · CFG ${escapeHtml(p.guidance_scale)} · ${escapeHtml(p.resolution)}px</span>
         </div>
-        <div class="feed-prompt-text">${escapeHtml(session.prompt)}</div>
+        <div class="feed-prompt-text">${escapeHtml(comparison.prompt)}</div>
       </div>
     </div>
 
@@ -1118,7 +1164,7 @@ export function renderCompareView() {
   const imgIndexMap = new Map();
   orderedSlots.forEach((s, displayIdx) => {
     if (!s.image_url) return;
-    const label = isBlindMasked ? getAnonymousLabel(session, displayIdx) : s.caption || s.label;
+    const label = isBlindMasked ? getAnonymousLabel(comparison, displayIdx) : s.caption || s.label;
     imgIndexMap.set(displayIdx, lightboxItems.push({ url: s.image_url, caption: label }) - 1);
   });
 
@@ -1153,15 +1199,15 @@ export function renderCompareView() {
   // Wire Blind Mode Voting, Tie & Reveal
   feed.querySelectorAll("[data-vote-slot]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      if (session.revealed || session.status === "running") return;
+      if (comparison.revealed || comparison.status === "running") return;
       const slotIndex = Number(btn.dataset.voteSlot);
       const anonLabel = btn.dataset.voteLabel || null;
-      session.winnerIndex = slotIndex;
-      session.winnerLabel = anonLabel;
-      session.tieSelected = false;
+      comparison.winnerIndex = slotIndex;
+      comparison.winnerLabel = anonLabel;
+      comparison.tieSelected = false;
       renderCompareView();
       await persistBlindUpdate(
-        session,
+        comparison,
         { winner_anonymous_label: anonLabel, winner_slot_index: slotIndex },
         `Picked ${anonLabel} (labels stay hidden until Reveal).`
       );
@@ -1169,25 +1215,29 @@ export function renderCompareView() {
   });
 
   feed.querySelector("#arena-tie-btn")?.addEventListener("click", async () => {
-    if (session.revealed || session.status === "running") return;
-    session.winnerIndex = null;
-    session.winnerLabel = null;
-    session.tieSelected = true;
+    if (comparison.revealed || comparison.status === "running") return;
+    comparison.winnerIndex = null;
+    comparison.winnerLabel = null;
+    comparison.tieSelected = true;
     renderCompareView();
-    await persistBlindUpdate(session, { tie: true }, "Marked Blind Comparison as Tie.");
+    await persistBlindUpdate(comparison, { tie: true }, "Marked Blind Comparison as Tie.");
   });
 
   feed.querySelector("#arena-reveal-btn")?.addEventListener("click", async () => {
-    if (session.revealed || session.status === "running") return;
-    session.revealed = true;
+    if (comparison.revealed || comparison.status === "running") return;
+    comparison.revealed = true;
     renderCompareView();
     const payload = { reveal: true };
-    if (session.tieSelected) {
+    if (comparison.tieSelected) {
       payload.tie = true;
-    } else if (session.winnerLabel) {
-      payload.winner_anonymous_label = session.winnerLabel;
+    } else if (comparison.winnerLabel) {
+      payload.winner_anonymous_label = comparison.winnerLabel;
     }
-    await persistBlindUpdate(session, payload, "Revealed true Slot identities & saved to Run manifest.");
+    await persistBlindUpdate(
+      comparison,
+      payload,
+      "Revealed true Slot identities & saved to Run manifest."
+    );
   });
 
   feed.querySelector("#arena-reset-btn")?.addEventListener("click", resetCompareToHero);

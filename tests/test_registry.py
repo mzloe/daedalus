@@ -17,7 +17,9 @@ from daedalus.registry import (
     find_base_model,
     find_scratch_checkpoint,
     find_style_adapter,
+    load_ddpm_config,
     load_registry,
+    parse_ddpm_config,
     parse_registry,
 )
 
@@ -267,3 +269,37 @@ def test_parse_registry_rejects_missing_fields_bad_enums_and_unknown_top_level_k
     assert "scratch_checkpoints[0].in_channels" in paths
     assert "scratch_checkpoints[0].noise_schedule" in paths
     assert "scratch_checkpoints[0].timesteps" in paths
+
+
+def test_ddpm_smoke_and_full_configs_max_batches_per_epoch() -> None:
+    fashion = load_ddpm_config("configs/ddpm_fashion_mnist.yaml")
+    assert fashion.epochs == 3
+    assert fashion.milestone_epochs == (1, 3)
+    assert fashion.base_channels == 16
+    assert fashion.max_batches_per_epoch == 12
+
+    sprites = load_ddpm_config("configs/ddpm_pixel_sprites.yaml")
+    assert sprites.epochs == 50
+    assert sprites.base_channels == 64
+    assert sprites.max_batches_per_epoch is None
+
+    bad_payload = {
+        "name": "bad-max-batches",
+        "dataset": "fashion_mnist",
+        "in_channels": 1,
+        "image_size": 32,
+        "noise_schedule": "cosine",
+        "timesteps": 1000,
+        "ddim_steps": 50,
+        "epochs": 3,
+        "batch_size": 64,
+        "learning_rate": 0.0002,
+        "milestone_epochs": [1, 3],
+        "base_channels": 16,
+        "max_batches_per_epoch": 0,
+        "output_dir": "checkpoints/bad",
+    }
+    with pytest.raises(ConfigValidationError) as exc_info:
+        parse_ddpm_config(bad_payload)
+    assert any(issue.path == "max_batches_per_epoch" for issue in exc_info.value.issues)
+

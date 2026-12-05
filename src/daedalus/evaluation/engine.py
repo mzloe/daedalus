@@ -60,6 +60,14 @@ def _safe_file_slug(raw: str) -> str:
     return cleaned[:48] or "prompt"
 
 
+def resolve_centroid_base_dir(registry_path: Path | str) -> Path:
+    """Resolve the project root directory used for relative Style Adapter centroid paths."""
+    parent = Path(registry_path).resolve().parent
+    if parent.name == "configs" and parent.parent.is_dir():
+        return parent.parent
+    return parent
+
+
 def load_suite_centroids(
     slots: Sequence[ResolvedSlot],
     *,
@@ -176,13 +184,15 @@ def run_benchmark_stream(
         raise EvaluationError(f"Benchmark suite '{config.name}' has no prompts to evaluate.")
 
     slots = resolve_benchmark_slots(config, registry)
-    resolved_centroids: dict[str, tuple[float, ...]] = load_suite_centroids(
-        slots,
-        base_dir=centroid_base_dir,
-    )
     if centroids is not None:
-        for aid, vec in centroids.items():
-            resolved_centroids[aid] = tuple(float(x) for x in vec)
+        resolved_centroids: dict[str, tuple[float, ...]] = {
+            aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
+        }
+    else:
+        resolved_centroids = load_suite_centroids(
+            slots,
+            base_dir=centroid_base_dir,
+        )
 
     # Unique ordered adapter IDs referenced anywhere in the suite
     suite_adapter_ids: list[str] = []
@@ -286,7 +296,6 @@ def run_benchmark(
             scorer,
             max_prompts=max_prompts,
             centroids=resolved_centroids,
-            centroid_base_dir=centroid_base_dir,
         )
     )
     aggregates = aggregate_benchmark_scores(cells)

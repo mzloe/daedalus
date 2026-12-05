@@ -1,8 +1,8 @@
-"""Multi-Worker failover pool, health probing, and RemoteColabAdapter (ADR-0001, ADR-0003).
+"""Multi-Worker failover pool, health probing, and RemoteWorkerAdapter (ADR-0001, ADR-0003).
 
 Sends ONE short discrete HTTP `POST /v1/generate` per Slot (never SSE) with a bounded
 timeout safely below Cloudflare Quick Tunnel's 125-second Error 524 limit. When a Worker
-times out, drops the connection, returns HTTP `5xx`, or fails auth, `RemoteColabAdapter`
+times out, drops the connection, returns HTTP `5xx`, or fails auth, `RemoteWorkerAdapter`
 automatically fails over to the next healthy Worker in the pool while preserving all
 already-completed Slots.
 """
@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import secrets
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -120,7 +121,8 @@ class WorkerPoolExhaustedError(InferenceError):
         super().__init__(message)
 
 
-def _utc_now_iso() -> str:
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp formatted as ISO-8601 with a trailing 'Z'."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
@@ -350,7 +352,8 @@ def should_failover_http_status(status_code: int) -> bool:
     return status_code >= 500 or status_code in {401, 403, 408, 429}
 
 
-def _extract_error_detail(response: httpx.Response) -> str:
+def extract_http_error_detail(response: httpx.Response) -> str:
+    """Extract a concise error detail string from an HTTP error response."""
     try:
         data = response.json()
         if (
@@ -367,6 +370,272 @@ def _extract_error_detail(response: httpx.Response) -> str:
     return f"HTTP {response.status_code}"
 
 
+def coerce_worker_pool_state(
+    pool: WorkerPoolState | Sequence[WorkerEndpoint],
+) -> WorkerPoolState:
+    """Normalize a WorkerPoolState or sequence of WorkerEndpoints into a WorkerPoolState."""
+    if isinstance(pool, WorkerPoolState):
+        return pool
+    entries = tuple(WorkerPoolEntry(endpoint=ep) for ep in pool)
+    active_id = entries[0].endpoint.worker_id if entries else None
+    return WorkerPoolState(entries=entries, active_worker_id=active_id)
+
+
+def validate_worker_timeout(timeout_seconds: float) -> float:
+    """Validate a Worker request timeout stays safely below the 125s tunnel ceiling."""
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, (int, float))
+        or not (0.0 < float(timeout_seconds) <= MAX_WORKER_TIMEOUT_SECONDS)
+    ):
+        raise WorkerValidationError(
+            f"timeout_seconds must be within (0, {MAX_WORKER_TIMEOUT_SECONDS}] "
+            "(safely below Cloudflare Quick Tunnel's 125s Error 524 limit)."
+        )
+    return float(timeout_seconds)
+
+
+@dataclass(frozen=True)
+class WorkerJsonResponse:
+    """Immutable result of a successful authenticated JSON POST to a remote Worker."""
+
+    endpoint: WorkerEndpoint
+    data: Any
+    elapsed_ms: float
+    pool_state: WorkerPoolState
+
+
+def _post_json_to_endpoint(
+    endpoint: WorkerEndpoint,
+    *,
+    path: str,
+    payload: Mapping[str, object],
+    timeout_seconds: float,
+    client: httpx.Client | None = None,
+    client_factory: Callable[[float], httpx.Client] | None = None,
+) -> httpx.Response:
+    headers = {
+        "Authorization": f"Bearer {endpoint.token}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    url = f"{endpoint.url}/{path.lstrip('/')}"
+    if client is not None:
+        return client.post(url, json=payload, headers=headers, timeout=timeout_seconds)
+    if client_factory is not None:
+        with client_factory(timeout_seconds) as custom_client:
+            return custom_client.post(url, json=payload, headers=headers, timeout=timeout_seconds)
+    with httpx.Client(timeout=timeout_seconds) as owned_client:
+        return owned_client.post(url, json=payload, headers=headers, timeout=timeout_seconds)
+
+
+def post_worker_json_with_failover(
+    pool_state: WorkerPoolState,
+    *,
+    path: str,
+    payload: Mapping[str, object],
+    timeout_seconds: float,
+    client: httpx.Client | None = None,
+    client_factory: Callable[[float], httpx.Client] | None = None,
+    on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
+    on_state_change: Callable[[WorkerPoolState], None] | None = None,
+    slot_index: int | None = None,
+    operation_label: str = "Request",
+    non_retriable_error: Callable[[WorkerEndpoint, int, str], Exception] | None = None,
+    exhausted_error: Callable[[Sequence[WorkerFailure]], Exception] = WorkerPoolExhaustedError,
+) -> WorkerJsonResponse:
+    """Send ONE authenticated JSON POST across a Worker pool with automatic failover."""
+    endpoints = order_workers_for_attempt(pool_state)
+    if not endpoints:
+        raise exhausted_error(())
+
+    current_state = pool_state
+    failures: list[WorkerFailure] = []
+
+    def _commit_state(new_state: WorkerPoolState) -> None:
+        nonlocal current_state
+        current_state = new_state
+        if on_state_change is not None:
+            on_state_change(new_state)
+
+    def _record_failure(
+        *,
+        endpoint: WorkerEndpoint,
+        next_endpoint: WorkerEndpoint | None,
+        reason: str,
+        status_code: int | None,
+        elapsed_ms: float,
+    ) -> None:
+        existing = find_worker_entry(current_state, endpoint.worker_id)
+        prev_health = existing.health if existing is not None else None
+        unhealthy = WorkerHealth(
+            healthy=False,
+            status_code=status_code,
+            latency_ms=round(elapsed_ms, 1),
+            mode=prev_health.mode if prev_health is not None else None,
+            version=prev_health.version if prev_health is not None else None,
+            loaded_base_model=prev_health.loaded_base_model if prev_health is not None else None,
+            capabilities=prev_health.capabilities if prev_health is not None else (),
+            worker_label=prev_health.worker_label if prev_health is not None else endpoint.label,
+            error=reason,
+            checked_at=utc_now_iso(),
+        )
+        next_state = update_worker_health(current_state, endpoint.worker_id, unhealthy)
+        if next_endpoint is not None:
+            next_state = activate_worker_in_pool(next_state, next_endpoint.worker_id)
+        _commit_state(next_state)
+
+        if next_endpoint is not None and on_failover is not None:
+            on_failover(
+                WorkerFailoverEvent(
+                    slot_index=slot_index,
+                    from_worker_id=endpoint.worker_id,
+                    from_worker_label=endpoint.label,
+                    to_worker_id=next_endpoint.worker_id,
+                    to_worker_label=next_endpoint.label,
+                    reason=reason,
+                )
+            )
+
+    for idx, endpoint in enumerate(endpoints):
+        started = time.perf_counter()
+        next_endpoint = endpoints[idx + 1] if idx + 1 < len(endpoints) else None
+        try:
+            response = _post_json_to_endpoint(
+                endpoint,
+                path=path,
+                payload=payload,
+                timeout_seconds=timeout_seconds,
+                client=client,
+                client_factory=client_factory,
+            )
+        except httpx.TimeoutException:
+            reason = f"{operation_label} timed out after {timeout_seconds:.1f}s"
+            failures.append(
+                WorkerFailure(
+                    worker_id=endpoint.worker_id,
+                    worker_label=endpoint.label,
+                    url=endpoint.url,
+                    reason=reason,
+                    status_code=None,
+                )
+            )
+            _record_failure(
+                endpoint=endpoint,
+                next_endpoint=next_endpoint,
+                reason=reason,
+                status_code=None,
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            )
+            continue
+        except httpx.RequestError as exc:
+            reason = f"Connection error: {exc}"
+            failures.append(
+                WorkerFailure(
+                    worker_id=endpoint.worker_id,
+                    worker_label=endpoint.label,
+                    url=endpoint.url,
+                    reason=reason,
+                    status_code=None,
+                )
+            )
+            _record_failure(
+                endpoint=endpoint,
+                next_endpoint=next_endpoint,
+                reason=reason,
+                status_code=None,
+                elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            )
+            continue
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+
+        if response.status_code == 200:
+            try:
+                data = response.json()
+            except ValueError as exc:
+                reason = f"Malformed JSON response from {path}: {exc}"
+                failures.append(
+                    WorkerFailure(
+                        worker_id=endpoint.worker_id,
+                        worker_label=endpoint.label,
+                        url=endpoint.url,
+                        reason=reason,
+                        status_code=200,
+                    )
+                )
+                _record_failure(
+                    endpoint=endpoint,
+                    next_endpoint=next_endpoint,
+                    reason=reason,
+                    status_code=200,
+                    elapsed_ms=elapsed_ms,
+                )
+                continue
+
+            raw_worker_label = data.get("worker_label") if isinstance(data, dict) else None
+            resp_worker_label = (
+                raw_worker_label.strip()
+                if isinstance(raw_worker_label, str) and raw_worker_label.strip()
+                else endpoint.label
+            )
+            existing = find_worker_entry(current_state, endpoint.worker_id)
+            prev_health = existing.health if existing is not None else None
+            updated_health = WorkerHealth(
+                healthy=True,
+                status_code=200,
+                latency_ms=elapsed_ms,
+                mode=prev_health.mode if prev_health is not None else None,
+                version=prev_health.version if prev_health is not None else None,
+                loaded_base_model=(
+                    prev_health.loaded_base_model if prev_health is not None else None
+                ),
+                capabilities=prev_health.capabilities if prev_health is not None else (),
+                worker_label=resp_worker_label,
+                error=None,
+                checked_at=utc_now_iso(),
+            )
+            next_state = update_worker_health(current_state, endpoint.worker_id, updated_health)
+            next_state = activate_worker_in_pool(next_state, endpoint.worker_id)
+            _commit_state(next_state)
+            return WorkerJsonResponse(
+                endpoint=endpoint,
+                data=data,
+                elapsed_ms=elapsed_ms,
+                pool_state=current_state,
+            )
+
+        detail = extract_http_error_detail(response)
+        if should_failover_http_status(response.status_code):
+            reason = f"HTTP {response.status_code}: {detail}"
+            failures.append(
+                WorkerFailure(
+                    worker_id=endpoint.worker_id,
+                    worker_label=endpoint.label,
+                    url=endpoint.url,
+                    reason=reason,
+                    status_code=response.status_code,
+                )
+            )
+            _record_failure(
+                endpoint=endpoint,
+                next_endpoint=next_endpoint,
+                reason=reason,
+                status_code=response.status_code,
+                elapsed_ms=elapsed_ms,
+            )
+            continue
+
+        if non_retriable_error is not None:
+            raise non_retriable_error(endpoint, response.status_code, detail)
+        raise InferenceError(
+            f"Worker '{endpoint.label}' rejected {operation_label} "
+            f"(HTTP {response.status_code}): {detail}"
+        )
+
+    raise exhausted_error(failures)
+
+
 def probe_worker_health(
     endpoint: WorkerEndpoint,
     *,
@@ -379,7 +648,7 @@ def probe_worker_health(
         "Accept": "application/json",
     }
     started = time.perf_counter()
-    checked_at = _utc_now_iso()
+    checked_at = utc_now_iso()
 
     def _do_request(http_client: httpx.Client) -> httpx.Response:
         return http_client.get(
@@ -425,7 +694,7 @@ def probe_worker_health(
         )
 
     if response.status_code != 200:
-        detail = _extract_error_detail(response)
+        detail = extract_http_error_detail(response)
         return WorkerHealth(
             healthy=False,
             status_code=response.status_code,
@@ -495,24 +764,8 @@ class RemoteWorkerAdapter:
         on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
         on_state_change: Callable[[WorkerPoolState], None] | None = None,
     ) -> None:
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not (0.0 < float(timeout_seconds) <= MAX_WORKER_TIMEOUT_SECONDS)
-        ):
-            raise WorkerValidationError(
-                f"timeout_seconds must be within (0, {MAX_WORKER_TIMEOUT_SECONDS}] "
-                "(safely below Cloudflare Quick Tunnel's 125s Error 524 limit)."
-            )
-
-        if isinstance(pool, WorkerPoolState):
-            self._pool_state = pool
-        else:
-            entries = tuple(WorkerPoolEntry(endpoint=ep) for ep in pool)
-            active_id = entries[0].endpoint.worker_id if entries else None
-            self._pool_state = WorkerPoolState(entries=entries, active_worker_id=active_id)
-
-        self._timeout_seconds = float(timeout_seconds)
+        self._timeout_seconds = validate_worker_timeout(timeout_seconds)
+        self._pool_state = coerce_worker_pool_state(pool)
         self._client = client
         self._client_factory = client_factory
         self._on_failover = on_failover
@@ -538,225 +791,32 @@ class RemoteWorkerAdapter:
         if self._on_state_change is not None:
             self._on_state_change(new_state)
 
-    def _post_generate(
-        self,
-        endpoint: WorkerEndpoint,
-        payload: dict[str, object],
-    ) -> httpx.Response:
-        headers = {
-            "Authorization": f"Bearer {endpoint.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        url = f"{endpoint.url}/v1/generate"
-        if self._client is not None:
-            return self._client.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_seconds,
-            )
-        if self._client_factory is not None:
-            with self._client_factory(self._timeout_seconds) as custom_client:
-                return custom_client.post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout_seconds,
-                )
-        with httpx.Client(timeout=self._timeout_seconds) as owned_client:
-            return owned_client.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_seconds,
-            )
-
     def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
         """Execute ONE Slot via HTTP POST, failing over automatically on Worker failure."""
-        candidates = order_workers_for_attempt(self._pool_state)
-        if not candidates:
-            raise WorkerPoolExhaustedError(())
-
         payload = serialize_slot_request(request)
-        failures: list[WorkerFailure] = []
-
-        for idx, endpoint in enumerate(candidates):
-            started = time.perf_counter()
-            try:
-                response = self._post_generate(endpoint, payload)
-            except httpx.TimeoutException:
-                reason = f"Request timed out after {self._timeout_seconds:.1f}s"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=None,
-                    )
-                )
-                self._record_worker_failure_and_notify(
-                    endpoint=endpoint,
-                    next_endpoint=candidates[idx + 1] if idx + 1 < len(candidates) else None,
-                    slot_index=request.slot.slot_index,
-                    reason=reason,
-                    status_code=None,
-                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                )
-                continue
-            except httpx.RequestError as exc:
-                reason = f"Connection error: {exc}"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=None,
-                    )
-                )
-                self._record_worker_failure_and_notify(
-                    endpoint=endpoint,
-                    next_endpoint=candidates[idx + 1] if idx + 1 < len(candidates) else None,
-                    slot_index=request.slot.slot_index,
-                    reason=reason,
-                    status_code=None,
-                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                )
-                continue
-
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except ValueError as exc:
-                    reason = f"Malformed JSON response: {exc}"
-                    failures.append(
-                        WorkerFailure(
-                            worker_id=endpoint.worker_id,
-                            worker_label=endpoint.label,
-                            url=endpoint.url,
-                            reason=reason,
-                            status_code=200,
-                        )
-                    )
-                    self._record_worker_failure_and_notify(
-                        endpoint=endpoint,
-                        next_endpoint=candidates[idx + 1] if idx + 1 < len(candidates) else None,
-                        slot_index=request.slot.slot_index,
-                        reason=reason,
-                        status_code=200,
-                        elapsed_ms=elapsed_ms,
-                    )
-                    continue
-
-                result = parse_slot_result_payload(
-                    data,
-                    request.slot,
-                    fallback_worker_label=endpoint.label,
-                )
-                # Keep pool state active & healthy on the Worker that succeeded
-                existing = find_worker_entry(self._pool_state, endpoint.worker_id)
-                prev_health = existing.health if existing is not None else None
-                updated_health = WorkerHealth(
-                    healthy=True,
-                    status_code=200,
-                    latency_ms=elapsed_ms,
-                    mode=prev_health.mode if prev_health is not None else None,
-                    version=prev_health.version if prev_health is not None else None,
-                    loaded_base_model=(
-                        prev_health.loaded_base_model if prev_health is not None else None
-                    ),
-                    capabilities=prev_health.capabilities if prev_health is not None else (),
-                    worker_label=result.worker_label,
-                    error=None,
-                    checked_at=_utc_now_iso(),
-                )
-                next_state = update_worker_health(
-                    self._pool_state,
-                    endpoint.worker_id,
-                    updated_health,
-                )
-                next_state = activate_worker_in_pool(next_state, endpoint.worker_id)
-                self._update_state(next_state)
-                # Label the Slot result with the pool's friendly endpoint label when distinct
-                if endpoint.label and result.worker_label != endpoint.label:
-                    result = replace(result, worker_label=endpoint.label)
-                return result
-
-            detail = _extract_error_detail(response)
-            if should_failover_http_status(response.status_code):
-                reason = f"HTTP {response.status_code}: {detail}"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=response.status_code,
-                    )
-                )
-                self._record_worker_failure_and_notify(
-                    endpoint=endpoint,
-                    next_endpoint=candidates[idx + 1] if idx + 1 < len(candidates) else None,
-                    slot_index=request.slot.slot_index,
-                    reason=reason,
-                    status_code=response.status_code,
-                    elapsed_ms=elapsed_ms,
-                )
-                continue
-
-            # Non-retriable 4xx client validation error (e.g. HTTP 400): fail fast
-            raise InferenceError(
-                f"Worker '{endpoint.label}' rejected Slot {request.slot.slot_index} "
-                f"(HTTP {response.status_code}): {detail}"
-            )
-
-        raise WorkerPoolExhaustedError(failures)
-
-    def _record_worker_failure_and_notify(
-        self,
-        *,
-        endpoint: WorkerEndpoint,
-        next_endpoint: WorkerEndpoint | None,
-        slot_index: int,
-        reason: str,
-        status_code: int | None,
-        elapsed_ms: float,
-    ) -> None:
-        existing = find_worker_entry(self._pool_state, endpoint.worker_id)
-        prev_health = existing.health if existing is not None else None
-        unhealthy = WorkerHealth(
-            healthy=False,
-            status_code=status_code,
-            latency_ms=round(elapsed_ms, 1),
-            mode=prev_health.mode if prev_health is not None else None,
-            version=prev_health.version if prev_health is not None else None,
-            loaded_base_model=prev_health.loaded_base_model if prev_health is not None else None,
-            capabilities=prev_health.capabilities if prev_health is not None else (),
-            worker_label=prev_health.worker_label if prev_health is not None else endpoint.label,
-            error=reason,
-            checked_at=_utc_now_iso(),
+        resp = post_worker_json_with_failover(
+            self._pool_state,
+            path="/v1/generate",
+            payload=payload,
+            timeout_seconds=self._timeout_seconds,
+            client=self._client,
+            client_factory=self._client_factory,
+            on_failover=self._on_failover,
+            on_state_change=self._update_state,
+            slot_index=request.slot.slot_index,
+            operation_label="Request",
+            non_retriable_error=lambda ep, status, detail: InferenceError(
+                f"Worker '{ep.label}' rejected Slot {request.slot.slot_index} "
+                f"(HTTP {status}): {detail}"
+            ),
+            exhausted_error=WorkerPoolExhaustedError,
         )
-        next_state = update_worker_health(self._pool_state, endpoint.worker_id, unhealthy)
-        if next_endpoint is not None:
-            next_state = activate_worker_in_pool(next_state, next_endpoint.worker_id)
-        self._update_state(next_state)
-
-        if next_endpoint is not None and self._on_failover is not None:
-            self._on_failover(
-                WorkerFailoverEvent(
-                    slot_index=slot_index,
-                    from_worker_id=endpoint.worker_id,
-                    from_worker_label=endpoint.label,
-                    to_worker_id=next_endpoint.worker_id,
-                    to_worker_label=next_endpoint.label,
-                    reason=reason,
-                )
-            )
-
-
-# Backwards-compatible alias for earlier code/tests referencing RemoteColabAdapter.
-RemoteColabAdapter = RemoteWorkerAdapter
+        result = parse_slot_result_payload(
+            resp.data,
+            request.slot,
+            fallback_worker_label=resp.endpoint.label,
+        )
+        # Label the Slot result with the pool's friendly endpoint label when distinct
+        if resp.endpoint.label and result.worker_label != resp.endpoint.label:
+            result = replace(result, worker_label=resp.endpoint.label)
+        return result

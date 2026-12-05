@@ -23,7 +23,6 @@ from daedalus.runs import (
     resolve_run_asset,
     validate_run_id,
 )
-from daedalus.ui.ddpm_api import create_ddpm_router
 from daedalus.ui.presenter import (
     build_bootstrap_payload,
     build_health_payload,
@@ -36,6 +35,7 @@ from daedalus.ui.presenter import (
 from daedalus.ui.records import StudioConfig, StudioExtensionSlot
 from daedalus.ui.routers.benchmark import create_benchmark_router
 from daedalus.ui.routers.compare import create_compare_router
+from daedalus.ui.routers.ddpm import create_ddpm_router
 from daedalus.ui.routers.workers import (
     WorkerPoolStore,
     create_workers_router,

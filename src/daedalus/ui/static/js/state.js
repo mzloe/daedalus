@@ -47,7 +47,7 @@ export const state = {
     capture_strip: false,
     blind_mode: false,
   },
-  compareSession: null, // null -> clean hero state; object -> docked arena state
+  activeComparison: null, // null -> clean hero state; object -> docked arena state
   compareRunning: false,
 
   // Runs Gallery state
@@ -98,6 +98,7 @@ export const state = {
     cells: [],
     aggregates: [],
     savedRun: null,
+    partial: false,
     error: null,
   },
 };

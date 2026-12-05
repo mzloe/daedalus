@@ -18,7 +18,7 @@ from daedalus.inference import (
     SdxlAdapterConfig,
     SdxlCudaAdapter,
     SlotGenerationRequest,
-    WorkerServerConfig,
+    WorkerConfig,
     create_worker_app,
     decode_image_base64_png,
     plan_adapter_swap,
@@ -469,9 +469,9 @@ def test_cli_worker_dispatch_and_boundary_errors(
     assert bad_reg == 1
     assert "cannot read file" in err_reg.lower()
 
-    captured_configs: list[WorkerServerConfig] = []
+    captured_configs: list[WorkerConfig] = []
 
-    def _fake_launch(cfg: WorkerServerConfig) -> None:
+    def _fake_launch(cfg: WorkerConfig) -> None:
         captured_configs.append(cfg)
 
     monkeypatch.setattr("daedalus.inference.worker.launch_worker", _fake_launch)

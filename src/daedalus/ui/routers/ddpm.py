@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel as PydanticModel
+from pydantic import Field
 
 from daedalus.ddpm import (
     DdpmError,
@@ -14,12 +15,13 @@ from daedalus.ddpm import (
     compare_checkpoints_and_save_run,
     discover_checkpoints,
 )
+from daedalus.evaluation import resolve_centroid_base_dir
 from daedalus.registry import Registry
 from daedalus.ui.presenter import serialize_run_detail
 from daedalus.ui.records import StudioConfig
 
 
-class DdpmCompareRequest(BaseModel):
+class DdpmCompareRequest(PydanticModel):
     """Boundary payload for comparing 2-4 Scratch Checkpoints from a shared seed."""
 
     checkpoint_ids: list[str] = Field(min_length=2, max_length=4)
@@ -48,17 +50,10 @@ def _serialize_discovered_checkpoint(ckpt: DiscoveredCheckpoint) -> dict[str, ob
     }
 
 
-def _resolve_base_dir(config: StudioConfig) -> Path:
-    reg_parent = config.registry_path.resolve().parent
-    if reg_parent.name == "configs":
-        return reg_parent.parent
-    return reg_parent
-
-
 def create_ddpm_router(config: StudioConfig, registry: Registry) -> APIRouter:
     """Build the `/api/ddpm` router for Stage 1 Scratch Checkpoint discovery and CPU sampling."""
     router = APIRouter(tags=["ddpm"])
-    base_dir = _resolve_base_dir(config)
+    base_dir = resolve_centroid_base_dir(config.registry_path)
 
     def _current_checkpoints() -> tuple[DiscoveredCheckpoint, ...]:
         return discover_checkpoints(

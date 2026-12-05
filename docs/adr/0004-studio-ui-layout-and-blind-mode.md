@@ -1,6 +1,6 @@
 # Full-bleed dark Studio UI shell and Blind Mode comparison
 
-Daedalus's local Studio UI (`daedalus ui`) is a full-bleed dark-obsidian/charcoal single-page web application served directly by FastAPI with clean modular HTML, CSS, and vanilla ES-module JavaScript (zero Node build step, zero Gradio visual chrome). It pairs a collapsible left navigation and Recent Runs sidebar (`252px`, deep obsidian `#0c0d10`) with a slim context-aware top bar (`52px`) and a dominant full-bleed visual canvas (`#17191f`, ~80%+ of desktop viewport), progressive disclosure for generation parameters, a pinned Worker Pool status control, stable element IDs for automated Playwright verification, and Odysseus-style **Blind Mode** comparison.
+Daedalus's local Studio UI (`daedalus ui`) is a full-bleed dark-obsidian/charcoal single-page web application served directly by FastAPI with clean modular HTML, CSS, and vanilla ES-module JavaScript (zero Node build step, zero Gradio visual chrome). It pairs a collapsible left navigation and Recent Runs sidebar (`252px`, deep obsidian `#0c0d10`) with a slim context-aware top bar (`52px`) and a dominant full-bleed visual canvas (`#17191f`, ~80%+ of desktop viewport), progressive disclosure for generation parameters, a pinned Worker Pool status control (`#worker-status-btn`) in the left sidebar footer, stable element IDs for automated Playwright verification, and Odysseus-style **Blind Mode** comparison.
 
 ## Evolution from Gradio
 

@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
-import base64
-import io
-import json
 import math
-from collections.abc import Iterator, Mapping
-from datetime import UTC, datetime
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
-from PIL import Image
 
 from daedalus.inference import (
     ALLOWED_RESOLUTIONS,
@@ -23,22 +19,17 @@ from daedalus.inference import (
     ComparisonValidationError,
     InferenceAdapter,
     InferenceError,
-    MissingGpuRuntimeError,
-    MockAdapter,
-    RemoteWorkerAdapter,
     ResolutionPreset,
-    SdxlCudaAdapter,
     SlotGenerationResult,
     SlotGenerator,
     SlotSpec,
     WorkerFailoverEvent,
     persist_blind_decision,
     plan_comparison,
-    probe_cuda_sdxl_availability,
     run_comparison_stream,
     save_comparison_outcome,
+    utc_now_iso,
 )
-from daedalus.lora.errors import MissingGpuDependenciesError
 from daedalus.registry import Registry
 from daedalus.runs import (
     RunPersistenceError,
@@ -51,14 +42,14 @@ from daedalus.ui.presenter import (
     serialize_run_summary,
 )
 from daedalus.ui.records import StudioConfig
+from daedalus.ui.routers.common import (
+    GpuBackendCache,
+    image_to_png_data_url,
+    ndjson_line,
+    resolve_compare_adapter,
+    serialize_failover_event,
+)
 from daedalus.ui.routers.workers import WorkerPoolStore
-
-
-def _image_to_png_data_url(image: Image.Image) -> str:
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
 
 
 def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
@@ -178,60 +169,6 @@ def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
     )
 
 
-def _resolve_adapter(
-    config: StudioConfig,
-    registry: Registry,
-    override_adapter: InferenceAdapter | SlotGenerator | None,
-    worker_pool: WorkerPoolStore | None,
-    *,
-    gpu_cache: list[SdxlCudaAdapter | None] | None = None,
-    failover_sink: list[WorkerFailoverEvent] | None = None,
-) -> tuple[InferenceAdapter | SlotGenerator | None, str, str | None]:
-    if override_adapter is not None:
-        return override_adapter, config.mode, None
-    if worker_pool is not None and worker_pool.state.entries:
-        remote = RemoteWorkerAdapter(
-            worker_pool.state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=worker_pool.set_state,
-        )
-        return remote, "remote", None
-    if config.mode == "mock":
-        return MockAdapter(), "mock", None
-    if config.mode == "local":
-        return (
-            None,
-            "local",
-            (
-                "Live SDXL Comparisons are unavailable in Local CPU mode. "
-                "Attach a remote GPU Worker in Worker Pool or launch with 'daedalus ui --mock'."
-            ),
-        )
-    if config.mode == "remote":
-        return (
-            None,
-            "remote",
-            (
-                "No remote GPU Worker is connected yet. "
-                "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
-            ),
-        )
-    available, reason = probe_cuda_sdxl_availability()
-    if not available:
-        return None, "gpu", reason
-    try:
-        if gpu_cache is not None and gpu_cache[0] is not None:
-            return gpu_cache[0], "gpu", None
-        primary_base = registry.base_models[0] if registry.base_models else None
-        gpu_adapter = SdxlCudaAdapter(base_model=primary_base)
-        if gpu_cache is not None:
-            gpu_cache[0] = gpu_adapter
-        return gpu_adapter, "gpu", None
-    except (MissingGpuRuntimeError, MissingGpuDependenciesError, InferenceError) as exc:
-        return None, "gpu", str(exc)
-
-
 def _serialize_plan(
     plan: ComparisonPlan,
     *,
@@ -273,8 +210,34 @@ def _serialize_plan(
     }
 
 
-def _ndjson_line(payload: Mapping[str, object]) -> str:
-    return json.dumps(payload, separators=(",", ":")) + "\n"
+def _build_partial_comparison_plan(
+    plan: ComparisonPlan,
+    completed: Sequence[SlotGenerationResult],
+) -> ComparisonPlan:
+    """Create a partial ComparisonPlan restricted to completed Slots for ADR-0003 persistence."""
+    partial_title = (
+        plan.title if plan.title.startswith("[Partial]") else f"[Partial] {plan.title}"
+    )
+    completed_indices = {r.slot.slot_index for r in completed}
+    partial_blind = plan.blind
+    if plan.blind.enabled:
+        filtered_order = tuple(i for i in plan.blind.display_order if i in completed_indices)
+        filtered_labels = tuple(
+            lbl
+            for i, lbl in zip(plan.blind.display_order, plan.blind.anonymous_labels, strict=False)
+            if i in completed_indices
+        )
+        partial_blind = replace(
+            plan.blind,
+            display_order=filtered_order,
+            anonymous_labels=filtered_labels,
+        )
+    return replace(
+        plan,
+        title=partial_title,
+        slots=tuple(r.slot for r in completed),
+        blind=partial_blind,
+    )
 
 
 def create_compare_router(
@@ -283,10 +246,11 @@ def create_compare_router(
     *,
     adapter: InferenceAdapter | SlotGenerator | None = None,
     worker_pool: WorkerPoolStore | None = None,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> APIRouter:
     """Create the FastAPI router mounted at `/api/compare`."""
     router = APIRouter(tags=["compare"])
-    gpu_adapter_cache: list[SdxlCudaAdapter | None] = [None]
+    backend_cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
 
     @router.post("/plan")
     def api_compare_plan(
@@ -298,12 +262,13 @@ def create_compare_router(
         except ComparisonValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
+        resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
             config,
             registry,
-            adapter,
-            worker_pool,
-            gpu_cache=gpu_adapter_cache,
+            slots=plan.slots,
+            override_adapter=adapter,
+            worker_pool=worker_pool,
+            gpu_cache=backend_cache,
         )
         return _serialize_plan(
             plan,
@@ -323,12 +288,13 @@ def create_compare_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         failover_events: list[WorkerFailoverEvent] = []
-        resolved_adapter, effective_mode, unavailable_reason = _resolve_adapter(
+        resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
             config,
             registry,
-            adapter,
-            worker_pool,
-            gpu_cache=gpu_adapter_cache,
+            slots=plan.slots,
+            override_adapter=adapter,
+            worker_pool=worker_pool,
+            gpu_cache=backend_cache,
             failover_sink=failover_events,
         )
         if resolved_adapter is None:
@@ -341,7 +307,7 @@ def create_compare_router(
         total_slots = len(plan.slots)
 
         def _event_stream() -> Iterator[str]:
-            yield _ndjson_line(
+            yield ndjson_line(
                 {
                     "event": "plan",
                     "plan": _serialize_plan(
@@ -356,9 +322,11 @@ def create_compare_router(
             collected: list[SlotGenerationResult] = []
             stream = run_comparison_stream(plan, resolved_adapter)
             emitted_failovers = 0
+            current_slot_index: int | None = None
             try:
                 for slot in plan.slots:
-                    yield _ndjson_line(
+                    current_slot_index = slot.slot_index
+                    yield ndjson_line(
                         {
                             "event": "slot_started",
                             "slot_index": slot.slot_index,
@@ -369,28 +337,18 @@ def create_compare_router(
                     while emitted_failovers < len(failover_events):
                         fo = failover_events[emitted_failovers]
                         emitted_failovers += 1
-                        yield _ndjson_line(
-                            {
-                                "event": "worker_failover",
-                                "slot_index": fo.slot_index,
-                                "from_worker_id": fo.from_worker_id,
-                                "from_worker_label": fo.from_worker_label,
-                                "to_worker_id": fo.to_worker_id,
-                                "to_worker_label": fo.to_worker_label,
-                                "reason": fo.reason,
-                            }
-                        )
+                        yield ndjson_line(serialize_failover_event(fo, include_slot_index=True))
                     collected.append(result)
-                    yield _ndjson_line(
+                    yield ndjson_line(
                         {
                             "event": "slot_completed",
                             "slot_index": result.slot.slot_index,
                             "total_slots": total_slots,
                             "elapsed_seconds": result.elapsed_seconds,
                             "worker_label": result.worker_label,
-                            "image_data_url": _image_to_png_data_url(result.image),
+                            "image_data_url": image_to_png_data_url(result.image),
                             "strip_data_url": (
-                                _image_to_png_data_url(result.strip_image)
+                                image_to_png_data_url(result.strip_image)
                                 if result.strip_image is not None
                                 else None
                             ),
@@ -398,22 +356,24 @@ def create_compare_router(
                         }
                     )
 
-                created_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                 outcome = ComparisonOutcome(
                     plan=plan,
                     results=tuple(collected),
                     execution_mode=effective_mode,
-                    created_at=created_at,
+                    created_at=utc_now_iso(),
                 )
                 saved_record = save_comparison_outcome(
                     outcome,
                     runs_dir=config.runs_dir,
                     origin="local",
                 )
-                yield _ndjson_line(
+                yield ndjson_line(
                     {
                         "event": "run_saved",
                         "run_id": saved_record.manifest.run_id,
+                        "partial": False,
+                        "completed_slots": len(collected),
+                        "total_slots": total_slots,
                         "run": serialize_run_detail(saved_record),
                         "summary": serialize_run_summary(saved_record),
                     }
@@ -422,22 +382,57 @@ def create_compare_router(
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1
-                    yield _ndjson_line(
-                        {
-                            "event": "worker_failover",
-                            "slot_index": fo.slot_index,
-                            "from_worker_id": fo.from_worker_id,
-                            "from_worker_label": fo.from_worker_label,
-                            "to_worker_id": fo.to_worker_id,
-                            "to_worker_label": fo.to_worker_label,
-                            "reason": fo.reason,
-                        }
-                    )
-                yield _ndjson_line(
+                    yield ndjson_line(serialize_failover_event(fo, include_slot_index=True))
+
+                saved_partial_run_id: str | None = None
+                if collected:
+                    try:
+                        partial_plan = _build_partial_comparison_plan(plan, collected)
+                        slot_desc = (
+                            f"Slot {current_slot_index + 1}"
+                            if current_slot_index is not None
+                            else "a later Slot"
+                        )
+                        partial_notes = (
+                            f"Partial Comparison ({len(collected)}/{total_slots} Slots completed; "
+                            f"{slot_desc} failed): {exc}"
+                        )
+                        partial_outcome = ComparisonOutcome(
+                            plan=partial_plan,
+                            results=tuple(collected),
+                            execution_mode=effective_mode,
+                            created_at=utc_now_iso(),
+                        )
+                        saved_partial = save_comparison_outcome(
+                            partial_outcome,
+                            runs_dir=config.runs_dir,
+                            notes=partial_notes,
+                            origin="local",
+                        )
+                        saved_partial_run_id = saved_partial.manifest.run_id
+                        yield ndjson_line(
+                            {
+                                "event": "run_saved",
+                                "run_id": saved_partial_run_id,
+                                "partial": True,
+                                "completed_slots": len(collected),
+                                "total_slots": total_slots,
+                                "run": serialize_run_detail(saved_partial),
+                                "summary": serialize_run_summary(saved_partial),
+                            }
+                        )
+                    except (RunPersistenceError, OSError):
+                        saved_partial_run_id = None
+
+                yield ndjson_line(
                     {
                         "event": "error",
                         "detail": str(exc),
                         "completed_slots": len(collected),
+                        "total_slots": total_slots,
+                        "failed_slot_index": current_slot_index,
+                        "saved_run_id": saved_partial_run_id,
+                        "partial_saved": saved_partial_run_id is not None,
                     }
                 )
 

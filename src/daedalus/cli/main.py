@@ -156,11 +156,11 @@ def _handle_worker(args: argparse.Namespace) -> int:
         print(f"Invalid --port {args.port}: must be between 1 and 65535.", file=sys.stderr)
         return 1
 
-    from daedalus.inference.worker import WorkerServerConfig, generate_worker_token, launch_worker
+    from daedalus.inference.worker import WorkerConfig, generate_worker_token, launch_worker
 
     raw_token = args.token.strip() if isinstance(args.token, str) else ""
     token = raw_token or generate_worker_token()
-    config = WorkerServerConfig(
+    config = WorkerConfig(
         registry_path=Path(args.registry),
         host=str(args.host),
         port=int(args.port),
@@ -386,100 +386,64 @@ def _handle_lora_centroid(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_centroid_base_dir(registry_path: Path) -> Path:
-    parent = registry_path.resolve().parent
-    if parent.name == "configs" and parent.parent.is_dir():
-        return parent.parent
-    return parent
-
-
-def _handle_benchmark(args: argparse.Namespace) -> int:
+def _setup_benchmark_backends(
+    args: argparse.Namespace,
+    registry: Registry,
+    slots: Sequence[object],
+) -> tuple[object, object, str]:
+    """Resolve CLI Benchmark (adapter, scorer, mode) without hardcoding `base_models[0]`."""
     from daedalus.evaluation import (
-        BenchmarkRunOutcome,
         ClipScorer,
-        EvaluationError,
         MockClipScorer,
         OpenClipScorer,
         RemoteWorkerClipScorer,
-        aggregate_benchmark_scores,
-        find_missing_suite_centroids,
-        format_benchmark_ranking_table,
-        load_suite_centroids,
-        resolve_benchmark_slots,
-        run_benchmark_stream,
-        save_benchmark_outcome,
     )
     from daedalus.inference import (
         InferenceAdapter,
         InferenceError,
         MockAdapter,
         RemoteWorkerAdapter,
+        ResolvedSlot,
         SdxlCudaAdapter,
+        SlotGenerationRequest,
+        SlotGenerationResult,
+        SlotGenerator,
         WorkerPoolEntry,
         WorkerPoolState,
-        WorkerValidationError,
         validate_worker_endpoint,
     )
-    from daedalus.runs import RunPersistenceError
-
-    if args.max_prompts is not None and args.max_prompts < 1:
-        print(f"Invalid --max-prompts {args.max_prompts}: must be >= 1.", file=sys.stderr)
-        return 1
-
-    try:
-        registry = load_registry(args.registry)
-        bench_cfg = load_benchmark_config(args.config)
-        validate_benchmark_against_registry(bench_cfg, registry, source=args.config)
-    except ConfigValidationError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
 
     mode: str = "mock" if args.mock else str(args.mode)
-    adapter: InferenceAdapter
+    adapter: InferenceAdapter | SlotGenerator
     scorer: ClipScorer
 
     if mode == "mock":
-        adapter = MockAdapter()
-        scorer = MockClipScorer()
-    elif mode == "remote":
+        return MockAdapter(), MockClipScorer(), "mock"
+
+    if mode == "remote":
         urls: list[str] = list(args.worker_url or [])
         tokens: list[str] = list(args.worker_token or [])
         if not urls:
-            print(
+            raise ValueError(
                 "Remote benchmark mode requires at least one --worker-url and --worker-token "
-                "(or pass --mock for deterministic local execution).",
-                file=sys.stderr,
+                "(or pass --mock for deterministic local execution)."
             )
-            return 1
         if not tokens:
-            print(
-                "Remote benchmark mode requires --worker-token matching each --worker-url.",
-                file=sys.stderr,
+            raise ValueError(
+                "Remote benchmark mode requires --worker-token matching each --worker-url."
             )
-            return 1
         if len(tokens) == 1 and len(urls) > 1:
             tokens = tokens * len(urls)
         elif len(tokens) != len(urls):
-            print(
+            raise ValueError(
                 f"Mismatch between --worker-url count ({len(urls)}) and "
-                f"--worker-token count ({len(tokens)}).",
-                file=sys.stderr,
+                f"--worker-token count ({len(tokens)})."
             )
-            return 1
 
-        try:
-            endpoints = [
-                validate_worker_endpoint(
-                    url,
-                    tok,
-                    label=f"worker-{idx + 1}",
-                )
-                for idx, (url, tok) in enumerate(zip(urls, tokens, strict=True))
-            ]
-        except WorkerValidationError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-
+        endpoints = [
+            validate_worker_endpoint(url, tok, label=f"worker-{idx + 1}")
+            for idx, (url, tok) in enumerate(zip(urls, tokens, strict=True))
+        ]
         pool = WorkerPoolState(
             entries=tuple(WorkerPoolEntry(endpoint=ep) for ep in endpoints),
             active_worker_id=endpoints[0].worker_id,
@@ -495,23 +459,84 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
 
         remote_adapter = RemoteWorkerAdapter(pool, on_state_change=_sync_remote_pool)
         remote_scorer = RemoteWorkerClipScorer(pool, on_state_change=_sync_remote_pool)
-        adapter = remote_adapter
-        scorer = remote_scorer
+        return remote_adapter, remote_scorer, "remote"
+
+    # Local GPU mode: resolve & cache SdxlCudaAdapter keyed by each requested Slot's Base Model ID.
+    resolved_slots = [s for s in slots if isinstance(s, ResolvedSlot)]
+    adapters_by_base_id: dict[str, SdxlCudaAdapter] = {}
+    for slot in resolved_slots:
+        if slot.base_model.id not in adapters_by_base_id:
+            adapters_by_base_id[slot.base_model.id] = SdxlCudaAdapter(base_model=slot.base_model)
+
+    if len(adapters_by_base_id) == 1:
+        adapter = next(iter(adapters_by_base_id.values()))
+    elif len(adapters_by_base_id) > 1:
+
+        def _dispatch_gpu_slot(request: SlotGenerationRequest) -> SlotGenerationResult:
+            bm = request.slot.base_model
+            cached = adapters_by_base_id.get(bm.id)
+            if cached is None:
+                cached = SdxlCudaAdapter(base_model=bm)
+                adapters_by_base_id[bm.id] = cached
+            return cached.generate_slot(request)
+
+        adapter = _dispatch_gpu_slot
+    elif registry.base_models:
+        adapter = SdxlCudaAdapter(base_model=registry.base_models[0])
     else:
-        primary_base = registry.base_models[0] if registry.base_models else None
-        adapter = SdxlCudaAdapter(base_model=primary_base)
-        scorer = OpenClipScorer()
+        raise InferenceError("No Base Model is registered in the Registry.")
+
+    scorer = OpenClipScorer()
+    return adapter, scorer, mode
+
+
+def _handle_benchmark(args: argparse.Namespace) -> int:
+    from daedalus.evaluation import (
+        BenchmarkRunOutcome,
+        ClipScorer,
+        EvaluationError,
+        aggregate_benchmark_scores,
+        find_missing_suite_centroids,
+        format_benchmark_ranking_table,
+        load_suite_centroids,
+        resolve_benchmark_slots,
+        resolve_centroid_base_dir,
+        run_benchmark_stream,
+        save_benchmark_outcome,
+    )
+    from daedalus.inference import (
+        InferenceAdapter,
+        InferenceError,
+        SlotGenerator,
+        WorkerValidationError,
+    )
+    from daedalus.runs import RunPersistenceError
+
+    if args.max_prompts is not None and args.max_prompts < 1:
+        print(f"Invalid --max-prompts {args.max_prompts}: must be >= 1.", file=sys.stderr)
+        return 1
+
+    try:
+        registry = load_registry(args.registry)
+        bench_cfg = load_benchmark_config(args.config)
+        validate_benchmark_against_registry(bench_cfg, registry, source=args.config)
+    except ConfigValidationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
     effective_cfg = (
         replace(bench_cfg, prompts=bench_cfg.prompts[: args.max_prompts])
         if args.max_prompts is not None
         else bench_cfg
     )
-
-    centroid_base_dir = _resolve_centroid_base_dir(Path(args.registry))
+    centroid_base_dir = resolve_centroid_base_dir(Path(args.registry))
 
     try:
         slots = resolve_benchmark_slots(effective_cfg, registry)
+        raw_adapter, raw_scorer, mode = _setup_benchmark_backends(args, registry, slots)
+        adapter = cast(InferenceAdapter | SlotGenerator, raw_adapter)
+        scorer = cast(ClipScorer, raw_scorer)
+
         loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
         missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
         if missing_centroids:
@@ -528,7 +553,6 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             scorer,
             max_prompts=args.max_prompts,
             centroids=loaded_centroids,
-            centroid_base_dir=centroid_base_dir,
         ):
             cell = event.cell
             cells.append(cell)
@@ -556,7 +580,14 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             missing_centroid_adapters=missing_centroids,
         )
         record = save_benchmark_outcome(outcome, runs_dir=args.runs_dir)
-    except (EvaluationError, InferenceError, RunPersistenceError, OSError) as exc:
+    except (
+        EvaluationError,
+        InferenceError,
+        RunPersistenceError,
+        WorkerValidationError,
+        ValueError,
+        OSError,
+    ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

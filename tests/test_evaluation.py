@@ -824,4 +824,159 @@ def test_remote_benchmark_shares_failover_pool_state_and_tracks_missing_centroid
     assert score_failovers[0].slot_index is None
 
 
+def test_run_benchmark_loads_centroids_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_benchmark must not load Style Adapter centroids twice via run_benchmark_stream."""
+    import daedalus.evaluation.engine as engine_mod
+
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+    adapter = MockAdapter(canvas_size=64)
+    scorer = MockClipScorer()
+
+    original_loader = engine_mod.load_suite_centroids
+    call_count = 0
+
+    def _counting_loader(*args: Any, **kwargs: Any) -> dict[str, tuple[float, ...]]:
+        nonlocal call_count
+        call_count += 1
+        return original_loader(*args, **kwargs)
+
+    monkeypatch.setattr(engine_mod, "load_suite_centroids", _counting_loader)
+
+    outcome = run_benchmark(config, registry, adapter, scorer, max_prompts=1)
+    assert len(outcome.cells) == len(config.slots)
+    assert call_count == 1
+
+
+def test_studio_benchmark_persists_partial_cells_when_worker_pool_exhausted(
+    tmp_path: Path,
+) -> None:
+    """ADR-0003: partial Benchmark cells + aggregates must be saved before error on exhaustion."""
+    import json
+
+    from daedalus.inference import (
+        WorkerEndpoint,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        create_worker_app,
+    )
+    from daedalus.runs import list_runs
+    from daedalus.ui import StudioConfig, create_studio_app
+    from daedalus.ui.routers.workers import WorkerPoolStore
+
+    registry = _make_registry(tmp_path)
+    reg_path = tmp_path / "configs" / "registry.yaml"
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    reg_path.write_text(
+        Path("configs/registry.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    suite_path = tmp_path / "configs" / "benchmark_partial.yaml"
+    suite_path.write_text(
+        Path("configs/benchmark_styles.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    worker_app = create_worker_app(
+        registry=registry,
+        token="tok-1",
+        mock=True,
+        worker_label="W1",
+    )
+    worker_client = TestClient(worker_app)
+    gen_count = 0
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        nonlocal gen_count
+        if request.url.path == "/v1/generate":
+            gen_count += 1
+            if gen_count >= 3:
+                raise httpx.ConnectError("All Workers disconnected on cell 3", request=request)
+        res = worker_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    pool_state = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(endpoint=WorkerEndpoint("w1", "http://w1.local", "tok-1", "W1")),
+        ),
+        active_worker_id="w1",
+    )
+    store = WorkerPoolStore(
+        initial_state=pool_state,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(_dispatch),
+            timeout=timeout,
+        ),
+    )
+
+    runs_dir = tmp_path / "runs"
+    showcase_dir = runs_dir / "showcase"
+    app = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=reg_path,
+            runs_dir=runs_dir,
+            showcase_dir=showcase_dir,
+        ),
+        registry=registry,
+        worker_pool=store,
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/benchmark/run",
+        json={"suite_id": "benchmark_partial", "max_prompts": 1},
+    )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    event_types = [ev["event"] for ev in events]
+
+    assert event_types.count("cell_completed") == 2
+    assert "benchmark_saved" in event_types
+    assert "error" in event_types
+    saved_idx = event_types.index("benchmark_saved")
+    error_idx = event_types.index("error")
+    assert saved_idx < error_idx
+
+    saved_ev = events[saved_idx]
+    error_ev = events[error_idx]
+    assert saved_ev["partial"] is True
+    assert saved_ev["completed_cells"] == 2
+    assert saved_ev["total_cells"] == 4
+    assert saved_ev["run"]["title"].startswith("[Partial]")
+    assert len(saved_ev["aggregates"]) == 2
+    assert error_ev["partial_saved"] is True
+    assert error_ev["saved_run_id"] == saved_ev["run_id"]
+    assert error_ev["completed_cells"] == 2
+
+    # Partial Benchmark artifacts exist on disk (manifest, scores.csv, scores.json, cell PNGs)
+    persisted = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    assert len(persisted) == 1
+    rec = persisted[0]
+    assert rec.manifest.run_id == saved_ev["run_id"]
+    assert rec.manifest.title.startswith("[Partial]")
+    assert "Partial Benchmark (2/4 cells completed)" in rec.manifest.notes
+    assert rec.manifest.benchmark is not None
+    assert len(rec.manifest.benchmark.rows) == 2
+    assert len(rec.manifest.benchmark.slot_summaries) == 2
+    assert (rec.root_dir / "benchmark/scores.csv").is_file()
+    assert (rec.root_dir / "benchmark/scores.json").is_file()
+    assert (rec.root_dir / "slots/slot_00.png").is_file()
+    assert (rec.root_dir / "slots/slot_01.png").is_file()
+
+
+
 

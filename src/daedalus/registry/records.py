@@ -117,6 +117,7 @@ class DdpmConfig:
     milestone_epochs: tuple[int, ...]
     output_dir: str
     base_channels: int = 64
+    max_batches_per_epoch: int | None = None
     seed: int = 42
 
 

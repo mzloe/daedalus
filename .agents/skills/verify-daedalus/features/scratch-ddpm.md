@@ -6,7 +6,7 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 
 - Core math, U-Net, trainer, checkpoint I/O, and CPU DDIM sampler: `src/daedalus/ddpm/` (`schedule.py`, `unet.py`, `datasets.py`, `checkpoint.py`, `trainer.py`, `sampler.py`)
 - CLI subcommands: `src/daedalus/cli/main.py` (`daedalus ddpm train`, `daedalus ddpm sample`)
-- FastAPI router: `src/daedalus/ui/ddpm_api.py` (`GET /api/ddpm/checkpoints`, `POST /api/ddpm/compare`) mounted at `/api/ddpm` in `src/daedalus/ui/app.py`
+- FastAPI router: `src/daedalus/ui/routers/ddpm.py` (`GET /api/ddpm/checkpoints`, `POST /api/ddpm/compare`) mounted at `/api/ddpm` in `src/daedalus/ui/app.py`
 - Studio SPA workspace: `src/daedalus/ui/static/js/ddpm.js`, `#header-ddpm-bar`, `#view-ddpm`, `#ddpm-workspace` in `src/daedalus/ui/static/index.html`
 - Colab T4 Stage 1 launcher: `notebooks/stage1_ddpm_training.ipynb`
 

@@ -11,5 +11,6 @@ batch_size: 64
 learning_rate: 0.0002
 milestone_epochs: [5, 15, 30, 50]
 base_channels: 64
+max_batches_per_epoch: null
 seed: 42
 output_dir: checkpoints/ddpm_pixel_sprites

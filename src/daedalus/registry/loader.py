@@ -55,6 +55,7 @@ _DDPM_CONFIG_KEYS: frozenset[str] = frozenset(
         "learning_rate",
         "milestone_epochs",
         "base_channels",
+        "max_batches_per_epoch",
         "seed",
         "output_dir",
     }
@@ -663,6 +664,25 @@ def parse_ddpm_config(data: object, *, source: str | None = None) -> DdpmConfig:
     batch_size = _req_int(root, "batch_size", "$", issues, minimum=1)
     learning_rate = _req_float(root, "learning_rate", "$", issues, exclusive_minimum=0.0)
     base_channels = _opt_int(root, "base_channels", "$", issues, default=64, minimum=8)
+    max_batches_per_epoch: int | None = None
+    raw_max_batches = root.get("max_batches_per_epoch")
+    if raw_max_batches is not None:
+        if not _is_strict_int(raw_max_batches):
+            issues.append(
+                ValidationIssue(
+                    path="max_batches_per_epoch",
+                    message="Must be an integer >= 1 or null",
+                )
+            )
+        elif isinstance(raw_max_batches, int) and raw_max_batches < 1:
+            issues.append(
+                ValidationIssue(
+                    path="max_batches_per_epoch",
+                    message="Must be >= 1",
+                )
+            )
+        elif isinstance(raw_max_batches, int):
+            max_batches_per_epoch = raw_max_batches
     seed = _opt_int(root, "seed", "$", issues, default=42)
     output_dir = _req_str(root, "output_dir", "$", issues)
 
@@ -789,6 +809,7 @@ def parse_ddpm_config(data: object, *, source: str | None = None) -> DdpmConfig:
         learning_rate=learning_rate,
         milestone_epochs=tuple(sorted(milestones)),
         base_channels=base_channels,
+        max_batches_per_epoch=max_batches_per_epoch,
         seed=seed,
         output_dir=output_dir,
     )

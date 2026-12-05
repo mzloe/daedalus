@@ -55,7 +55,7 @@ _MAX_GUIDANCE_SCALE = 30.0
 
 
 @dataclass(frozen=True)
-class WorkerServerConfig:
+class WorkerConfig:
     """Validated startup configuration for launching `daedalus worker`."""
 
     registry_path: Path
@@ -525,7 +525,7 @@ def create_worker_app(
     return app
 
 
-def launch_worker(config: WorkerServerConfig) -> None:
+def launch_worker(config: WorkerConfig) -> None:
     """Validate Registry, construct the authenticated FastAPI Worker, and run Uvicorn."""
     registry = load_registry(config.registry_path)
     token = config.token.strip() if config.token else generate_worker_token()

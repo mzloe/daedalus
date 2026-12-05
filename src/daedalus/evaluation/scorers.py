@@ -7,7 +7,6 @@ import importlib
 import importlib.util
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -21,27 +20,16 @@ from daedalus.evaluation.records import (
     ScoreWorkerPoolExhaustedError,
 )
 from daedalus.inference.remote import (
-    MAX_WORKER_TIMEOUT_SECONDS,
     WorkerEndpoint,
     WorkerFailoverEvent,
-    WorkerFailure,
-    WorkerHealth,
-    WorkerPoolEntry,
     WorkerPoolState,
-    WorkerValidationError,
-    activate_worker_in_pool,
-    find_worker_entry,
-    order_workers_for_attempt,
-    should_failover_http_status,
-    update_worker_health,
+    coerce_worker_pool_state,
+    post_worker_json_with_failover,
+    validate_worker_timeout,
 )
 from daedalus.lora.centroid import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 
 DEFAULT_SCORE_TIMEOUT_SECONDS = 60.0
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _deterministic_unit_scalar(*parts: object) -> float:
@@ -256,7 +244,8 @@ class OpenClipScorer:
         import torch
 
         started = time.perf_counter()
-        assert self._device is not None
+        if self._device is None:
+            raise EvaluationError("OpenCLIP device was not initialized.")
         image_tensor = self._preprocess(request.image.convert("RGB")).unsqueeze(0).to(self._device)
         text_tokens = self._tokenizer([prompt]).to(self._device)
 
@@ -284,23 +273,6 @@ class OpenClipScorer:
         )
 
 
-def _extract_error_detail(response: httpx.Response) -> str:
-    try:
-        data = response.json()
-        if (
-            isinstance(data, dict)
-            and isinstance(data.get("detail"), str)
-            and data["detail"].strip()
-        ):
-            return str(data["detail"]).strip()
-    except Exception:
-        pass
-    text = response.text.strip()
-    if text:
-        return text[:220]
-    return f"HTTP {response.status_code}"
-
-
 class RemoteWorkerClipScorer:
     """ClipScorer sending one authenticated HTTP POST /v1/score per image across a Worker pool."""
 
@@ -314,24 +286,8 @@ class RemoteWorkerClipScorer:
         on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
         on_state_change: Callable[[WorkerPoolState], None] | None = None,
     ) -> None:
-        if (
-            isinstance(timeout_seconds, bool)
-            or not isinstance(timeout_seconds, (int, float))
-            or not (0.0 < float(timeout_seconds) <= MAX_WORKER_TIMEOUT_SECONDS)
-        ):
-            raise WorkerValidationError(
-                f"timeout_seconds must be within (0, {MAX_WORKER_TIMEOUT_SECONDS}] "
-                "(safely below Cloudflare Quick Tunnel's 125s Error 524 limit)."
-            )
-
-        if isinstance(pool, WorkerPoolState):
-            self._pool_state = pool
-        else:
-            entries = tuple(WorkerPoolEntry(endpoint=ep) for ep in pool)
-            active_id = entries[0].endpoint.worker_id if entries else None
-            self._pool_state = WorkerPoolState(entries=entries, active_worker_id=active_id)
-
-        self._timeout_seconds = float(timeout_seconds)
+        self._timeout_seconds = validate_worker_timeout(timeout_seconds)
+        self._pool_state = coerce_worker_pool_state(pool)
         self._client = client
         self._client_factory = client_factory
         self._on_failover = on_failover
@@ -355,40 +311,6 @@ class RemoteWorkerClipScorer:
         if self._on_state_change is not None:
             self._on_state_change(new_state)
 
-    def _post_score(
-        self,
-        endpoint: WorkerEndpoint,
-        payload: dict[str, object],
-    ) -> httpx.Response:
-        headers = {
-            "Authorization": f"Bearer {endpoint.token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        url = f"{endpoint.url}/v1/score"
-        if self._client is not None:
-            return self._client.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_seconds,
-            )
-        if self._client_factory is not None:
-            with self._client_factory(self._timeout_seconds) as custom_client:
-                return custom_client.post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self._timeout_seconds,
-                )
-        with httpx.Client(timeout=self._timeout_seconds) as owned_client:
-            return owned_client.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self._timeout_seconds,
-            )
-
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Dispatch one short authenticated `POST /v1/score` with automatic Worker failover."""
         from daedalus.evaluation.worker_routes import (
@@ -396,174 +318,23 @@ class RemoteWorkerClipScorer:
             serialize_score_request,
         )
 
-        candidates = order_workers_for_attempt(self._pool_state)
-        if not candidates:
-            raise ScoreWorkerPoolExhaustedError(())
-
         payload = serialize_score_request(request)
-        failures: list[WorkerFailure] = []
-
-        for idx, endpoint in enumerate(candidates):
-            started = time.perf_counter()
-            next_endpoint = candidates[idx + 1] if idx + 1 < len(candidates) else None
-            try:
-                response = self._post_score(endpoint, payload)
-            except httpx.TimeoutException:
-                reason = f"CLIP score request timed out after {self._timeout_seconds:.1f}s"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=None,
-                    )
-                )
-                self._record_failure(
-                    endpoint=endpoint,
-                    next_endpoint=next_endpoint,
-                    reason=reason,
-                    status_code=None,
-                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                )
-                continue
-            except httpx.RequestError as exc:
-                reason = f"Connection error: {exc}"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=None,
-                    )
-                )
-                self._record_failure(
-                    endpoint=endpoint,
-                    next_endpoint=next_endpoint,
-                    reason=reason,
-                    status_code=None,
-                    elapsed_ms=(time.perf_counter() - started) * 1000.0,
-                )
-                continue
-
-            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
-
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except ValueError as exc:
-                    reason = f"Malformed JSON response from /v1/score: {exc}"
-                    failures.append(
-                        WorkerFailure(
-                            worker_id=endpoint.worker_id,
-                            worker_label=endpoint.label,
-                            url=endpoint.url,
-                            reason=reason,
-                            status_code=200,
-                        )
-                    )
-                    self._record_failure(
-                        endpoint=endpoint,
-                        next_endpoint=next_endpoint,
-                        reason=reason,
-                        status_code=200,
-                        elapsed_ms=elapsed_ms,
-                    )
-                    continue
-
-                result = parse_score_result_payload(data, fallback_worker_label=endpoint.label)
-                self._last_scorer_model = result.scorer_model
-
-                existing = find_worker_entry(self._pool_state, endpoint.worker_id)
-                prev_health = existing.health if existing is not None else None
-                updated_health = WorkerHealth(
-                    healthy=True,
-                    status_code=200,
-                    latency_ms=elapsed_ms,
-                    mode=prev_health.mode if prev_health is not None else None,
-                    version=prev_health.version if prev_health is not None else None,
-                    loaded_base_model=(
-                        prev_health.loaded_base_model if prev_health is not None else None
-                    ),
-                    capabilities=prev_health.capabilities if prev_health is not None else (),
-                    worker_label=result.worker_label or endpoint.label,
-                    error=None,
-                    checked_at=_utc_now_iso(),
-                )
-                next_state = update_worker_health(
-                    self._pool_state,
-                    endpoint.worker_id,
-                    updated_health,
-                )
-                next_state = activate_worker_in_pool(next_state, endpoint.worker_id)
-                self._update_state(next_state)
-                return result
-
-            detail = _extract_error_detail(response)
-            if should_failover_http_status(response.status_code):
-                reason = f"HTTP {response.status_code}: {detail}"
-                failures.append(
-                    WorkerFailure(
-                        worker_id=endpoint.worker_id,
-                        worker_label=endpoint.label,
-                        url=endpoint.url,
-                        reason=reason,
-                        status_code=response.status_code,
-                    )
-                )
-                self._record_failure(
-                    endpoint=endpoint,
-                    next_endpoint=next_endpoint,
-                    reason=reason,
-                    status_code=response.status_code,
-                    elapsed_ms=elapsed_ms,
-                )
-                continue
-
-            raise EvaluationError(
-                f"Worker '{endpoint.label}' rejected CLIP score request "
-                f"(HTTP {response.status_code}): {detail}"
-            )
-
-        raise ScoreWorkerPoolExhaustedError(failures)
-
-    def _record_failure(
-        self,
-        *,
-        endpoint: WorkerEndpoint,
-        next_endpoint: WorkerEndpoint | None,
-        reason: str,
-        status_code: int | None,
-        elapsed_ms: float,
-    ) -> None:
-        existing = find_worker_entry(self._pool_state, endpoint.worker_id)
-        prev_health = existing.health if existing is not None else None
-        unhealthy = WorkerHealth(
-            healthy=False,
-            status_code=status_code,
-            latency_ms=round(elapsed_ms, 1),
-            mode=prev_health.mode if prev_health is not None else None,
-            version=prev_health.version if prev_health is not None else None,
-            loaded_base_model=prev_health.loaded_base_model if prev_health is not None else None,
-            capabilities=prev_health.capabilities if prev_health is not None else (),
-            worker_label=prev_health.worker_label if prev_health is not None else endpoint.label,
-            error=reason,
-            checked_at=_utc_now_iso(),
+        resp = post_worker_json_with_failover(
+            self._pool_state,
+            path="/v1/score",
+            payload=payload,
+            timeout_seconds=self._timeout_seconds,
+            client=self._client,
+            client_factory=self._client_factory,
+            on_failover=self._on_failover,
+            on_state_change=self._update_state,
+            slot_index=None,
+            operation_label="CLIP score request",
+            non_retriable_error=lambda ep, status, detail: EvaluationError(
+                f"Worker '{ep.label}' rejected CLIP score request (HTTP {status}): {detail}"
+            ),
+            exhausted_error=ScoreWorkerPoolExhaustedError,
         )
-        next_state = update_worker_health(self._pool_state, endpoint.worker_id, unhealthy)
-        if next_endpoint is not None:
-            next_state = activate_worker_in_pool(next_state, next_endpoint.worker_id)
-        self._update_state(next_state)
-
-        if next_endpoint is not None and self._on_failover is not None:
-            self._on_failover(
-                WorkerFailoverEvent(
-                    slot_index=None,
-                    from_worker_id=endpoint.worker_id,
-                    from_worker_label=endpoint.label,
-                    to_worker_id=next_endpoint.worker_id,
-                    to_worker_label=next_endpoint.label,
-                    reason=reason,
-                )
-            )
+        result = parse_score_result_payload(resp.data, fallback_worker_label=resp.endpoint.label)
+        self._last_scorer_model = result.scorer_model
+        return result

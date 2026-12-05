@@ -101,8 +101,13 @@ def train_ddpm(
     total_epochs = config.epochs if epochs_override is None else epochs_override
     if total_epochs < 1:
         raise DdpmError(f"epochs must be >= 1, got {total_epochs}")
-    if max_batches_per_epoch is not None and max_batches_per_epoch < 1:
-        raise DdpmError(f"max_batches_per_epoch must be >= 1, got {max_batches_per_epoch}")
+    effective_max_batches = (
+        config.max_batches_per_epoch
+        if max_batches_per_epoch is None
+        else max_batches_per_epoch
+    )
+    if effective_max_batches is not None and effective_max_batches < 1:
+        raise DdpmError(f"max_batches_per_epoch must be >= 1, got {effective_max_batches}")
 
     base_channels = (
         config.base_channels if base_channels_override is None else base_channels_override
@@ -157,7 +162,7 @@ def train_ddpm(
         running_loss = 0.0
         batches_done = 0
         for batch_idx, batch in enumerate(loader):
-            if max_batches_per_epoch is not None and batch_idx >= max_batches_per_epoch:
+            if effective_max_batches is not None and batch_idx >= effective_max_batches:
                 break
             batch_loss = train_ddpm_step(
                 model,

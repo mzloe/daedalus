@@ -672,8 +672,94 @@ def test_api_compare_plan_stream_run_blind_reveal_and_local_cpu_notice(tmp_path:
     assert gpu_run.status_code == 503
 
 
-def test_remote_worker_adapter_alias_exported() -> None:
-    from daedalus.inference import RemoteColabAdapter, RemoteWorkerAdapter
+def test_multi_base_model_gpu_cache_selects_requested_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GpuBackendCache & CLI backend setup resolve SdxlCudaAdapter by requested base_model.id."""
+    import argparse
 
-    assert RemoteWorkerAdapter is RemoteColabAdapter
+    from PIL import Image
+
+    from daedalus.cli.main import _setup_benchmark_backends
+    from daedalus.inference import (
+        ResolvedSlot,
+        SdxlCudaAdapter,
+        SlotGenerationRequest,
+        SlotGenerationResult,
+    )
+    from daedalus.registry import ArtifactSource, BaseModel, Registry
+    from daedalus.ui.routers.common import GpuBackendCache
+
+    base_a = BaseModel(
+        id="sdxl-base-a",
+        name="SDXL Base A",
+        source=ArtifactSource(kind="huggingface", location="org/sdxl-a"),
+    )
+    base_b = BaseModel(
+        id="sdxl-base-b",
+        name="SDXL Base B",
+        source=ArtifactSource(kind="huggingface", location="org/sdxl-b"),
+    )
+    registry = Registry(base_models=(base_a, base_b), style_adapters=(), scratch_checkpoints=())
+
+    created_ids: list[str] = []
+    dispatched_ids: list[str] = []
+
+    class _FakeCudaAdapter(SdxlCudaAdapter):
+        def __init__(self, *, base_model: BaseModel) -> None:
+            super().__init__(base_model=base_model, worker_label=f"gpu-{base_model.id}")
+            created_ids.append(base_model.id)
+
+        def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
+            dispatched_ids.append(self.config.base_model_id)
+            return SlotGenerationResult(
+                slot=request.slot,
+                image=Image.new("RGB", (64, 64), (10, 20, 30)),
+                worker_label=self.label,
+            )
+
+    cache = GpuBackendCache(adapter_factory=lambda bm: _FakeCudaAdapter(base_model=bm))
+
+    # 1. Requesting only base_models[1] resolves base_b (never hardcodes base_models[0])
+    slot_b = ResolvedSlot(slot_index=0, label="Base B", base_model=base_b)
+    resolved_b = cache.resolve_sdxl_adapter_for_slots((slot_b,), registry)
+    assert isinstance(resolved_b, SdxlCudaAdapter)
+    assert resolved_b.config.base_model_id == "sdxl-base-b"
+    assert created_ids == ["sdxl-base-b"]
+
+    # Subsequent lookup hits cache without constructing a duplicate adapter
+    resolved_b_again = cache.resolve_sdxl_adapter_for_slots((slot_b,), registry)
+    assert resolved_b_again is resolved_b
+    assert created_ids == ["sdxl-base-b"]
+
+    # 2. Multi-Base-Model Comparison routes each Slot to its matching cached SdxlCudaAdapter
+    slot_a = ResolvedSlot(slot_index=0, label="Base A", base_model=base_a)
+    slot_b_1 = ResolvedSlot(slot_index=1, label="Base B", base_model=base_b)
+    dispatcher = cache.resolve_sdxl_adapter_for_slots((slot_a, slot_b_1), registry)
+    assert callable(dispatcher)
+    assert set(cache.cached_base_model_ids) == {"sdxl-base-a", "sdxl-base-b"}
+
+    for slot in (slot_a, slot_b_1):
+        req = SlotGenerationRequest(
+            slot=slot,
+            prompt="test prompt",
+            negative_prompt="",
+            seed=1,
+            steps=10,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=False,
+        )
+        res = dispatcher(req)
+        assert res.worker_label == f"gpu-{slot.base_model.id}"
+    assert dispatched_ids == ["sdxl-base-a", "sdxl-base-b"]
+
+    # 3. CLI _setup_benchmark_backends in gpu mode selects requested base_model.id
+    monkeypatch.setattr("daedalus.inference.SdxlCudaAdapter", _FakeCudaAdapter)
+    cli_args = argparse.Namespace(mock=False, mode="gpu", worker_url=None, worker_token=None)
+    cli_adapter, _cli_scorer, cli_mode = _setup_benchmark_backends(cli_args, registry, (slot_b,))
+    assert cli_mode == "gpu"
+    assert isinstance(cli_adapter, SdxlCudaAdapter)
+    assert cli_adapter.config.base_model_id == "sdxl-base-b"
+
 

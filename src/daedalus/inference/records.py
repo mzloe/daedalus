@@ -152,7 +152,7 @@ class ComparisonOutcome:
 
 @runtime_checkable
 class InferenceAdapter(Protocol):
-    """Replaceable single-Slot generation seam (Mock, local CUDA SDXL, or Remote Colab Worker)."""
+    """Replaceable single-Slot generation seam (Mock, local CUDA SDXL, or Remote Worker)."""
 
     @property
     def label(self) -> str:

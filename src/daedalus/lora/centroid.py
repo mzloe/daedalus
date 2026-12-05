@@ -376,7 +376,8 @@ def build_style_centroid(
         )
 
     if has_ds:
-        assert dataset_id is not None
+        if dataset_id is None:
+            raise LoraPipelineError("`dataset_id` must be provided for Hugging Face centroids.")
         named_images = load_hf_reference_images(
             dataset_id,
             split=split,
@@ -393,7 +394,8 @@ def build_style_centroid(
             mock_dim=mock_dim,
         )
 
-    assert images_dir is not None
+    if images_dir is None:
+        raise LoraPipelineError("`images_dir` must be provided for local directory centroids.")
     all_images = list_image_files(images_dir)
     selected = select_reference_images(all_images, sample_count=sample_count)
 
