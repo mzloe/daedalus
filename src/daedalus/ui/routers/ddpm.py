@@ -132,9 +132,10 @@ def create_ddpm_router(
             total_workers=total_workers,
             healthy_workers=healthy_workers,
         )
-        if decision.error_status is not None:
+        if decision.error_kind is not None:
+            status_code = 503 if decision.error_kind == "no_worker" else 400
             raise HTTPException(
-                status_code=decision.error_status,
+                status_code=status_code,
                 detail=decision.error_detail or "DDPM execution target rejected.",
             )
 

@@ -268,7 +268,6 @@ def save_ddpm_run(
     options: DdpmSampleOptions,
     execution_mode: Literal["local", "remote"] = "local",
     title: str | None = None,
-    notes: str | None = None,
     extra_fields: Sequence[tuple[str, str]] = (),
 ) -> RunRecord:
     """Persist 1+ normalized Scratch DDPM Slot outputs as a canonical DDPM Run on disk."""
@@ -337,7 +336,7 @@ def save_ddpm_run(
         ("in_channels", str(first_meta.in_channels)),
         *extra_fields,
     ]
-    resolved_notes = notes or (
+    resolved_notes = (
         f"Deterministic {'remote Worker' if execution_mode == 'remote' else 'CPU'} DDIM "
         f"{'comparison' if len(slot_inputs) > 1 else 'sampling'} across {len(slot_inputs)} "
         "Scratch Checkpoint(s)."

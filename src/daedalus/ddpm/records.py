@@ -11,6 +11,7 @@ from PIL import Image
 from daedalus.registry import ChannelCount, NoiseScheduleKind
 
 DdpmExecutionTarget = Literal["auto", "cpu", "remote"]
+DdpmRouteErrorKind = Literal["no_worker", "local_only", "missing_local"]
 
 DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS = 100.0
 
@@ -33,10 +34,10 @@ class DdpmSampleOptions:
 
 @dataclass(frozen=True)
 class DdpmRouteDecision:
-    """Pure compute-target routing decision for Scratch DDPM sampling."""
+    """Pure compute-target routing decision for Scratch DDPM sampling (no HTTP codes)."""
 
     use_remote: bool
-    error_status: int | None = None
+    error_kind: DdpmRouteErrorKind | None = None
     error_detail: str | None = None
 
 

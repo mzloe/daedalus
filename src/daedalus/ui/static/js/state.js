@@ -144,6 +144,43 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+export function formatStrength(val) {
+  return Number(val).toFixed(2).replace(/\.?0+$/, "");
+}
+
+export function shortAdapterName(adapter) {
+  const rawName = adapter?.name || adapter?.id || "";
+  const lower = rawName.toLowerCase();
+  if (lower.includes("pokemon")) return "Pokemon";
+  if (lower.includes("league") || lower.includes("lol")) return "LoL Splash";
+  if (lower.includes("anime")) return "Anime";
+  return rawName.split(" ")[0] || "Adapter";
+}
+
+export function buildAdapterOptionsHtml(compatibleAdapters, selectedId, excludedId = "") {
+  return [
+    `<option value="">None</option>`,
+    ...compatibleAdapters.map((ad) => {
+      const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
+      return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
+    }),
+  ].join("");
+}
+
+export function hasConfiguredRemoteWorkers() {
+  return (
+    (state.workerPool?.total_workers ?? 0) > 0 ||
+    (state.workerStatus?.active_workers ?? 0) > 0
+  );
+}
+
+export function hasHealthyRemoteWorkers() {
+  return (
+    (state.workerPool?.healthy_workers ?? 0) > 0 ||
+    Boolean(state.ddpm?.workerConnected)
+  );
+}
+
 export function formatShortTimestamp(isoString) {
   if (!isoString) return "";
   const date = new Date(isoString);

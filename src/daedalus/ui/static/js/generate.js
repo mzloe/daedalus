@@ -8,7 +8,16 @@
  */
 
 import { runDdpmComparison, streamComparisonRun } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import {
+  buildAdapterOptionsHtml,
+  escapeHtml,
+  formatStrength,
+  hasConfiguredRemoteWorkers,
+  hasHealthyRemoteWorkers,
+  shortAdapterName,
+  showToast,
+  state,
+} from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 let onRunSaved = async () => {};
@@ -37,33 +46,6 @@ function autoSizeTextarea(textarea) {
   if (!textarea) return;
   textarea.style.height = "auto";
   textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
-}
-
-function formatStrength(val) {
-  return Number(val).toFixed(2).replace(/\.?0+$/, "");
-}
-
-function shortAdapterName(adapter) {
-  const rawName = adapter?.name || adapter?.id || "";
-  const lower = rawName.toLowerCase();
-  if (lower.includes("pokemon")) return "Pokemon";
-  if (lower.includes("league") || lower.includes("lol")) return "LoL Splash";
-  if (lower.includes("anime")) return "Anime";
-  return rawName.split(" ")[0] || "Adapter";
-}
-
-function hasRemoteWorkers() {
-  return (
-    (state.workerPool?.total_workers ?? 0) > 0 ||
-    (state.workerStatus?.active_workers ?? 0) > 0
-  );
-}
-
-function hasHealthyWorkers() {
-  return (
-    (state.workerPool?.healthy_workers ?? 0) > 0 ||
-    Boolean(state.ddpm?.workerConnected)
-  );
 }
 
 function getSelectableCheckpoints() {
@@ -112,7 +94,7 @@ function setGenerateNotice(notice) {
 
 export function reconcileGenerateComputeTarget() {
   const g = state.generate;
-  const workerHealthy = hasHealthyWorkers();
+  const workerHealthy = hasHealthyRemoteWorkers();
   if (!g.userSelectedTarget) {
     if (workerHealthy) {
       g.computeTarget = "remote";
@@ -122,7 +104,7 @@ export function reconcileGenerateComputeTarget() {
     } else {
       g.computeTarget = "cpu";
     }
-  } else if (g.computeTarget === "remote" && !hasRemoteWorkers()) {
+  } else if (g.computeTarget === "remote" && !hasConfiguredRemoteWorkers()) {
     g.computeTarget = "cpu";
     g.userSelectedTarget = false;
   }
@@ -130,7 +112,7 @@ export function reconcileGenerateComputeTarget() {
 
 export function handleGenerateWorkerPoolUpdated() {
   reconcileGenerateComputeTarget();
-  if (hasRemoteWorkers() && state.generate.notice?.isUnavailableNotice) {
+  if (hasConfiguredRemoteWorkers() && state.generate.notice?.isUnavailableNotice) {
     state.generate.notice = null;
   }
   renderGenerateWorkspace();
@@ -193,7 +175,7 @@ function renderGenerateHeader() {
     kindBadgeEl.className = `gen-kind-pill ${g.modelKind === "ddpm" ? "is-ddpm" : "is-sdxl"}`;
   }
 
-  const workerConnected = hasHealthyWorkers();
+  const workerConnected = hasHealthyRemoteWorkers();
   const isMock = state.mode === "mock";
   if (mockPill) {
     mockPill.hidden = !isMock || workerConnected;
@@ -202,7 +184,7 @@ function renderGenerateHeader() {
     remoteDot.className = `status-dot ${
       workerConnected
         ? "status-connected"
-        : hasRemoteWorkers()
+        : hasConfiguredRemoteWorkers()
           ? "status-degraded"
           : "status-idle"
     }`;
@@ -255,16 +237,7 @@ function renderGenerateModelPopover() {
   ];
 
   const checkpoints = getSelectableCheckpoints();
-  const workerReady = hasHealthyWorkers();
-
-  const makeAdapterOptions = (selectedId, excludedId = "") =>
-    [
-      `<option value="">None</option>`,
-      ...compatibleAdapters.map((ad) => {
-        const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
-        return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
-      }),
-    ].join("");
+  const workerReady = hasHealthyRemoteWorkers();
 
   const sdxlTuningHtml =
     g.modelKind === "sdxl" && primaryAdapter.adapter_id
@@ -290,7 +263,7 @@ function renderGenerateModelPopover() {
               }</span>
             </div>
             <select id="generate-adapter-2" class="field-select">
-              ${makeAdapterOptions(secondaryAdapter.adapter_id, primaryAdapter.adapter_id)}
+              ${buildAdapterOptionsHtml(compatibleAdapters, secondaryAdapter.adapter_id, primaryAdapter.adapter_id)}
             </select>
             ${
               secondaryAdapter.adapter_id
@@ -400,7 +373,7 @@ function renderGenerateModelPopover() {
       state.generate.checkpointId = ckpt.id;
       state.generate.notice = null;
       // Pick the natural compute target for this checkpoint cleanly
-      if (ckpt.available && !hasHealthyWorkers()) {
+      if (ckpt.available && !hasHealthyRemoteWorkers()) {
         state.generate.computeTarget = "cpu";
       } else if (!ckpt.available && ckpt.remote_available) {
         state.generate.computeTarget = "remote";
@@ -838,7 +811,7 @@ async function submitSdxlGeneration() {
     return;
   }
 
-  const workerPresent = hasRemoteWorkers();
+  const workerPresent = hasConfiguredRemoteWorkers();
   if (state.mode !== "mock" && !workerPresent) {
     setGenerateNotice({
       kind: "warning",
@@ -965,7 +938,7 @@ async function submitDdpmGeneration() {
   }
 
   const target = g.computeTarget;
-  if (target === "remote" && !hasHealthyWorkers()) {
+  if (target === "remote" && !hasHealthyRemoteWorkers()) {
     setGenerateNotice({
       kind: "warning",
       title: "Connect a Remote GPU Worker first",
@@ -979,11 +952,11 @@ async function submitDdpmGeneration() {
     setGenerateNotice({
       kind: "warning",
       title: `"${ckpt.name}" is hosted on Hugging Face (not downloaded locally)`,
-      detail: hasHealthyWorkers()
+      detail: hasHealthyRemoteWorkers()
         ? "Switch Compute to Remote GPU to sample it immediately on your connected Worker."
         : "Connect a Remote GPU Worker in Worker Pool to sample it directly from Hugging Face.",
-      showSwitchToRemote: hasHealthyWorkers() && ckpt.remote_available,
-      showWorkerAction: !hasHealthyWorkers(),
+      showSwitchToRemote: hasHealthyRemoteWorkers() && ckpt.remote_available,
+      showWorkerAction: !hasHealthyRemoteWorkers(),
       isUnavailableNotice: true,
     });
     return;
@@ -1097,7 +1070,7 @@ export function bindGenerateEvents() {
   document.querySelectorAll("#generate-compute-toggle .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.computeTarget === "remote" ? "remote" : "cpu";
-      if (target === "remote" && !hasHealthyWorkers()) {
+      if (target === "remote" && !hasHealthyRemoteWorkers()) {
         showToast("Attach a Remote GPU Worker in Worker Pool to run on GPU.");
         onOpenWorkerModal();
         return;

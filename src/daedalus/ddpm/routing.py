@@ -27,7 +27,7 @@ def resolve_ddpm_execution_target(
         if not has_worker:
             return DdpmRouteDecision(
                 use_remote=False,
-                error_status=503,
+                error_kind="no_worker",
                 error_detail=(
                     "No remote GPU Worker is connected in Worker Pool. "
                     "Add a Worker or switch Compute to Local CPU."
@@ -37,7 +37,7 @@ def resolve_ddpm_execution_target(
             non_remote = next(e for e in entries if not e.remote_available)
             return DdpmRouteDecision(
                 use_remote=False,
-                error_status=400,
+                error_kind="local_only",
                 error_detail=(
                     f"Scratch Checkpoint '{non_remote.id}' is local-only "
                     f"(source: {non_remote.source_kind}) and not hosted remotely; "
@@ -56,7 +56,7 @@ def resolve_ddpm_execution_target(
         missing = next(e for e in entries if not (e.available and e.resolved_path is not None))
         return DdpmRouteDecision(
             use_remote=False,
-            error_status=400,
+            error_kind="missing_local",
             error_detail=(
                 f"Scratch Checkpoint '{missing.id}' is not available on local disk "
                 f"({missing.source_kind}: {missing.source_location}). "

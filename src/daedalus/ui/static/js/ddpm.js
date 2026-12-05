@@ -8,7 +8,7 @@
  */
 
 import { fetchDdpmCheckpoints, runDdpmComparison } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import { escapeHtml, hasHealthyRemoteWorkers, showToast, state } from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 let onDdpmRunCreated = async () => {};
@@ -31,17 +31,10 @@ export function configureDdpmCallbacks({
   if (checkpointsUpdated) onCheckpointsUpdated = checkpointsUpdated;
 }
 
-function isWorkerConnected() {
-  return (
-    (state.workerPool?.healthy_workers ?? 0) > 0 ||
-    Boolean(state.ddpm.workerConnected)
-  );
-}
-
 function isCheckpointReadyForTarget(ckpt, target = state.ddpm.computeTarget) {
   if (!ckpt) return false;
   if (target === "remote") {
-    return Boolean(ckpt.remote_available) && isWorkerConnected();
+    return Boolean(ckpt.remote_available) && hasHealthyRemoteWorkers();
   }
   return Boolean(ckpt.available);
 }
@@ -70,10 +63,10 @@ function reconcileTargetAndSelection() {
   if (!state.ddpm.userSelectedTarget) {
     if (remoteReady.length >= 2 && localReady.length < 2) {
       state.ddpm.computeTarget = "remote";
-    } else if (state.ddpm.computeTarget === "remote" && !isWorkerConnected() && localReady.length > 0) {
+    } else if (state.ddpm.computeTarget === "remote" && !hasHealthyRemoteWorkers() && localReady.length > 0) {
       state.ddpm.computeTarget = "cpu";
     }
-  } else if (state.ddpm.computeTarget === "remote" && !isWorkerConnected() && localReady.length >= 2) {
+  } else if (state.ddpm.computeTarget === "remote" && !hasHealthyRemoteWorkers() && localReady.length >= 2) {
     state.ddpm.computeTarget = "cpu";
     state.ddpm.userSelectedTarget = false;
   }
@@ -140,7 +133,7 @@ function toggleCheckpointSelection(ckptId) {
   const ready = isCheckpointReadyForTarget(ckpt);
   if (!ready) {
     if (state.ddpm.computeTarget === "remote") {
-      if (!isWorkerConnected()) {
+      if (!hasHealthyRemoteWorkers()) {
         showToast("Connect a remote GPU Worker in Worker Pool first, or switch Compute to Local CPU.");
         onOpenWorkerModal();
       } else {
@@ -150,7 +143,7 @@ function toggleCheckpointSelection(ckptId) {
       }
       return;
     }
-    if (ckpt.remote_available && isWorkerConnected()) {
+    if (ckpt.remote_available && hasHealthyRemoteWorkers()) {
       // Smoothly switch to Remote Worker and select this HF checkpoint instead of blocking
       state.ddpm.computeTarget = "remote";
       state.ddpm.userSelectedTarget = true;
@@ -202,7 +195,7 @@ function renderDdpmHeader() {
     const dot = pill.querySelector(".status-dot");
     const lbl = pill.querySelector(".header-compute-label");
     if (dot) {
-      dot.className = `status-dot ${isRemote && isWorkerConnected() ? "status-connected" : "status-local_cpu"}`;
+      dot.className = `status-dot ${isRemote && hasHealthyRemoteWorkers() ? "status-connected" : "status-local_cpu"}`;
     }
     const text = `${modeLabel} · ${available.length} ready`;
     if (lbl) lbl.textContent = text;
@@ -296,7 +289,7 @@ function renderDdpmControls() {
     runBtn.classList.toggle("is-loading", state.ddpm.running);
     runBtn.title = canRun
       ? `Run deterministic ${targetLabel} DDIM (${state.ddpm.ddimSteps} steps) across ${selCount} Scratch Checkpoint${selCount === 1 ? "" : "s"}`
-      : isRemote && !isWorkerConnected()
+      : isRemote && !hasHealthyRemoteWorkers()
         ? "Connect a remote GPU Worker in Worker Pool first, or switch Compute to Local CPU"
         : availCount < 1
           ? "Need at least 1 ready Scratch Checkpoint for this compute target"
@@ -314,7 +307,7 @@ function renderDdpmControls() {
   if (statusEl) {
     if (state.ddpm.running) {
       statusEl.textContent = `Running ${state.ddpm.ddimSteps}-step DDIM on ${targetLabel} across ${selCount} checkpoint${selCount === 1 ? "" : "s"} (seed ${state.ddpm.seed})…`;
-    } else if (isRemote && !isWorkerConnected()) {
+    } else if (isRemote && !hasHealthyRemoteWorkers()) {
       statusEl.textContent =
         "No Remote Worker connected — open Worker Pool to attach a Colab GPU Worker, or switch to Local CPU";
     } else if (availCount < 1) {
@@ -464,7 +457,7 @@ function renderCheckpointOverviewHtml() {
   const available = getAvailableCheckpoints();
 
   const isRemote = state.ddpm.computeTarget === "remote";
-  const workerReady = isWorkerConnected();
+  const workerReady = hasHealthyRemoteWorkers();
   const missingHintHtml =
     available.length < 1
       ? `
@@ -706,7 +699,7 @@ export function bindDdpmEvents() {
   document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.target === "remote" ? "remote" : "cpu";
-      if (target === "remote" && !isWorkerConnected()) {
+      if (target === "remote" && !hasHealthyRemoteWorkers()) {
         showToast("Connect a Remote GPU Worker in Worker Pool to sample DDPM on GPU.");
         onOpenWorkerModal();
         return;

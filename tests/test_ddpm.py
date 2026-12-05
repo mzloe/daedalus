@@ -835,7 +835,7 @@ def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_p
     assert by_id["ddpm-sprites-e50"].remote_available is True
     assert by_id["ddpm-fashion-e30"].remote_available is False
 
-    # Pure routing policy enforces remote-only / local-only constraints without FastAPI
+    # Pure routing policy enforces remote-only / local-only constraints without FastAPI or HTTP
     local_only_decision = resolve_ddpm_execution_target(
         [by_id["ddpm-fashion-e30"]],
         "remote",
@@ -843,7 +843,7 @@ def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_p
         healthy_workers=1,
     )
     assert local_only_decision.use_remote is False
-    assert local_only_decision.error_status == 400
+    assert local_only_decision.error_kind == "local_only"
     assert local_only_decision.error_detail is not None
 
     no_worker_decision = resolve_ddpm_execution_target(
@@ -852,7 +852,7 @@ def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_p
         total_workers=0,
         healthy_workers=0,
     )
-    assert no_worker_decision.error_status == 503
+    assert no_worker_decision.error_kind == "no_worker"
 
     auto_remote = resolve_ddpm_execution_target(
         [by_id["ddpm-sprites-e50"]],
@@ -861,7 +861,7 @@ def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_p
         healthy_workers=1,
     )
     assert auto_remote.use_remote is True
-    assert auto_remote.error_status is None
+    assert auto_remote.error_kind is None
 
 
 def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> None:

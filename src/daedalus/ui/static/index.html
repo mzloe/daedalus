@@ -176,12 +176,12 @@
         <div id="header-compare-bar" class="header-context">
           <div class="header-slot-wrap compare-slot-wrap">
             <div id="header-slot-bar" class="header-slot-bar compare-model-strip" role="list" aria-label="Active Comparison Slots"></div>
-            <button id="add-slot-btn" class="slot-add-btn" type="button" title="Add another model to compare">
+            <button id="add-slot-btn" class="slot-add-btn" type="button" title="Add Comparison Slot">
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                 <line x1="8" y1="3" x2="8" y2="13" />
                 <line x1="3" y1="8" x2="13" y2="8" />
               </svg>
-              <span>Add Model</span>
+              <span>Add Slot</span>
             </button>
           </div>
           <div class="header-right-meta">
@@ -315,7 +315,7 @@
               <span class="hero-wordmark">Daedalus</span>
             </div>
             <p id="generate-hero-subtitle" class="hero-subtitle">Generate images with SDXL 1.0 &amp; fine-tuned Style Adapters.</p>
-            <p id="generate-hero-tip" class="hero-tip">Switch between SDXL Style Adapters or unconditional Scratch DDPM models in the top bar.</p>
+            <p id="generate-hero-tip" class="hero-tip">Switch between SDXL Style Adapters or unconditional Scratch Checkpoints in the top bar.</p>
             <div id="generate-hero-meta" class="chip-row" style="justify-content:center;margin-top:8px;" hidden></div>
           </div>
 
@@ -955,10 +955,10 @@
     </div>
   </div>
 
-  <!-- Anchored Single-Generation Model Picker Popover -->
-  <div id="generate-model-popover" class="popover generate-model-popover" hidden role="dialog" aria-label="Select Generation Model">
+  <!-- Anchored Single-Generation Base Model / Scratch Checkpoint Picker Popover -->
+  <div id="generate-model-popover" class="popover generate-model-popover" hidden role="dialog" aria-label="Select Base Model or Scratch Checkpoint">
     <div class="popover-header">
-      <span class="popover-title">Choose Model</span>
+      <span class="popover-title">Base Model &amp; Scratch Checkpoints</span>
       <button id="generate-model-popover-close" class="icon-btn-sm" type="button" aria-label="Close model picker">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
           <line x1="4" y1="4" x2="12" y2="12" />

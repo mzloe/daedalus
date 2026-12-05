@@ -7,7 +7,15 @@
  */
 
 import { streamComparisonRun, updateComparisonBlind } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import {
+  buildAdapterOptionsHtml,
+  escapeHtml,
+  formatStrength,
+  hasConfiguredRemoteWorkers,
+  shortAdapterName,
+  showToast,
+  state,
+} from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 function makeAnonymousLabel(displayIdx) {
@@ -40,10 +48,6 @@ function autoSizeTextarea(textarea) {
   textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
 }
 
-function formatStrength(val) {
-  return Number(val).toFixed(2).replace(/\.?0+$/, "");
-}
-
 function makeSlotLabel(baseModelId, adapters) {
   const base = state.registry.base_models.find((m) => m.id === baseModelId);
   if (!adapters || !adapters.length) {
@@ -52,13 +56,7 @@ function makeSlotLabel(baseModelId, adapters) {
   }
   const parts = adapters.map((ref) => {
     const adapter = state.registry.style_adapters.find((a) => a.id === ref.adapter_id);
-    const rawName = adapter ? adapter.name : ref.adapter_id;
-    const lower = rawName.toLowerCase();
-    let short = rawName.split(" ")[0];
-    if (lower.includes("pokemon")) short = "Pokemon";
-    else if (lower.includes("league") || lower.includes("lol")) short = "LoL Splash";
-    else if (lower.includes("anime")) short = "Anime";
-    return `${short} · ${formatStrength(ref.strength)}`;
+    return `${shortAdapterName(adapter || { id: ref.adapter_id })} · ${formatStrength(ref.strength)}`;
   });
   return parts.join(" + ");
 }
@@ -80,9 +78,7 @@ function setCompareNotice(notice) {
 }
 
 export function handleCompareWorkerPoolUpdated() {
-  const hasRemoteWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (hasRemoteWorkers && compareNotice?.isUnavailableNotice) {
+  if (hasConfiguredRemoteWorkers() && compareNotice?.isUnavailableNotice) {
     setCompareNotice(null);
   }
 }
@@ -151,7 +147,7 @@ export function renderSlotBar() {
           class="slot-pill compare-model-tab ${isEditing ? "is-editing" : ""}"
           type="button"
           data-slot-index="${idx}"
-          title="Click to configure model ${idx + 1}"
+          title="Click to configure Slot ${idx + 1}"
         >
           <span class="slot-pill-label">${escapeHtml(slot.label)}</span>
           <span class="slot-pill-chevron" aria-hidden="true">
@@ -198,13 +194,13 @@ export function renderSlotBar() {
   });
 
   if (countEl) {
-    countEl.textContent = `${state.slots.length} models`;
+    countEl.textContent = `${state.slots.length} slot${state.slots.length === 1 ? "" : "s"}`;
   }
   const addBtn = document.getElementById("add-slot-btn");
   if (addBtn) {
     const atMax = state.slots.length >= MAX_COMPARISON_SLOTS;
     addBtn.disabled = atMax;
-    addBtn.title = atMax ? `Maximum ${MAX_COMPARISON_SLOTS} Models` : "Add another model to compare";
+    addBtn.title = atMax ? `Maximum ${MAX_COMPARISON_SLOTS} Slots` : "Add Comparison Slot";
   }
 }
 
@@ -247,23 +243,10 @@ function openSlotEditor(slotIndex, anchorEl) {
       )
       .join("");
 
-    const makeAdapterOptions = (selectedId, excludedId = "") =>
-      [
-        `<option value="">None</option>`,
-        ...compatibleAdapters.map((ad) => {
-          const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
-          return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
-        }),
-      ].join("");
-
     const quickPresetButtons = [
       `<button class="slot-preset-chip ${!primary.adapter_id ? "is-active" : ""}" type="button" data-quick-adapter="" data-quick-strength="0.8">Base Only</button>`,
       ...compatibleAdapters.map((ad) => {
-        const lower = ad.name.toLowerCase();
-        let short = ad.name.split(" ")[0];
-        if (lower.includes("pokemon")) short = "Pokemon";
-        else if (lower.includes("league") || lower.includes("lol")) short = "LoL Splash";
-        else if (lower.includes("anime")) short = "Anime";
+        const short = shortAdapterName(ad);
         const isActive = primary.adapter_id === ad.id && !secondary.adapter_id;
         return `<button class="slot-preset-chip ${isActive ? "is-active" : ""}" type="button" data-quick-adapter="${escapeHtml(ad.id)}" data-quick-strength="${escapeHtml(ad.default_strength ?? 0.8)}">${escapeHtml(short)}</button>`;
       }),
@@ -285,7 +268,7 @@ function openSlotEditor(slotIndex, anchorEl) {
 
       <div class="field-block">
         <span class="field-label">Primary Style Adapter</span>
-        <select id="slot-edit-adapter-1" class="field-select">${makeAdapterOptions(primary.adapter_id, secondary.adapter_id)}</select>
+        <select id="slot-edit-adapter-1" class="field-select">${buildAdapterOptionsHtml(compatibleAdapters, primary.adapter_id, secondary.adapter_id)}</select>
         <div class="field-label-row" style="margin-top:4px;${primary.adapter_id ? "" : "opacity:0.48;"}">
           <span>Strength (0.0 – 1.0)</span>
           <span id="slot-edit-strength-1-val" class="mono value-pill">${primary.adapter_id ? Number(primary.strength).toFixed(2) : "Off"}</span>
@@ -299,7 +282,7 @@ function openSlotEditor(slotIndex, anchorEl) {
           ${secondary.adapter_id ? `<span class="mono value-pill">${Number(secondary.strength).toFixed(2)}</span>` : ""}
         </summary>
         <div class="field-block" style="margin-top:8px;">
-          <select id="slot-edit-adapter-2" class="field-select">${makeAdapterOptions(secondary.adapter_id, primary.adapter_id)}</select>
+          <select id="slot-edit-adapter-2" class="field-select">${buildAdapterOptionsHtml(compatibleAdapters, secondary.adapter_id, primary.adapter_id)}</select>
           <div class="field-label-row" style="margin-top:4px;${secondary.adapter_id ? "" : "opacity:0.48;"}">
             <span>Blend Strength (0.0 – 1.0)</span>
             <span id="slot-edit-strength-2-val" class="mono value-pill">${secondary.adapter_id ? Number(secondary.strength).toFixed(2) : "Off"}</span>
@@ -312,7 +295,7 @@ function openSlotEditor(slotIndex, anchorEl) {
         ${
           state.slots.length > 2
             ? `<button id="slot-edit-remove" class="danger-btn-sm" type="button">Remove Slot</button>`
-            : `<span class="section-hint">Compare requires 2+ models</span>`
+            : `<span class="section-hint">Compare requires 2+ Slots</span>`
         }
         <button id="slot-edit-done" class="ghost-btn-sm" type="button">Done</button>
       </div>
@@ -710,9 +693,7 @@ async function submitComparisonRun() {
   }
 
   // Avoid triggering an expected HTTP 503 console error when in offline Local CPU mode
-  const hasRemoteWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (state.mode !== "mock" && !hasRemoteWorkers) {
+  if (state.mode !== "mock" && !hasConfiguredRemoteWorkers()) {
     setCompareNotice({
       kind: "warning",
       title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
