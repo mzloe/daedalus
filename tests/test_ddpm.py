@@ -368,6 +368,9 @@ output_dir: {ckpt_dir}
     )
     train_out = capsys.readouterr()
     assert train_rc == 0
+    assert "[Epoch 01/02]" in train_out.out
+    assert "[Epoch 02/02]" in train_out.out
+    assert "saved " in train_out.out
     assert "OK ddpm train" in train_out.out
     e1 = ckpt_dir / "epoch_001.pt"
     e2 = ckpt_dir / "epoch_002.pt"

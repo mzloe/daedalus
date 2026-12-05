@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sized
+import time
+from collections.abc import Callable, Sized
 from pathlib import Path
 from typing import cast
 
@@ -96,6 +97,8 @@ def train_ddpm(
     synthetic_samples: int = 128,
     data_dir: Path | str = "data",
     dataset_dir: Path | str | None = None,
+    on_dataset_progress: Callable[[int, int], None] | None = None,
+    on_epoch_complete: Callable[[TrainingEpochSummary, int, float], None] | None = None,
 ) -> TrainingSummary:
     """Train a from-scratch DDPM U-Net and save Scratch Checkpoints at milestone epochs."""
     total_epochs = config.epochs if epochs_override is None else epochs_override
@@ -132,6 +135,7 @@ def train_ddpm(
         synthetic=synthetic,
         synthetic_samples=synthetic_samples,
         seed=config.seed,
+        on_progress=on_dataset_progress,
     )
     dataset_len = len(cast(Sized, dataset))
     loader: DataLoader[torch.Tensor] = DataLoader(
@@ -159,6 +163,7 @@ def train_ddpm(
     final_loss = 0.0
 
     for epoch in range(1, total_epochs + 1):
+        epoch_t0 = time.monotonic()
         running_loss = 0.0
         batches_done = 0
         for batch_idx, batch in enumerate(loader):
@@ -198,14 +203,16 @@ def train_ddpm(
             saved_path = save_scratch_checkpoint(ckpt_path, model, meta)
             milestone_paths.append(saved_path)
 
-        epoch_history.append(
-            TrainingEpochSummary(
-                epoch=epoch,
-                mean_loss=mean_loss,
-                batches=batches_done,
-                checkpoint_path=saved_path,
-            )
+        epoch_elapsed = time.monotonic() - epoch_t0
+        epoch_summary = TrainingEpochSummary(
+            epoch=epoch,
+            mean_loss=mean_loss,
+            batches=batches_done,
+            checkpoint_path=saved_path,
         )
+        epoch_history.append(epoch_summary)
+        if on_epoch_complete is not None:
+            on_epoch_complete(epoch_summary, total_epochs, epoch_elapsed)
 
     return TrainingSummary(
         config_name=config.name,

@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sized
+from collections.abc import Callable, Sized
 from pathlib import Path
 from typing import cast
 
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
+from torchvision.transforms.functional import pil_to_tensor  # type: ignore[import-untyped]
 
 from daedalus.ddpm.records import DdpmError
 from daedalus.registry import ChannelCount, DdpmDatasetKind
 
 _IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+
+
+def _pil_to_normalized_tensor(
+    img: Image.Image,
+    *,
+    in_channels: ChannelCount,
+    image_size: int,
+    resampling: Image.Resampling,
+) -> torch.Tensor:
+    """Convert a PIL image to a contiguous (C, H, W) float32 tensor in [-1, 1]."""
+    mode = "L" if in_channels == 1 else "RGB"
+    resized = img.convert(mode).resize((image_size, image_size), resampling)
+    tensor = cast(torch.Tensor, pil_to_tensor(resized)).float()
+    return (tensor / 127.5) - 1.0
 
 
 class TensorImageDataset(Dataset[torch.Tensor]):
@@ -57,21 +72,13 @@ class ImageFolderDataset(Dataset[torch.Tensor]):
         return len(self._paths)
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        mode = "L" if self._in_channels == 1 else "RGB"
         with Image.open(self._paths[index]) as raw:
-            img = raw.convert(mode).resize(
-                (self._image_size, self._image_size), Image.Resampling.NEAREST
+            return _pil_to_normalized_tensor(
+                raw,
+                in_channels=self._in_channels,
+                image_size=self._image_size,
+                resampling=Image.Resampling.NEAREST,
             )
-            byte_tensor = torch.ByteTensor(list(img.tobytes()))
-            if self._in_channels == 1:
-                tensor = byte_tensor.view(1, self._image_size, self._image_size).float()
-            else:
-                tensor = (
-                    byte_tensor.view(self._image_size, self._image_size, 3)
-                    .permute(2, 0, 1)
-                    .float()
-                )
-        return (tensor / 127.5) - 1.0
 
 
 class _TorchvisionImageAdapter(Dataset[torch.Tensor]):
@@ -93,20 +100,12 @@ class _TorchvisionImageAdapter(Dataset[torch.Tensor]):
 
     def __getitem__(self, index: int) -> torch.Tensor:
         pil_img, _ = self._inner[index]
-        mode = "L" if self._in_channels == 1 else "RGB"
-        resized = pil_img.convert(mode).resize(
-            (self._image_size, self._image_size), Image.Resampling.BILINEAR
+        return _pil_to_normalized_tensor(
+            pil_img,
+            in_channels=self._in_channels,
+            image_size=self._image_size,
+            resampling=Image.Resampling.BILINEAR,
         )
-        byte_tensor = torch.ByteTensor(list(resized.tobytes()))
-        if self._in_channels == 1:
-            tensor = byte_tensor.view(1, self._image_size, self._image_size).float()
-        else:
-            tensor = (
-                byte_tensor.view(self._image_size, self._image_size, 3)
-                .permute(2, 0, 1)
-                .float()
-            )
-        return (tensor / 127.5) - 1.0
 
 
 def make_synthetic_dataset(
@@ -186,6 +185,7 @@ def _load_hf_pixel_sprites(
     in_channels: ChannelCount,
     image_size: int,
     max_samples: int | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> TensorImageDataset:
     try:
         from datasets import load_dataset  # type: ignore[import-not-found]
@@ -198,21 +198,23 @@ def _load_hf_pixel_sprites(
 
     ds = load_dataset("jiovine/pixel-art-nouns", split="train")
     limit = len(ds) if max_samples is None else min(len(ds), max_samples)
-    mode = "L" if in_channels == 1 else "RGB"
-    tensors: list[torch.Tensor] = []
+    if limit < 1:
+        raise DdpmError("Hugging Face pixel_sprites dataset returned zero images.")
+
+    buffer = torch.empty((limit, in_channels, image_size, image_size), dtype=torch.float32)
+    report_every = max(1, min(5000, limit // 5 or 1))
     for i in range(limit):
         item = ds[i]
-        pil_img = item["image"]
-        resized = pil_img.convert(mode).resize((image_size, image_size), Image.Resampling.NEAREST)
-        byte_tensor = torch.ByteTensor(list(resized.tobytes()))
-        if in_channels == 1:
-            t = byte_tensor.view(1, image_size, image_size).float()
-        else:
-            t = byte_tensor.view(image_size, image_size, 3).permute(2, 0, 1).float()
-        tensors.append((t / 127.5) - 1.0)
-    if not tensors:
-        raise DdpmError("Hugging Face pixel_sprites dataset returned zero images.")
-    return TensorImageDataset(torch.stack(tensors, dim=0))
+        buffer[i] = _pil_to_normalized_tensor(
+            item["image"],
+            in_channels=in_channels,
+            image_size=image_size,
+            resampling=Image.Resampling.NEAREST,
+        )
+        done = i + 1
+        if on_progress is not None and (done == limit or done % report_every == 0):
+            on_progress(done, limit)
+    return TensorImageDataset(buffer)
 
 
 def load_ddpm_dataset(
@@ -225,6 +227,7 @@ def load_ddpm_dataset(
     synthetic: bool = False,
     synthetic_samples: int = 128,
     seed: int = 42,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Dataset[torch.Tensor]:
     """Load Fashion-MNIST, local/HF Pixel Sprites, or a deterministic synthetic dataset."""
     if synthetic:
@@ -270,6 +273,10 @@ def load_ddpm_dataset(
                 in_channels=in_channels,
                 image_size=image_size,
             )
-        return _load_hf_pixel_sprites(in_channels=in_channels, image_size=image_size)
+        return _load_hf_pixel_sprites(
+            in_channels=in_channels,
+            image_size=image_size,
+            on_progress=on_progress,
+        )
 
     raise DdpmError(f"Unsupported DDPM dataset '{dataset}'")

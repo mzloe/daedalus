@@ -413,6 +413,7 @@ def prepare_lol_dataset(
     captioner: CaptionerKind | SplashCaptioner = "template",
     fetcher: ImageFetcher | None = None,
     cdn_base_url: str = DEFAULT_DDRAGON_CDN,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> PreparedDatasetSummary:
     """Fetch Riot Data Dragon splash arts, caption them, and write `metadata.jsonl`."""
     if limit is not None and limit < 1:
@@ -458,6 +459,7 @@ def prepare_lol_dataset(
     manifest_entries: list[CaptionManifestEntry] = []
     written_files: list[str] = []
 
+    target_total = min(len(specs), limit) if limit is not None else len(specs)
     http_client: httpx.Client | None = (
         httpx.Client(follow_redirects=True) if fetcher is None else None
     )
@@ -486,6 +488,8 @@ def prepare_lol_dataset(
             manifest_entries.append(
                 CaptionManifestEntry(file_name=spec.file_name, text=caption_text)
             )
+            if on_progress is not None:
+                on_progress(len(manifest_entries), target_total, spec.file_name)
     finally:
         if http_client is not None:
             http_client.close()
