@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import json
 import random
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,32 @@ from daedalus.registry.records import LoraConfig, LoraDatasetKind, MixedPrecisio
 DEFAULT_SDXL_BASE_MODEL = "stabilityai/stable-diffusion-xl-base-1.0"
 DEFAULT_SDXL_FP16_VAE = "madebyollin/sdxl-vae-fp16-fix"
 SDXL_UNET_LORA_TARGETS: tuple[str, ...] = ("to_k", "to_q", "to_v", "to_out.0")
+
+
+def normalize_peft_unet_lora_state_dict[T](
+    state_dict: Mapping[str, T],
+) -> dict[str, T]:
+    """Strip PEFT `base_model.model.` wrapper prefixes before `save_lora_weights`.
+
+    When a diffusers UNet is wrapped with `peft.get_peft_model`, `get_peft_model_state_dict`
+    emits keys prefixed with `base_model.model.` (or `unet.base_model.model.`). Passing those
+    directly to `StableDiffusionXLPipeline.save_lora_weights(unet_lora_layers=...)` produces
+    `unet.base_model.model.*` keys that fail to match UNet target modules on `load_lora_weights`.
+    """
+    cleaned: dict[str, T] = {}
+    for key, value in state_dict.items():
+        if key.startswith("unet.base_model.model."):
+            normalized_key = key[len("unet.base_model.model.") :]
+        elif key.startswith("base_model.model."):
+            normalized_key = key[len("base_model.model.") :]
+        else:
+            normalized_key = key
+        if normalized_key in cleaned:
+            raise LoraPipelineError(
+                f"Duplicate UNet LoRA key '{normalized_key}' after stripping PEFT wrapper prefix."
+            )
+        cleaned[normalized_key] = value
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -544,8 +571,10 @@ def _train_sdxl_lora_gpu(config: LoraConfig, plan: LoraTrainingPlan) -> tuple[Pa
         flush=True,
     )
     plan.output_dir.mkdir(parents=True, exist_ok=True)
-    unet_lora_state = diffusers_utils.convert_state_dict_to_diffusers(
-        peft_mod.get_peft_model_state_dict(unet)
+    unet_lora_state = normalize_peft_unet_lora_state_dict(
+        diffusers_utils.convert_state_dict_to_diffusers(
+            peft_mod.get_peft_model_state_dict(unet)
+        )
     )
     diffusers_mod.StableDiffusionXLPipeline.save_lora_weights(
         save_directory=str(plan.output_dir),

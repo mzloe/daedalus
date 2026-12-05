@@ -172,6 +172,7 @@ def _handle_worker(args: argparse.Namespace) -> int:
         token=token,
         mock=bool(args.mock),
         worker_label=args.label,
+        preload=bool(args.preload),
     )
     try:
         launch_worker(config)
@@ -753,6 +754,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--mock",
         action="store_true",
         help="Serve deterministic mock outputs.",
+    )
+    worker_parser.add_argument(
+        "--preload",
+        action="store_true",
+        help="Eagerly download and load the SDXL Base Model into GPU VRAM at startup.",
     )
     worker_parser.set_defaults(handler=_handle_worker)
 
