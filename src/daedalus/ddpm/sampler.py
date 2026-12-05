@@ -6,12 +6,19 @@ import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import torch
 from PIL import Image, ImageDraw
 
 from daedalus.ddpm.checkpoint import format_dataset_label, load_scratch_checkpoint
-from daedalus.ddpm.records import DdimSampleResult, DdpmError, NoiseSchedule
+from daedalus.ddpm.records import (
+    DdimSampleResult,
+    DdpmError,
+    DdpmSampleOptions,
+    DdpmSlotRunInput,
+    NoiseSchedule,
+)
 from daedalus.ddpm.schedule import (
     build_ddim_timesteps,
     build_noise_schedule,
@@ -254,71 +261,54 @@ def sample_checkpoint(
     )
 
 
-def compare_checkpoints_and_save_run(
-    checkpoint_specs: Sequence[tuple[str, str, Path | str]],
+def save_ddpm_run(
+    slot_inputs: Sequence[DdpmSlotRunInput],
     *,
     runs_dir: Path | str,
-    ddim_steps: int = 50,
-    seed: int = 42,
-    grid_size: str = "2x2",
-    capture_strip: bool = True,
-    strip_frames: int = 7,
-    device: str | torch.device = "cpu",
+    options: DdpmSampleOptions,
+    execution_mode: Literal["local", "remote"] = "local",
     title: str | None = None,
-) -> tuple[RunRecord, tuple[DdimSampleResult, ...]]:
-    """Sample 1+ Scratch Checkpoints from a shared seed and persist as a canonical DDPM Run.
+    extra_fields: Sequence[tuple[str, str]] = (),
+) -> RunRecord:
+    """Persist 1+ normalized Scratch DDPM Slot outputs as a canonical DDPM Run on disk."""
+    if not slot_inputs:
+        raise DdpmError("At least one Scratch Checkpoint is required to save a DDPM Run.")
 
-    Each item in `checkpoint_specs` is `(checkpoint_id, display_label, checkpoint_path)`.
-    """
-    if not checkpoint_specs:
-        raise DdpmError("At least one Scratch Checkpoint is required for DDIM sampling.")
-
-    rows, cols = parse_grid_spec(grid_size)
-    results: list[DdimSampleResult] = []
+    rows, cols = parse_grid_spec(options.grid_size)
     slot_outputs: list[RunSlotOutput] = []
     slot_images: dict[int, Image.Image] = {}
     slot_strips: dict[int, Image.Image] = {}
 
-    for slot_idx, (ckpt_id, label, ckpt_path) in enumerate(checkpoint_specs):
-        res = sample_checkpoint(
-            ckpt_path,
-            ddim_steps=ddim_steps,
-            seed=seed,
-            grid_rows=rows,
-            grid_cols=cols,
-            capture_strip=capture_strip,
-            strip_frames=strip_frames,
-            device=device,
-        )
-        results.append(res)
+    for slot_idx, item in enumerate(slot_inputs):
         image_rel = f"slots/slot_{slot_idx:02d}.png"
-        strip_rel = f"strips/slot_{slot_idx:02d}_strip.png" if res.strip_image is not None else None
-        slot_images[slot_idx] = res.grid_image
-        if res.strip_image is not None:
-            slot_strips[slot_idx] = res.strip_image
+        strip_rel = (
+            f"strips/slot_{slot_idx:02d}_strip.png" if item.strip_image is not None else None
+        )
+        slot_images[slot_idx] = item.grid_image
+        if item.strip_image is not None:
+            slot_strips[slot_idx] = item.strip_image
 
-        effective_label = label.strip() or (
-            res.checkpoint_meta.name
-            or f"Epoch {res.checkpoint_meta.epoch} ({res.checkpoint_meta.noise_schedule})"
+        effective_label = item.label.strip() or (
+            item.meta.name or f"Epoch {item.meta.epoch} ({item.meta.noise_schedule})"
         )
         slot_outputs.append(
             RunSlotOutput(
                 slot=RunSlotConfig(
                     slot_index=slot_idx,
                     label=effective_label,
-                    scratch_checkpoint_id=ckpt_id,
+                    scratch_checkpoint_id=item.checkpoint_id,
                 ),
                 image_relpath=image_rel,
                 strip_relpath=strip_rel,
-                elapsed_seconds=round(res.elapsed_seconds, 3),
-                worker_label="local-cpu" if str(device) == "cpu" else str(device),
+                elapsed_seconds=round(item.elapsed_seconds, 3),
+                worker_label=item.worker_label,
             )
         )
 
-    first_meta = results[0].checkpoint_meta
+    first_meta = slot_inputs[0].meta
     now = datetime.now(UTC)
-    epochs_label = " vs ".join(f"E{r.checkpoint_meta.epoch}" for r in results)
-    unique_datasets = list(dict.fromkeys(r.checkpoint_meta.dataset for r in results))
+    epochs_label = " vs ".join(f"E{item.meta.epoch}" for item in slot_inputs)
+    unique_datasets = list(dict.fromkeys(item.meta.dataset for item in slot_inputs))
     datasets_label = " + ".join(format_dataset_label(ds) for ds in unique_datasets)
     resolved_title = (
         title.strip()
@@ -337,7 +327,19 @@ def compare_checkpoints_and_save_run(
     prompt_desc = (
         f"Unconditional {first_meta.in_channels}x{first_meta.image_size}x{first_meta.image_size} "
         f"{first_meta.dataset} · {first_meta.noise_schedule} DDIM "
-        f"({ddim_steps} steps, {rows}x{cols})"
+        f"({options.ddim_steps} steps, {rows}x{cols})"
+    )
+    base_extra: list[tuple[str, str]] = [
+        ("dataset", first_meta.dataset),
+        ("noise_schedule", first_meta.noise_schedule),
+        ("grid_size", f"{rows}x{cols}"),
+        ("in_channels", str(first_meta.in_channels)),
+        *extra_fields,
+    ]
+    resolved_notes = (
+        f"Deterministic {'remote Worker' if execution_mode == 'remote' else 'CPU'} DDIM "
+        f"{'comparison' if len(slot_inputs) > 1 else 'sampling'} across {len(slot_inputs)} "
+        "Scratch Checkpoint(s)."
     )
     manifest = RunManifest(
         run_id=run_id,
@@ -347,28 +349,88 @@ def compare_checkpoints_and_save_run(
         parameters=RunParameters(
             prompt=prompt_desc,
             negative_prompt="",
-            seed=seed,
-            steps=ddim_steps,
+            seed=options.seed,
+            steps=options.ddim_steps,
             guidance_scale=1.0,
             resolution=first_meta.image_size,
-            capture_strip=capture_strip,
-            execution_mode="local",
-            extra=(
-                ("dataset", first_meta.dataset),
-                ("noise_schedule", first_meta.noise_schedule),
-                ("grid_size", f"{rows}x{cols}"),
-                ("in_channels", str(first_meta.in_channels)),
-            ),
+            capture_strip=options.capture_strip,
+            execution_mode=execution_mode,
+            extra=tuple(base_extra),
         ),
         slots=tuple(slot_outputs),
-        notes=f"Deterministic CPU DDIM comparison across {len(results)} Scratch Checkpoint(s).",
+        notes=resolved_notes,
     )
 
-    record = save_run(
+    return save_run(
         manifest,
         runs_dir=base_runs_dir,
         slot_images=slot_images,
         slot_strips=slot_strips if slot_strips else None,
         origin="local",
+    )
+
+
+def compare_checkpoints_and_save_run(
+    checkpoint_specs: Sequence[tuple[str, str, Path | str]],
+    *,
+    runs_dir: Path | str,
+    options: DdpmSampleOptions | None = None,
+    ddim_steps: int = 50,
+    seed: int = 42,
+    grid_size: str = "2x2",
+    capture_strip: bool = True,
+    strip_frames: int = 7,
+    device: str | torch.device = "cpu",
+    title: str | None = None,
+) -> tuple[RunRecord, tuple[DdimSampleResult, ...]]:
+    """Sample 1+ Scratch Checkpoints from a shared seed and persist as a canonical DDPM Run.
+
+    Each item in `checkpoint_specs` is `(checkpoint_id, display_label, checkpoint_path)`.
+    """
+    if not checkpoint_specs:
+        raise DdpmError("At least one Scratch Checkpoint is required for DDIM sampling.")
+
+    opts = options or DdpmSampleOptions(
+        ddim_steps=ddim_steps,
+        seed=seed,
+        grid_size=grid_size,
+        capture_strip=capture_strip,
+        strip_frames=strip_frames,
+    )
+    rows, cols = parse_grid_spec(opts.grid_size)
+    results: list[DdimSampleResult] = []
+    slot_inputs: list[DdpmSlotRunInput] = []
+    worker_label = "local-cpu" if str(device) == "cpu" else str(device)
+
+    for ckpt_id, label, ckpt_path in checkpoint_specs:
+        res = sample_checkpoint(
+            ckpt_path,
+            ddim_steps=opts.ddim_steps,
+            seed=opts.seed,
+            grid_rows=rows,
+            grid_cols=cols,
+            capture_strip=opts.capture_strip,
+            strip_frames=opts.strip_frames,
+            device=device,
+        )
+        results.append(res)
+        slot_inputs.append(
+            DdpmSlotRunInput(
+                checkpoint_id=ckpt_id,
+                label=label,
+                meta=res.checkpoint_meta,
+                grid_image=res.grid_image,
+                strip_image=res.strip_image,
+                elapsed_seconds=res.elapsed_seconds,
+                worker_label=worker_label,
+            )
+        )
+
+    record = save_ddpm_run(
+        slot_inputs,
+        runs_dir=runs_dir,
+        options=opts,
+        execution_mode="local",
+        title=title,
     )
     return record, tuple(results)

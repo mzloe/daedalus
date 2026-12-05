@@ -4,7 +4,7 @@ Compare lets a user configure 2 to N active Comparison Slots in the top bar (bar
 
 ## Sub-features
 
-- `compare-slot-pills` renders active Comparison Slots (`#header-slot-bar`) and `+ Add Slot` (`#add-slot-btn`); clicking a pill opens `#slot-editor-popover` to adjust Base Model, Primary/Secondary Style Adapters (2-adapter blend, strength `0.0–1.0`), or remove a Slot (enforcing at least 2 Slots).
+- `compare-slot-pills` renders sleek borderless model selector tabs separated by subtle `vs` dividers inside `#header-slot-bar` plus `+ Add Model` (`#add-slot-btn`) and live compute status (`#compare-compute-btn`); clicking any model tab opens `#slot-editor-popover` with quick style preset chips, primary adapter + strength slider (`0.0–1.0`), collapsible `#slot-blend-details` (`#slot-blend-toggle`) for a 2-adapter blend, or Slot removal (enforcing at least 2 Slots on Compare; single-image generation lives on `#nav-generate`).
 - `compare-hero-composer` renders the centered Daedalus landing hero, clickable starter prompt chips, synced Blind Mode toggles (`#composer-blind-toggle` & `#composer-blind-pill`), inline notice banner (`#compare-notice-banner` for Local CPU guidance or validation errors), and `#composer-box` with collapsed `#composer-settings-popover`.
 - `compare-live-execution` dispatches `POST /api/compare/run` (NDJSON streaming `plan`, `slot_started`, `slot_completed`, `run_saved`, `error`), transitions from hero to `#compare-arena-grid`, streams each Slot's generated PNG and optional denoising progression strip (`#compare-strips-section`, clickable for Lightbox zoom), and automatically persists the completed Run to disk while refreshing the sidebar Recent Runs & Runs Gallery immediately.
 - `compare-blind-mode` masks Slot identities behind randomized `Model A`, `Model B`, `Model C`, ... labels (`data-blind-masked="true"`) with full-width per-pane `#arena-vote-btn-<idx>` buttons and centered `#arena-tie-btn` / `#arena-reveal-btn` / `#arena-reset-btn`; voting stays masked while persisting via `POST /api/compare/{run_id}/blind`, and clicking Reveal uncovers every true Slot config, highlights `.arena-pane.is-winner`, and persists the revealed state + blind order + winner to `manifest.json`.
@@ -12,7 +12,7 @@ Compare lets a user configure 2 to N active Comparison Slots in the top bar (bar
 
 ## How to get to it (user POV)
 
-- Launch `daedalus ui --mock` for instant deterministic zero-GPU live Comparisons (or `daedalus ui` in Local CPU mode to verify the inline Worker Pool / `--mock` notice). Compare is the initial default view, or click `Compare` / `+ New Comparison` in the left sidebar.
+- Launch `daedalus ui --mock` for instant deterministic zero-GPU live Comparisons (or `daedalus ui` in Local CPU mode to verify the inline Worker Pool / `--mock` notice), then click `Compare` (`#nav-compare`) in the left sidebar.
 
 ## Driving it with verify_daedalus.py
 

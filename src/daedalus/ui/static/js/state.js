@@ -3,7 +3,7 @@
  */
 
 export const state = {
-  view: "compare", // "compare" | "gallery" | "benchmark" | "ddpm"
+  view: "generate", // "generate" | "compare" | "gallery" | "benchmark" | "ddpm"
   sidebarCollapsed: false,
   mode: "local",
   version: "0.1.0",
@@ -33,6 +33,34 @@ export const state = {
     scratch_checkpoints: 0,
   },
   starterPrompts: [],
+
+  // Single-Image Generate workspace state
+  generate: {
+    modelKind: "sdxl", // "sdxl" | "ddpm"
+    baseModelId: "sdxl-base-1.0",
+    adapters: [], // [{ adapter_id, strength }]
+    checkpointId: null,
+    computeTarget: "cpu", // "cpu" | "remote"
+    userSelectedTarget: false,
+    params: {
+      prompt: "",
+      negative_prompt: "blurry, low quality, deformed, watermark",
+      seed: 42,
+      steps: 25,
+      guidance_scale: 7.5,
+      resolution: 768,
+      capture_strip: false,
+    },
+    ddpmParams: {
+      seed: 42,
+      ddimSteps: 50,
+      gridSize: "2x2",
+      captureStrip: true,
+    },
+    running: false,
+    activeResult: null, // null -> hero state; object -> single-image output state
+    notice: null,
+  },
 
   // Compare state
   slots: [],
@@ -74,6 +102,9 @@ export const state = {
     ddimSteps: 50,
     gridSize: "2x2",
     captureStrip: true,
+    computeTarget: "cpu", // "cpu" | "remote"
+    userSelectedTarget: false,
+    workerConnected: false,
     running: false,
     lastRun: null,
     error: null,
@@ -111,6 +142,43 @@ export function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+export function formatStrength(val) {
+  return Number(val).toFixed(2).replace(/\.?0+$/, "");
+}
+
+export function shortAdapterName(adapter) {
+  const rawName = adapter?.name || adapter?.id || "";
+  const lower = rawName.toLowerCase();
+  if (lower.includes("pokemon")) return "Pokemon";
+  if (lower.includes("league") || lower.includes("lol")) return "LoL Splash";
+  if (lower.includes("anime")) return "Anime";
+  return rawName.split(" ")[0] || "Adapter";
+}
+
+export function buildAdapterOptionsHtml(compatibleAdapters, selectedId, excludedId = "") {
+  return [
+    `<option value="">None</option>`,
+    ...compatibleAdapters.map((ad) => {
+      const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
+      return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
+    }),
+  ].join("");
+}
+
+export function hasConfiguredRemoteWorkers() {
+  return (
+    (state.workerPool?.total_workers ?? 0) > 0 ||
+    (state.workerStatus?.active_workers ?? 0) > 0
+  );
+}
+
+export function hasHealthyRemoteWorkers() {
+  return (
+    (state.workerPool?.healthy_workers ?? 0) > 0 ||
+    Boolean(state.ddpm?.workerConnected)
+  );
 }
 
 export function formatShortTimestamp(isoString) {

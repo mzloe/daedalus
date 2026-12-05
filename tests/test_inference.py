@@ -149,7 +149,11 @@ def test_plan_comparison_validates_n_slots_blends_and_shared_parameters() -> Non
     [
         ({"prompt": "   "}, "prompt"),
         (
-            {"slots": (SlotSpec(base_model_id="sdxl-base-1.0"),)},
+            {"slots": ()},
+            "at least 1",
+        ),
+        (
+            {"slots": (SlotSpec(base_model_id="sdxl-base-1.0"),), "blind_mode": True},
             "at least 2",
         ),
         (
@@ -799,6 +803,77 @@ def test_blind_mode_tie_persists_through_manifest_and_api(tmp_path: Path) -> Non
     assert reloaded.manifest.blind_state is not None
     assert reloaded.manifest.blind_state.tie is True
     assert reloaded.manifest.blind_state.revealed is True
+
+
+def test_single_slot_generation_plan_and_api_run_persists_run(tmp_path: Path) -> None:
+    """1-Slot generation succeeds through planner and /api/compare while Blind Mode requires >=2."""
+    registry = _sample_registry()
+    req = ComparisonRequest(
+        prompt="a solitary ember fox beside a lantern",
+        seed=101,
+        steps=20,
+        guidance_scale=7.0,
+        resolution=768,
+        capture_strip=True,
+        blind_mode=False,
+        slots=(
+            SlotSpec(
+                base_model_id="sdxl-base-1.0",
+                adapters=(AdapterWeight("pokemon-sdxl-lora", 0.8),),
+            ),
+        ),
+    )
+    plan = plan_comparison(req, registry)
+    assert len(plan.slots) == 1
+    assert plan.slots[0].label == "Pokemon · 0.8"
+    assert plan.blind.enabled is False
+    assert plan.blind.display_order == (0,)
+    assert plan.blind.revealed is True
+
+    client, runs_dir = _make_studio_client(tmp_path, mode="mock")
+
+    # 1-Slot + Blind Mode is rejected cleanly
+    blind_single = client.post(
+        "/api/compare/plan",
+        json={
+            "prompt": "a solitary ember fox beside a lantern",
+            "blind_mode": True,
+            "slots": [{"base_model_id": "sdxl-base-1.0", "adapters": []}],
+        },
+    )
+    assert blind_single.status_code == 400
+    assert "at least 2" in blind_single.json()["detail"]
+
+    # 1-Slot single generation executes and persists cleanly
+    resp = client.post(
+        "/api/compare/run",
+        json={
+            "prompt": "a solitary ember fox beside a lantern",
+            "seed": 101,
+            "steps": 20,
+            "guidance_scale": 7.0,
+            "resolution": 768,
+            "capture_strip": True,
+            "blind_mode": False,
+            "slots": [
+                {
+                    "base_model_id": "sdxl-base-1.0",
+                    "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+                }
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+    saved = next(ev for ev in events if ev["event"] == "run_saved")
+    assert saved["completed_slots"] == 1
+    assert saved["total_slots"] == 1
+    assert len(saved["run"]["slots"]) == 1
+    reloaded = load_run(runs_dir / saved["run_id"])
+    assert len(reloaded.manifest.slots) == 1
+    assert (reloaded.root_dir / "slots/slot_00.png").is_file()
+    assert (reloaded.root_dir / "strips/slot_00_strip.png").is_file()
+
 
 
 

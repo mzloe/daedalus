@@ -326,7 +326,7 @@ def seed_sample_runs(runs_dir: Path, showcase_dir: Path) -> list[str]:
                 slot=RunSlotConfig(
                     slot_index=0,
                     label="Epoch 15 (Cosine)",
-                    scratch_checkpoint_id="ddpm-fashion-e15",
+                    scratch_checkpoint_id="ddpm-sprites-e15",
                 ),
                 image_relpath="slots/slot_00.png",
                 strip_relpath="strips/slot_00_strip.png",
@@ -605,14 +605,24 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
         page.on("console", _on_console)
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-        # 1. Initial Compare Hero State & Full-Bleed Shell Geometry
+        # 0. Initial Generate Landing Hero & Full-Bleed Shell Geometry
         page.goto(url, wait_until="networkidle", timeout=30000)
         page.locator("#sidebar").wait_for(state="visible", timeout=15000)
-        page.locator("#composer-box").wait_for(state="visible", timeout=15000)
-        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
+        page.locator("#view-generate.is-active").wait_for(state="visible", timeout=15000)
+        page.locator("#generate-model-btn").wait_for(state="visible", timeout=15000)
         page.locator("#sidebar-recent-runs .recent-run-item").first.wait_for(
             state="visible", timeout=15000
         )
+        page.wait_for_timeout(250)
+
+        shot_0 = proof_dir / "00_generate_hero_initial.png"
+        page.screenshot(path=str(shot_0))
+        screenshots.append(str(shot_0))
+
+        # 1. Navigate to Compare Hero State & verify Full-Bleed Shell Geometry
+        page.locator("#nav-compare").click()
+        page.locator("#composer-box").wait_for(state="visible", timeout=15000)
+        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
         page.wait_for_timeout(300)
 
         sidebar_box = page.locator("#sidebar").bounding_box()
@@ -865,8 +875,11 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
         page.locator("#benchmark-workspace").wait_for(state="visible", timeout=10000)
         page.locator("#nav-ddpm").click()
         page.locator("#ddpm-workspace").wait_for(state="visible", timeout=10000)
-        assertions["ddpm_workspace_shows_checkpoints"] = (
-            "Fashion-MNIST" in page.locator("#ddpm-workspace").inner_text()
+        page.locator("#ddpm-checkpoint-cards").wait_for(state="visible", timeout=10000)
+        ddpm_text = page.locator("#ddpm-workspace").inner_text()
+        assertions["ddpm_workspace_shows_checkpoints"] = "Pixel Sprites" in ddpm_text
+        assertions["ddpm_no_not_on_disk_placeholder_cards"] = (
+            "Not on Disk" not in page.locator("#ddpm-checkpoint-cards").inner_text()
         )
 
         browser.close()
@@ -910,6 +923,7 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
         and assertions["live_disk_refresh_discovered_4th_run"]
         and assertions["sidebar_recent_runs_updated_to_4"]
         and assertions["ddpm_workspace_shows_checkpoints"]
+        and assertions["ddpm_no_not_on_disk_placeholder_cards"]
         and disk_checks["total_runs_on_disk"] == 4
         and disk_checks["benchmark_csv_exists"]
         and disk_checks["live_run_png_exists"]
@@ -936,6 +950,7 @@ def cmd_drive_ddpm(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).resolve()
     state = _load_state(state_dir)
     url = str(state["url"])
+    registry_path = Path(state["registry_path"])
     runs_dir = Path(state["runs_dir"])
     showcase_dir = Path(state["showcase_dir"])
     proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
@@ -944,6 +959,288 @@ def cmd_drive_ddpm(args: argparse.Namespace) -> int:
     before_ids = {
         r.manifest.run_id for r in list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
     }
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+    worker_proc: subprocess.Popen[bytes] | None = None
+
+    try:
+        worker_tok = "verify-ddpm-worker-token-01"
+        worker_proc, worker_url, _, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host="127.0.0.1",
+            label="DDPM Remote Worker",
+            token=worker_tok,
+            slug="ddpm_worker",
+        )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                executable_path=CHROMIUM_PATH,
+                headless=True,
+                args=["--no-sandbox", "--disable-gpu"],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+            )
+            page = context.new_page()
+
+            def _on_console(msg: Any) -> None:
+                if msg.type == "error":
+                    console_errors.append(str(msg.text))
+
+            page.on("console", _on_console)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1. Navigate to Scratch DDPM Workspace
+            page.goto(url, wait_until="networkidle", timeout=30000)
+            page.locator("#nav-ddpm").click()
+            page.locator("#view-ddpm.is-active").wait_for(state="visible", timeout=15000)
+            page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").first.wait_for(
+                state="visible", timeout=15000
+            )
+            page.wait_for_timeout(300)
+
+            avail_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").count()
+            selected_pills = page.locator(
+                "#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-selected"
+            ).count()
+            assertions["available_checkpoint_pills"] = avail_pills
+            assertions["initial_selected_pills"] = selected_pills
+            assertions["control_bar_visible"] = page.locator("#ddpm-control-bar").is_visible()
+            assertions["no_not_on_disk_placeholder_cards"] = (
+                "Not on Disk" not in page.locator("#ddpm-checkpoint-cards").inner_text()
+            )
+
+            shot_1 = proof_dir / "ddpm_01_workspace_initial.png"
+            page.screenshot(path=str(shot_1))
+            screenshots.append(str(shot_1))
+
+            # 2. Configure shared seed, DDIM steps, grid size, and denoising strip, then run on CPU
+            page.locator("#ddpm-seed").fill(str(args.seed))
+            page.locator("#ddpm-steps").evaluate(
+                f"""(el) => {{
+                    el.value = "{int(args.steps)}";
+                    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+                }}"""
+            )
+            page.locator('#ddpm-grid-size [data-grid="2x2"]').click()
+            if not page.locator("#ddpm-capture-strip").is_checked():
+                page.locator("#ddpm-capture-strip").check()
+            page.wait_for_timeout(150)
+
+            page.locator("#ddpm-run-btn").click()
+            page.locator("#ddpm-results-grid img").first.wait_for(state="visible", timeout=60000)
+            page.locator("#ddpm-strips img").first.wait_for(state="visible", timeout=60000)
+            page.wait_for_timeout(350)
+
+            saved_run_id = page.locator("#ddpm-run-header").get_attribute("data-ddpm-run-id")
+            assertions["saved_run_id"] = saved_run_id
+            assertions["ddpm_grids_loaded"] = page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.querySelectorAll('#ddpm-results-grid img'));
+                    return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+                }"""
+            )
+            assertions["ddpm_strips_loaded_unclipped"] = page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.querySelectorAll('#ddpm-strips img'));
+                    return imgs.length >= 2 && imgs.every(i => {
+                        const r = i.getBoundingClientRect();
+                        return (
+                            i.complete
+                            && i.naturalWidth > 0
+                            && r.width > r.height * 2
+                            && r.height > 40
+                        );
+                    });
+                }"""
+            )
+
+            shot_2 = proof_dir / "ddpm_02_live_comparison.png"
+            page.screenshot(path=str(shot_2))
+            screenshots.append(str(shot_2))
+
+            # Scroll down to capture full denoising strips clearly
+            page.locator("#ddpm-strips-section").scroll_into_view_if_needed()
+            page.wait_for_timeout(200)
+            shot_2b = proof_dir / "ddpm_03_denoising_strips.png"
+            page.screenshot(path=str(shot_2b))
+            screenshots.append(str(shot_2b))
+
+            # 3. Click first denoising strip to verify Lightbox zoom
+            page.locator("#ddpm-strips .ddpm-strip-trigger").first.click()
+            page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
+            page.wait_for_timeout(200)
+            assertions["ddpm_lightbox_loaded"] = page.evaluate(
+                """() => {
+                    const img = document.querySelector('#lightbox-img');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }"""
+            )
+            shot_3 = proof_dir / "ddpm_04_strip_lightbox.png"
+            page.screenshot(path=str(shot_3))
+            screenshots.append(str(shot_3))
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
+            # 4. Attach a real Remote Worker and sample HF-hosted checkpoints via Remote Worker
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.locator("#worker-url-input").fill(worker_url)
+            page.locator("#worker-token-input").fill(worker_tok)
+            page.locator("#worker-label-input").fill("DDPM Remote Worker")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").first.wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(250)
+            page.locator("#worker-modal-close").click()
+            page.wait_for_timeout(200)
+
+            # Switch back to all checkpoints and select Remote Worker compute target
+            if page.locator("#ddpm-reset-btn").is_visible():
+                page.locator("#ddpm-reset-btn").click()
+                page.wait_for_timeout(200)
+            page.locator('#ddpm-compute-target [data-target="remote"]').click()
+            page.wait_for_timeout(250)
+            assertions["ddpm_remote_target_active"] = (
+                "is-active"
+                in (
+                    page.locator('#ddpm-compute-target [data-target="remote"]').get_attribute(
+                        "class"
+                    )
+                    or ""
+                )
+            )
+            page.locator("#ddpm-run-btn").click()
+            page.locator("#ddpm-run-header").wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(350)
+            remote_run_id = page.locator("#ddpm-run-header").get_attribute("data-ddpm-run-id")
+            assertions["remote_saved_run_id"] = remote_run_id
+            assertions["remote_ddpm_grids_loaded"] = page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.querySelectorAll('#ddpm-results-grid img'));
+                    return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+                }"""
+            )
+            shot_remote = proof_dir / "ddpm_05_remote_worker_sampling.png"
+            page.screenshot(path=str(shot_remote))
+            screenshots.append(str(shot_remote))
+
+            # 5. Verify saved DDPM Runs appear in Sidebar Recent Runs and Runs Gallery
+            sidebar_has_run = (
+                page.locator(
+                    f'#sidebar-recent-runs [data-recent-run-id="{saved_run_id}"]'
+                ).count()
+                == 1
+            )
+            assertions["sidebar_updated_with_ddpm_run"] = sidebar_has_run
+
+            page.locator("#nav-gallery").click()
+            page.locator("#gallery-kind-filter").get_by_text("DDPM", exact=True).click()
+            page.locator(f'#gallery-grid [data-run-id="{saved_run_id}"]').wait_for(
+                state="visible", timeout=15000
+            )
+            page.wait_for_timeout(250)
+            assertions["gallery_shows_saved_ddpm_run"] = True
+
+            shot_4 = proof_dir / "ddpm_06_saved_in_gallery.png"
+            page.screenshot(path=str(shot_4))
+            screenshots.append(str(shot_4))
+
+            browser.close()
+    finally:
+        if worker_proc is not None:
+            _stop_pid_group(worker_proc.pid, worker_proc)
+
+    after_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    new_runs = [r for r in after_runs if r.manifest.run_id not in before_ids]
+    matched_run = next(
+        (r for r in after_runs if r.manifest.run_id == assertions.get("saved_run_id")), None
+    )
+    remote_run = next(
+        (r for r in after_runs if r.manifest.run_id == assertions.get("remote_saved_run_id")),
+        None,
+    )
+
+    disk_checks: dict[str, Any] = {
+        "new_runs_count": len(new_runs),
+        "saved_run_found_on_disk": matched_run is not None,
+        "remote_run_found_on_disk": remote_run is not None,
+        "remote_run_execution_mode_remote": (
+            remote_run is not None and remote_run.manifest.parameters.execution_mode == "remote"
+        ),
+        "manifest_exists": False,
+        "slot_pngs_exist": False,
+        "strip_pngs_exist": False,
+    }
+    if matched_run is not None:
+        disk_checks["manifest_exists"] = (matched_run.root_dir / "manifest.json").is_file()
+        disk_checks["slot_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            resolve_run_asset(matched_run, s.image_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+        disk_checks["strip_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            s.strip_relpath is not None
+            and resolve_run_asset(matched_run, s.strip_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["available_checkpoint_pills"] >= 2
+        and assertions["initial_selected_pills"] >= 2
+        and assertions["control_bar_visible"]
+        and assertions["no_not_on_disk_placeholder_cards"]
+        and bool(assertions.get("saved_run_id"))
+        and assertions["ddpm_grids_loaded"]
+        and assertions["ddpm_strips_loaded_unclipped"]
+        and assertions["ddpm_lightbox_loaded"]
+        and assertions["ddpm_remote_target_active"]
+        and bool(assertions.get("remote_saved_run_id"))
+        and assertions["remote_ddpm_grids_loaded"]
+        and assertions["sidebar_updated_with_ddpm_run"]
+        and assertions["gallery_shows_saved_ddpm_run"]
+        and disk_checks["saved_run_found_on_disk"]
+        and disk_checks["remote_run_found_on_disk"]
+        and disk_checks["remote_run_execution_mode_remote"]
+        and disk_checks["manifest_exists"]
+        and disk_checks["slot_pngs_exist"]
+        and disk_checks["strip_pngs_exist"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "ddpm_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def cmd_drive_generate(args: argparse.Namespace) -> int:
+    """Drive dedicated single-image Generate workspace (SDXL 1-Slot + unconditional DDPM)."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
 
     console_errors: list[str] = []
     page_errors: list[str] = []
@@ -969,155 +1266,139 @@ def cmd_drive_ddpm(args: argparse.Namespace) -> int:
         page.on("console", _on_console)
         page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-        # 1. Navigate to Scratch DDPM Workspace
+        # 1. Load Generate workspace (default landing view) & open unified model picker
         page.goto(url, wait_until="networkidle", timeout=30000)
-        page.locator("#nav-ddpm").click()
-        page.locator("#view-ddpm.is-active").wait_for(state="visible", timeout=15000)
-        page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").first.wait_for(
-            state="visible", timeout=15000
-        )
+        page.locator("#view-generate.is-active").wait_for(state="visible", timeout=15000)
+        page.locator("#generate-model-btn").wait_for(state="visible", timeout=15000)
         page.wait_for_timeout(300)
 
-        avail_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").count()
-        selected_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-selected").count()
-        assertions["available_checkpoint_pills"] = avail_pills
-        assertions["initial_selected_pills"] = selected_pills
-        assertions["control_bar_visible"] = page.locator("#ddpm-control-bar").is_visible()
+        page.locator("#generate-model-btn").click()
+        page.locator("#generate-model-popover").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
 
-        shot_1 = proof_dir / "ddpm_01_workspace_initial.png"
+        picker_text = page.locator("#generate-model-popover").inner_text()
+        assertions["picker_has_sdxl_and_ddpm_groups"] = (
+            "SDXL 1.0" in picker_text and "FROM-SCRATCH DDPM" in picker_text.upper()
+        )
+        assertions["picker_has_no_not_on_disk_placeholders"] = "Not on Disk" not in picker_text
+
+        shot_1 = proof_dir / "gen_01_hero_and_model_picker.png"
         page.screenshot(path=str(shot_1))
         screenshots.append(str(shot_1))
 
-        # 2. Configure shared seed, DDIM steps, grid size, and denoising strip, then run on CPU
-        page.locator("#ddpm-seed").fill(str(args.seed))
-        page.locator("#ddpm-steps").evaluate(
-            f"""(el) => {{
-                el.value = "{int(args.steps)}";
-                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-            }}"""
-        )
-        page.locator('#ddpm-grid-size [data-grid="2x2"]').click()
-        if not page.locator("#ddpm-capture-strip").is_checked():
-            page.locator("#ddpm-capture-strip").check()
+        # 2. Choose Pokemon Style Adapter and generate 1 single SDXL image with denoising strip
+        page.locator('#generate-model-popover [data-pick-sdxl-adapter="pokemon-sdxl-lora"]').click()
         page.wait_for_timeout(150)
+        page.locator("#generate-model-popover-close").click()
+        page.locator("#generate-settings-btn").click()
+        page.locator("#generate-settings-popover").wait_for(state="visible", timeout=10000)
+        page.locator("#gen-param-seed").fill("303")
+        page.locator("#gen-param-denoising-strip").check()
+        page.locator("#generate-close-settings-btn").click()
 
-        page.locator("#ddpm-run-btn").click()
-        page.locator("#ddpm-results-grid img").first.wait_for(state="visible", timeout=60000)
-        page.locator("#ddpm-strips img").first.wait_for(state="visible", timeout=60000)
+        page.locator("#generate-prompt").fill(
+            "a luminous crystal fox sitting beside a dark obsidian lantern at dusk"
+        )
+        page.locator("#generate-submit").click()
+        page.locator("#generate-result-img").wait_for(state="visible", timeout=20000)
+        page.locator("#generate-strips-section img").wait_for(state="visible", timeout=15000)
         page.wait_for_timeout(350)
 
-        saved_run_id = page.locator("#ddpm-run-header").get_attribute("data-ddpm-run-id")
-        assertions["saved_run_id"] = saved_run_id
-        assertions["ddpm_grids_loaded"] = page.evaluate(
+        sdxl_run_id = page.locator(
+            "#generate-feed [data-generated-run-id]"
+        ).get_attribute("data-generated-run-id")
+        assertions["sdxl_single_run_id"] = sdxl_run_id
+        assertions["sdxl_single_image_loaded"] = page.evaluate(
             """() => {
-                const imgs = Array.from(document.querySelectorAll('#ddpm-results-grid img'));
-                return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
-            }"""
-        )
-        assertions["ddpm_strips_loaded_unclipped"] = page.evaluate(
-            """() => {
-                const imgs = Array.from(document.querySelectorAll('#ddpm-strips img'));
-                return imgs.length >= 2 && imgs.every(i => {
-                    const r = i.getBoundingClientRect();
-                    return (
-                        i.complete
-                        && i.naturalWidth > 0
-                        && r.width > r.height * 2
-                        && r.height > 40
-                    );
-                });
+                const img = document.querySelector('#generate-result-img');
+                return Boolean(img && img.complete && img.naturalWidth >= 768);
             }"""
         )
 
-        shot_2 = proof_dir / "ddpm_02_live_comparison.png"
+        shot_2 = proof_dir / "gen_02_sdxl_single_result.png"
         page.screenshot(path=str(shot_2))
         screenshots.append(str(shot_2))
 
-        # Scroll down to capture full denoising strips clearly
-        page.locator("#ddpm-strips-section").scroll_into_view_if_needed()
+        # 3. Switch to an unconditional Scratch DDPM checkpoint in the model picker
+        page.locator("#generate-reset-btn").click()
+        page.locator("#generate-model-btn").click()
+        page.locator("#generate-model-popover").wait_for(state="visible", timeout=10000)
+        local_ddpm_items = page.locator('#generate-model-popover [data-pick-ddpm]')
+        assertions["picker_lists_ddpm_checkpoints"] = local_ddpm_items.count() >= 1
+        local_ddpm_items.first.click()
+        page.locator("#generate-ddpm-composer").wait_for(state="visible", timeout=10000)
         page.wait_for_timeout(200)
-        shot_2b = proof_dir / "ddpm_03_denoising_strips.png"
-        page.screenshot(path=str(shot_2b))
-        screenshots.append(str(shot_2b))
 
-        # 3. Click first denoising strip to verify Lightbox zoom
-        page.locator("#ddpm-strips .ddpm-strip-trigger").first.click()
-        page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
-        page.wait_for_timeout(200)
-        assertions["ddpm_lightbox_loaded"] = page.evaluate(
+        assertions["sdxl_prompt_hidden_for_ddpm"] = not page.locator(
+            "#generate-sdxl-composer"
+        ).is_visible()
+        assertions["ddpm_unconditional_composer_visible"] = page.locator(
+            "#generate-ddpm-composer"
+        ).is_visible()
+
+        shot_3 = proof_dir / "gen_03_ddpm_unconditional_composer.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+
+        # 4. Run 1-Checkpoint Scratch DDPM sampling from Generate page
+        page.locator("#gen-ddpm-steps").evaluate(
+            """(el) => {
+                el.value = "8";
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+            }"""
+        )
+        page.locator("#generate-ddpm-submit").click()
+        page.locator("#generate-result-img").wait_for(state="visible", timeout=60000)
+        page.locator("#generate-strips-section img").wait_for(state="visible", timeout=60000)
+        page.wait_for_timeout(350)
+
+        ddpm_run_id = page.locator(
+            "#generate-feed [data-generated-run-id]"
+        ).get_attribute("data-generated-run-id")
+        assertions["ddpm_single_run_id"] = ddpm_run_id
+        assertions["ddpm_single_image_loaded"] = page.evaluate(
             """() => {
-                const img = document.querySelector('#lightbox-img');
+                const img = document.querySelector('#generate-result-img');
                 return Boolean(img && img.complete && img.naturalWidth > 0);
             }"""
         )
-        shot_3 = proof_dir / "ddpm_04_strip_lightbox.png"
-        page.screenshot(path=str(shot_3))
-        screenshots.append(str(shot_3))
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(150)
 
-        # 4. Verify saved DDPM Run appears in Sidebar Recent Runs and Runs Gallery
-        sidebar_has_run = (
-            page.locator(f'#sidebar-recent-runs [data-recent-run-id="{saved_run_id}"]').count()
-            == 1
-        )
-        assertions["sidebar_updated_with_ddpm_run"] = sidebar_has_run
-
-        page.locator("#nav-gallery").click()
-        page.locator("#gallery-kind-filter").get_by_text("DDPM", exact=True).click()
-        page.locator(f'#gallery-grid [data-run-id="{saved_run_id}"]').wait_for(
-            state="visible", timeout=15000
-        )
-        page.wait_for_timeout(250)
-        assertions["gallery_shows_saved_ddpm_run"] = True
-
-        shot_4 = proof_dir / "ddpm_05_saved_in_gallery.png"
+        shot_4 = proof_dir / "gen_04_ddpm_single_result.png"
         page.screenshot(path=str(shot_4))
         screenshots.append(str(shot_4))
 
         browser.close()
 
-    after_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
-    new_runs = [r for r in after_runs if r.manifest.run_id not in before_ids]
-    matched_run = next(
-        (r for r in after_runs if r.manifest.run_id == assertions.get("saved_run_id")), None
+    all_on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    sdxl_rec = next(
+        (r for r in all_on_disk if r.manifest.run_id == assertions.get("sdxl_single_run_id")),
+        None,
     )
-
-    disk_checks: dict[str, Any] = {
-        "new_runs_count": len(new_runs),
-        "saved_run_found_on_disk": matched_run is not None,
-        "manifest_exists": False,
-        "slot_pngs_exist": False,
-        "strip_pngs_exist": False,
+    ddpm_rec = next(
+        (r for r in all_on_disk if r.manifest.run_id == assertions.get("ddpm_single_run_id")),
+        None,
+    )
+    disk_checks = {
+        "sdxl_single_run_exists": sdxl_rec is not None,
+        "sdxl_single_slot_count": len(sdxl_rec.manifest.slots) if sdxl_rec else 0,
+        "ddpm_single_run_exists": ddpm_rec is not None,
+        "ddpm_single_slot_count": len(ddpm_rec.manifest.slots) if ddpm_rec else 0,
     }
-    if matched_run is not None:
-        disk_checks["manifest_exists"] = (matched_run.root_dir / "manifest.json").is_file()
-        disk_checks["slot_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
-            resolve_run_asset(matched_run, s.image_relpath).is_file()
-            for s in matched_run.manifest.slots
-        )
-        disk_checks["strip_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
-            s.strip_relpath is not None
-            and resolve_run_asset(matched_run, s.strip_relpath).is_file()
-            for s in matched_run.manifest.slots
-        )
 
     all_passed = (
         len(console_errors) == 0
         and len(page_errors) == 0
-        and assertions["available_checkpoint_pills"] >= 2
-        and assertions["initial_selected_pills"] >= 2
-        and assertions["control_bar_visible"]
-        and bool(assertions.get("saved_run_id"))
-        and assertions["ddpm_grids_loaded"]
-        and assertions["ddpm_strips_loaded_unclipped"]
-        and assertions["ddpm_lightbox_loaded"]
-        and assertions["sidebar_updated_with_ddpm_run"]
-        and assertions["gallery_shows_saved_ddpm_run"]
-        and disk_checks["saved_run_found_on_disk"]
-        and disk_checks["manifest_exists"]
-        and disk_checks["slot_pngs_exist"]
-        and disk_checks["strip_pngs_exist"]
+        and assertions["picker_has_sdxl_and_ddpm_groups"]
+        and assertions["picker_has_no_not_on_disk_placeholders"]
+        and assertions["sdxl_single_image_loaded"]
+        and assertions["picker_lists_ddpm_checkpoints"]
+        and assertions["sdxl_prompt_hidden_for_ddpm"]
+        and assertions["ddpm_unconditional_composer_visible"]
+        and assertions["ddpm_single_image_loaded"]
+        and disk_checks["sdxl_single_run_exists"]
+        and disk_checks["sdxl_single_slot_count"] == 1
+        and disk_checks["ddpm_single_run_exists"]
+        and disk_checks["ddpm_single_slot_count"] == 1
     )
 
     report = {
@@ -1129,7 +1410,7 @@ def cmd_drive_ddpm(args: argparse.Namespace) -> int:
         "disk_checks": disk_checks,
         "screenshots": screenshots,
     }
-    report_path = proof_dir / "ddpm_report.json"
+    report_path = proof_dir / "generate_report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0 if all_passed else 1
@@ -1173,6 +1454,7 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
 
         # 1. Load Compare Hero in mock mode
         page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#nav-compare").click()
         page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
         page.wait_for_timeout(250)
 
@@ -1188,6 +1470,7 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
         page.locator("#slot-edit-adapter-1").select_option("pokemon-sdxl-lora")
         page.locator("#slot-edit-strength-1").fill("0.6")
         page.locator("#slot-edit-strength-1").dispatch_event("input")
+        page.locator("#slot-blend-toggle").click()
         page.locator("#slot-edit-adapter-2").select_option("lol-splash-sdxl-lora")
         page.locator("#slot-edit-strength-2").fill("0.5")
         page.locator("#slot-edit-strength-2").dispatch_event("input")
@@ -1687,7 +1970,9 @@ def cmd_drive_worker(args: argparse.Namespace) -> int:
             page.locator("#worker-modal-close").click()
             page.wait_for_timeout(150)
 
-            # 3. Run live 3-Slot Comparison over real HTTP to Worker 1
+            # 3. Navigate to Compare & run live 3-Slot Comparison over real HTTP to Worker 1
+            page.locator("#nav-compare").click()
+            page.locator("#composer-prompt").wait_for(state="visible", timeout=10000)
             prompt_1 = "a glowing crystal phoenix soaring over an obsidian canyon at dusk"
             page.locator("#composer-prompt").fill(prompt_1)
             page.locator("#composer-submit").click()
@@ -2087,6 +2372,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="Read-only health check on a Studio instance.")
     p_doctor.add_argument("--state-dir", required=True)
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_gen = sub.add_parser(
+        "drive-generate",
+        help="Drive dedicated single-image Generate workspace (SDXL + Scratch DDPM).",
+    )
+    p_gen.add_argument("--state-dir", required=True)
+    p_gen.add_argument("--proof-dir", default=None)
+    p_gen.set_defaults(func=cmd_drive_generate)
 
     p_drive = sub.add_parser("drive-gallery", help="Drive Runs Gallery & Shell via Playwright.")
     p_drive.add_argument("--state-dir", required=True)

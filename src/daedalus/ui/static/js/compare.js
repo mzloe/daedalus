@@ -7,7 +7,15 @@
  */
 
 import { streamComparisonRun, updateComparisonBlind } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import {
+  buildAdapterOptionsHtml,
+  escapeHtml,
+  formatStrength,
+  hasConfiguredRemoteWorkers,
+  shortAdapterName,
+  showToast,
+  state,
+} from "./state.js";
 import { openLightbox } from "./workspaces.js";
 
 function makeAnonymousLabel(displayIdx) {
@@ -40,10 +48,6 @@ function autoSizeTextarea(textarea) {
   textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
 }
 
-function formatStrength(val) {
-  return Number(val).toFixed(2).replace(/\.?0+$/, "");
-}
-
 function makeSlotLabel(baseModelId, adapters) {
   const base = state.registry.base_models.find((m) => m.id === baseModelId);
   if (!adapters || !adapters.length) {
@@ -52,13 +56,7 @@ function makeSlotLabel(baseModelId, adapters) {
   }
   const parts = adapters.map((ref) => {
     const adapter = state.registry.style_adapters.find((a) => a.id === ref.adapter_id);
-    const rawName = adapter ? adapter.name : ref.adapter_id;
-    const lower = rawName.toLowerCase();
-    let short = rawName.split(" ")[0];
-    if (lower.includes("pokemon")) short = "Pokemon";
-    else if (lower.includes("league") || lower.includes("lol")) short = "LoL Splash";
-    else if (lower.includes("anime")) short = "Anime";
-    return `${short} · ${formatStrength(ref.strength)}`;
+    return `${shortAdapterName(adapter || { id: ref.adapter_id })} · ${formatStrength(ref.strength)}`;
   });
   return parts.join(" + ");
 }
@@ -80,9 +78,7 @@ function setCompareNotice(notice) {
 }
 
 export function handleCompareWorkerPoolUpdated() {
-  const hasRemoteWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (hasRemoteWorkers && compareNotice?.isUnavailableNotice) {
+  if (hasConfiguredRemoteWorkers() && compareNotice?.isUnavailableNotice) {
     setCompareNotice(null);
   }
 }
@@ -134,26 +130,32 @@ export function renderCompareNotice() {
 export function renderSlotBar() {
   const bar = document.getElementById("header-slot-bar");
   const countEl = document.getElementById("composer-slot-count");
-  const regPill = document.getElementById("header-registry-pill");
   if (!bar) return;
 
+  const canQuickRemove = state.slots.length > 2;
   bar.innerHTML = state.slots
     .map((slot, idx) => {
       const isEditing = state.editingSlotIndex === idx;
+      const divider =
+        idx > 0 ? `<span class="compare-vs-divider" aria-hidden="true">vs</span>` : "";
+      const removeHtml = canQuickRemove
+        ? `<span class="slot-inline-remove" role="button" tabindex="0" data-slot-remove="${idx}" title="Remove ${escapeHtml(slot.label)}" aria-label="Remove ${escapeHtml(slot.label)}">×</span>`
+        : "";
       return `
+        ${divider}
         <button
-          class="slot-pill ${isEditing ? "is-editing" : ""}"
+          class="slot-pill compare-model-tab ${isEditing ? "is-editing" : ""}"
           type="button"
           data-slot-index="${idx}"
           title="Click to configure Slot ${idx + 1}"
         >
-          <span class="slot-pill-index">${idx + 1}</span>
-          <span>${escapeHtml(slot.label)}</span>
+          <span class="slot-pill-label">${escapeHtml(slot.label)}</span>
           <span class="slot-pill-chevron" aria-hidden="true">
             <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="3 4.5 6 7.5 9 4.5" />
             </svg>
           </span>
+          ${removeHtml}
         </button>
       `;
     })
@@ -161,6 +163,26 @@ export function renderSlotBar() {
 
   bar.querySelectorAll(".slot-pill").forEach((btn) => {
     btn.addEventListener("click", (evt) => {
+      const removeTarget = evt.target.closest?.("[data-slot-remove]");
+      if (removeTarget) {
+        evt.stopPropagation();
+        const rmIdx = Number(removeTarget.dataset.slotRemove);
+        if (state.slots.length > 2 && Number.isInteger(rmIdx)) {
+          state.slots.splice(rmIdx, 1);
+          state.slots.forEach((s, i) => {
+            s.slot_index = i;
+          });
+          if (state.editingSlotIndex === rmIdx) {
+            closeSlotEditor();
+          } else {
+            if (state.editingSlotIndex !== null && state.editingSlotIndex > rmIdx) {
+              state.editingSlotIndex -= 1;
+            }
+            renderSlotBar();
+          }
+        }
+        return;
+      }
       evt.stopPropagation();
       const idx = Number(btn.dataset.slotIndex);
       if (state.editingSlotIndex === idx) {
@@ -179,10 +201,6 @@ export function renderSlotBar() {
     const atMax = state.slots.length >= MAX_COMPARISON_SLOTS;
     addBtn.disabled = atMax;
     addBtn.title = atMax ? `Maximum ${MAX_COMPARISON_SLOTS} Slots` : "Add Comparison Slot";
-  }
-  if (regPill) {
-    const c = state.counts;
-    regPill.textContent = `${c.base_models} Base · ${c.style_adapters} Adapters`;
   }
 }
 
@@ -225,50 +243,79 @@ function openSlotEditor(slotIndex, anchorEl) {
       )
       .join("");
 
-    const makeAdapterOptions = (selectedId, excludedId = "") =>
-      [
-        `<option value="">None</option>`,
-        ...compatibleAdapters.map((ad) => {
-          const disabled = excludedId && ad.id === excludedId && ad.id !== selectedId;
-          return `<option value="${escapeHtml(ad.id)}" ${ad.id === selectedId ? "selected" : ""} ${disabled ? "disabled" : ""}>${escapeHtml(ad.name)}</option>`;
-        }),
-      ].join("");
+    const quickPresetButtons = [
+      `<button class="slot-preset-chip ${!primary.adapter_id ? "is-active" : ""}" type="button" data-quick-adapter="" data-quick-strength="0.8">Base Only</button>`,
+      ...compatibleAdapters.map((ad) => {
+        const short = shortAdapterName(ad);
+        const isActive = primary.adapter_id === ad.id && !secondary.adapter_id;
+        return `<button class="slot-preset-chip ${isActive ? "is-active" : ""}" type="button" data-quick-adapter="${escapeHtml(ad.id)}" data-quick-strength="${escapeHtml(ad.default_strength ?? 0.8)}">${escapeHtml(short)}</button>`;
+      }),
+    ].join("");
+
+    const showBaseSelect = state.registry.base_models.length > 1;
+    const blendOpen = Boolean(secondary.adapter_id);
 
     body.innerHTML = `
-      <label class="field-block">
+      <div class="field-block">
+        <span class="field-label">Quick Style Preset</span>
+        <div class="slot-preset-row">${quickPresetButtons}</div>
+      </div>
+
+      <label class="field-block" ${showBaseSelect ? "" : 'style="display:none;"'}>
         <span class="field-label">Base Model</span>
         <select id="slot-edit-base" class="field-select">${baseOptions}</select>
       </label>
 
       <div class="field-block">
         <span class="field-label">Primary Style Adapter</span>
-        <select id="slot-edit-adapter-1" class="field-select">${makeAdapterOptions(primary.adapter_id, secondary.adapter_id)}</select>
-        <div class="field-label-row" style="margin-top:4px;">
+        <select id="slot-edit-adapter-1" class="field-select">${buildAdapterOptionsHtml(compatibleAdapters, primary.adapter_id, secondary.adapter_id)}</select>
+        <div class="field-label-row" style="margin-top:4px;${primary.adapter_id ? "" : "opacity:0.48;"}">
           <span>Strength (0.0 – 1.0)</span>
-          <span id="slot-edit-strength-1-val" class="mono value-pill">${Number(primary.strength).toFixed(2)}</span>
+          <span id="slot-edit-strength-1-val" class="mono value-pill">${primary.adapter_id ? Number(primary.strength).toFixed(2) : "Off"}</span>
         </div>
-        <input id="slot-edit-strength-1" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(primary.strength)))}" />
+        <input id="slot-edit-strength-1" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(primary.strength)))}" ${primary.adapter_id ? "" : "disabled"} />
       </div>
 
-      <div class="field-block">
-        <span class="field-label">Secondary Style Adapter (2-Adapter Blend)</span>
-        <select id="slot-edit-adapter-2" class="field-select">${makeAdapterOptions(secondary.adapter_id, primary.adapter_id)}</select>
-        <div class="field-label-row" style="margin-top:4px;">
-          <span>Blend Strength (0.0 – 1.0)</span>
-          <span id="slot-edit-strength-2-val" class="mono value-pill">${Number(secondary.strength).toFixed(2)}</span>
+      <details id="slot-blend-details" class="slot-blend-details" ${blendOpen ? "open" : ""}>
+        <summary id="slot-blend-toggle" class="slot-blend-summary">
+          <span>Secondary Style Adapter (2-Adapter Blend)</span>
+          ${secondary.adapter_id ? `<span class="mono value-pill">${Number(secondary.strength).toFixed(2)}</span>` : ""}
+        </summary>
+        <div class="field-block" style="margin-top:8px;">
+          <select id="slot-edit-adapter-2" class="field-select">${buildAdapterOptionsHtml(compatibleAdapters, secondary.adapter_id, primary.adapter_id)}</select>
+          <div class="field-label-row" style="margin-top:4px;${secondary.adapter_id ? "" : "opacity:0.48;"}">
+            <span>Blend Strength (0.0 – 1.0)</span>
+            <span id="slot-edit-strength-2-val" class="mono value-pill">${secondary.adapter_id ? Number(secondary.strength).toFixed(2) : "Off"}</span>
+          </div>
+          <input id="slot-edit-strength-2" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(secondary.strength)))}" ${secondary.adapter_id ? "" : "disabled"} />
         </div>
-        <input id="slot-edit-strength-2" class="field-range" type="range" min="0" max="1" step="0.05" value="${Math.min(1, Math.max(0, Number(secondary.strength)))}" />
-      </div>
+      </details>
 
       <div class="popover-footer-actions">
         ${
           state.slots.length > 2
             ? `<button id="slot-edit-remove" class="danger-btn-sm" type="button">Remove Slot</button>`
-            : `<span class="section-hint">Minimum 2 Slots required</span>`
+            : `<span class="section-hint">Compare requires 2+ Slots</span>`
         }
         <button id="slot-edit-done" class="ghost-btn-sm" type="button">Done</button>
       </div>
     `;
+
+    body.querySelectorAll("[data-quick-adapter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const adId = btn.dataset.quickAdapter || "";
+        const adStr = Number(btn.dataset.quickStrength || 0.8);
+        const nextAdapters = adId ? [{ adapter_id: adId, strength: adStr }] : [];
+        state.slots[slotIndex] = {
+          slot_index: slotIndex,
+          base_model_id: current.base_model_id,
+          adapters: nextAdapters,
+          label: makeSlotLabel(current.base_model_id, nextAdapters),
+        };
+        renderSlotBar();
+        renderEditorFields();
+      });
+    });
 
     const applyChanges = ({ rebuildSelects = false } = {}) => {
       const baseModelId = body.querySelector("#slot-edit-base")?.value || current.base_model_id;
@@ -646,9 +693,7 @@ async function submitComparisonRun() {
   }
 
   // Avoid triggering an expected HTTP 503 console error when in offline Local CPU mode
-  const hasRemoteWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (state.mode !== "mock" && !hasRemoteWorkers) {
+  if (state.mode !== "mock" && !hasConfiguredRemoteWorkers()) {
     setCompareNotice({
       kind: "warning",
       title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
@@ -1385,5 +1430,8 @@ export function bindCompareEvents() {
   document.getElementById("composer-submit")?.addEventListener("click", submitComparisonRun);
   document.getElementById("add-slot-btn")?.addEventListener("click", addComparisonSlot);
   document.getElementById("header-shuffle-btn")?.addEventListener("click", shuffleActiveSlots);
+  document.getElementById("slot-editor-popover")?.addEventListener("click", (evt) => {
+    evt.stopPropagation();
+  });
   document.getElementById("slot-editor-close")?.addEventListener("click", closeSlotEditor);
 }

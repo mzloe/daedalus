@@ -231,7 +231,7 @@ def create_studio_app(
     # Mount default routers and clean extension hooks for Tickets #5 (ddpm), #6 (compare),
     # #7 (workers), #8 (benchmark). Explicit extension_routers take precedence.
     mounted_routers: dict[StudioExtensionSlot, APIRouter] = {
-        "ddpm": create_ddpm_router(config, resolved_registry),
+        "ddpm": create_ddpm_router(config, resolved_registry, worker_pool=pool_store),
         "compare": create_compare_router(config, resolved_registry, worker_pool=pool_store),
         "workers": create_workers_router(config, pool_store),
         "benchmark": create_benchmark_router(config, resolved_registry, worker_pool=pool_store),

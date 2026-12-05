@@ -4,9 +4,9 @@ The Studio Shell frames all Daedalus workflows as a full-bleed FastAPI web appli
 
 ## Sub-features
 
-- `shell-sidebar-navigation` switches cleanly across `Compare` (`#nav-compare`), `Benchmark` (`#nav-benchmark`), `Scratch DDPM` (`#nav-ddpm`), and `Runs Gallery` (`#nav-gallery`), with `+ New Comparison` (`#nav-new-comparison`) resetting Compare to hero state and `#sidebar-toggle` collapsing the sidebar.
+- `shell-sidebar-navigation` switches cleanly across `Generate` (`#nav-generate`, default landing view), `Compare` (`#nav-compare`), `Benchmark` (`#nav-benchmark`), `Scratch DDPM` (`#nav-ddpm`), and `Runs Gallery` (`#nav-gallery`), with `+ New Generation` (`#nav-new-generation`) resetting Generate to hero state and `#sidebar-toggle` collapsing the sidebar.
 - `shell-recent-runs` lists recent local and showcase Runs in `#sidebar-recent-runs`; clicking any entry opens that Run directly inside `#run-inspector`.
-- `shell-worker-modal` displays the live Worker Pool mode dot/label (`Local CPU`, `Mock`, `Connected`, `Local GPU`) in `#worker-status-btn` and opens `#worker-modal` for endpoint inspection.
+- `shell-worker-modal` displays the live Worker Pool mode dot/label (`Local CPU`, `Mock`, `Connected`, `Local GPU`) in `#worker-status-btn` and header compute buttons (`#compare-compute-btn`, `#benchmark-compute-btn`, `#header-ddpm-pill`) and opens `#worker-modal` for endpoint inspection.
 - `shell-full-bleed-proportions` holds sidebar width ~252px and visual canvas >= 78% of desktop viewport (`1440x900`).
 
 ## How to get to it (user POV)

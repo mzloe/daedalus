@@ -505,11 +505,24 @@ scratch_checkpoints:
     ready_ids = [c["id"] for c in listing["checkpoints"] if c["available"]]
     assert len(ready_ids) == 2
 
-    # 2. Boundary checks reject <2 checkpoints, duplicates, and unavailable checkpoints
+    # 2. Boundary checks reject empty list, duplicates, and unavailable checkpoints;
+    #    1-checkpoint single sampling is supported for dedicated Generate workspace.
     assert (
-        client.post("/api/ddpm/compare", json={"checkpoint_ids": [ready_ids[0]]}).status_code
+        client.post("/api/ddpm/compare", json={"checkpoint_ids": []}).status_code
         == 422
     )
+    single_resp = client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": [ready_ids[0]],
+            "seed": 42,
+            "ddim_steps": 4,
+            "grid_size": "2x2",
+            "capture_strip": False,
+        },
+    )
+    assert single_resp.status_code == 200
+    assert len(single_resp.json()["slots"]) == 1
     assert (
         client.post(
             "/api/ddpm/compare",
@@ -554,12 +567,12 @@ scratch_checkpoints:
         assert strip_resp.status_code == 200
         assert strip_resp.headers["content-type"].startswith("image/png")
 
-    # Persisted on disk and immediately visible in /api/runs
+    # Persisted on disk and immediately visible in /api/runs (1 single + 1 comparison)
     on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
-    assert len(on_disk) == 1
-    assert on_disk[0].manifest.run_id == detail["run_id"]
+    assert len(on_disk) == 2
+    assert any(r.manifest.run_id == detail["run_id"] for r in on_disk)
     runs_api = client.get("/api/runs", params={"kind": "ddpm"}).json()
-    assert runs_api["filtered_count"] == 1
+    assert runs_api["filtered_count"] == 2
 
 
 def test_stage1_colab_notebook_is_valid_nbformat4() -> None:
@@ -632,3 +645,452 @@ def test_cross_dataset_ddpm_comparison_title_lists_all_datasets(tmp_path: Path) 
         capture_strip=False,
     )
     assert record.manifest.title == "Scratch DDPM Fashion-MNIST + Pixel Sprites (E1 vs E1)"
+
+
+def test_full_fashion_mnist_config_validates() -> None:
+    from daedalus.ddpm import DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS
+    from daedalus.registry import load_ddpm_config
+
+    full_cfg = load_ddpm_config("configs/ddpm_fashion_mnist_full.yaml")
+    assert full_cfg.dataset == "fashion_mnist"
+    assert full_cfg.in_channels == 1
+    assert full_cfg.base_channels == 64
+    assert full_cfg.epochs == 30
+    assert full_cfg.max_batches_per_epoch is None
+    assert full_cfg.milestone_epochs == (5, 10, 20, 30)
+    # Must leave safe headroom below Cloudflare Quick Tunnel's 125s Error 524 limit (ADR-0003)
+    assert DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS <= 110.0
+
+
+def test_worker_ddpm_endpoint_auth_determinism_and_no_fabricated_loss() -> None:
+    from fastapi.testclient import TestClient
+
+    from daedalus.inference import create_worker_app
+    from daedalus.registry import load_registry
+
+    registry = load_registry("configs/registry.yaml")
+    worker_app = create_worker_app(
+        registry=registry,
+        token="ddpm-secret-token",
+        mock=True,
+        worker_label="Backup T4",
+    )
+    worker_client = TestClient(worker_app)
+
+    unauth = worker_client.post(
+        "/v1/ddpm/sample",
+        json={"checkpoint_id": "ddpm-sprites-e05"},
+    )
+    assert unauth.status_code == 401
+
+    health = worker_client.get(
+        "/health",
+        headers={"Authorization": "Bearer ddpm-secret-token"},
+    )
+    assert health.status_code == 200
+    assert "ddpm" in health.json()["capabilities"]
+
+    req_body = {
+        "checkpoint_id": "ddpm-sprites-e50",
+        "ddim_steps": 10,
+        "seed": 42,
+        "grid_size": "2x2",
+        "capture_strip": True,
+    }
+    first = worker_client.post(
+        "/v1/ddpm/sample",
+        headers={"Authorization": "Bearer ddpm-secret-token"},
+        json=req_body,
+    )
+    second = worker_client.post(
+        "/v1/ddpm/sample",
+        headers={"Authorization": "Bearer ddpm-secret-token"},
+        json=req_body,
+    )
+    assert first.status_code == 200 and second.status_code == 200
+    body_a = first.json()
+    body_b = second.json()
+    assert body_a["checkpoint_id"] == "ddpm-sprites-e50"
+    assert body_a["worker_label"] == "Backup T4"
+    assert body_a["grid_png_b64"] == body_b["grid_png_b64"]
+    # Both grid AND denoising strip must be strictly deterministic for identical seeds
+    assert body_a["strip_png_b64"]
+    assert body_a["strip_png_b64"] == body_b["strip_png_b64"]
+    # Mock sampler must never fabricate fake numeric loss metrics
+    assert body_a["metadata"]["loss"] is None
+
+
+@pytest.mark.parametrize(
+    ("meta_override", "expected_fragment"),
+    [
+        ({"in_channels": 2}, "in_channels"),
+        ({"in_channels": True}, "in_channels"),
+        ({"image_size": 4}, "image_size"),
+        ({"base_channels": 2}, "base_channels"),
+        ({"timesteps": 1}, "timesteps"),
+        ({"epoch": -1}, "epoch"),
+        ({"noise_schedule": "quad"}, "noise_schedule"),
+        ({"dataset": "   "}, "dataset"),
+        ({"loss": "nan"}, "loss"),
+        ({"loss": True}, "loss"),
+    ],
+)
+def test_parse_ddpm_sample_result_rejects_malformed_metadata(
+    meta_override: dict[str, object],
+    expected_fragment: str,
+) -> None:
+    from PIL import Image
+
+    from daedalus.ddpm import parse_ddpm_sample_result
+    from daedalus.inference.worker import encode_image_base64_png
+
+    png_b64 = encode_image_base64_png(Image.new("RGB", (16, 16), (10, 20, 30)))
+    metadata: dict[str, object] = {
+        "in_channels": 3,
+        "image_size": 32,
+        "base_channels": 64,
+        "noise_schedule": "cosine",
+        "timesteps": 1000,
+        "epoch": 50,
+        "dataset": "pixel_sprites",
+        "loss": None,
+        "name": "Pixel Sprites E50",
+    }
+    metadata.update(meta_override)
+    payload = {
+        "checkpoint_id": "ddpm-sprites-e50",
+        "label": "Pixel Sprites E50",
+        "grid_png_b64": png_b64,
+        "strip_png_b64": None,
+        "elapsed_seconds": 0.4,
+        "worker_label": "T4",
+        "device": "cuda",
+        "metadata": metadata,
+    }
+    with pytest.raises(DdpmError, match=expected_fragment):
+        parse_ddpm_sample_result(payload, fallback_worker_label="T4")
+
+
+def test_resolve_worker_checkpoint_path_downloads_from_hf_and_prefers_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from daedalus.ddpm import resolve_worker_checkpoint_path
+    from daedalus.registry import ArtifactSource, ScratchCheckpoint
+
+    entry = ScratchCheckpoint(
+        id="ddpm-sprites-e50",
+        name="Pixel Sprites Cosine (Epoch 50)",
+        dataset="pixel_sprites",
+        epoch=50,
+        in_channels=3,
+        image_size=32,
+        noise_schedule="cosine",
+        timesteps=1000,
+        source=ArtifactSource(
+            kind="huggingface",
+            location="mzloe/daedalus-models",
+            weight_name="ddpm_pixel_sprites/epoch_050.pt",
+        ),
+    )
+
+    downloaded_file = tmp_path / "hf_cache" / "epoch_050.pt"
+    downloaded_file.parent.mkdir(parents=True)
+    downloaded_file.write_bytes(b"stub-pt")
+    calls: list[dict[str, object]] = []
+
+    def _fake_download(**kwargs: object) -> str:
+        calls.append(kwargs)
+        return str(downloaded_file)
+
+    fake_hub = types.SimpleNamespace(hf_hub_download=_fake_download)
+    monkeypatch.setattr("daedalus.ddpm.worker_io.importlib.import_module", lambda name: fake_hub)
+
+    resolved_hf = resolve_worker_checkpoint_path(entry, base_dir=tmp_path)
+    assert resolved_hf == downloaded_file.resolve()
+    assert len(calls) == 1
+    assert calls[0]["repo_id"] == "mzloe/daedalus-models"
+    assert calls[0]["filename"] == "ddpm_pixel_sprites/epoch_050.pt"
+
+    # When a local checkpoints/<weight_name> copy exists under base_dir, prefer it without HF IO
+    local_copy = tmp_path / "checkpoints" / "ddpm_pixel_sprites" / "epoch_050.pt"
+    local_copy.parent.mkdir(parents=True)
+    local_copy.write_bytes(b"local-pt")
+    resolved_local = resolve_worker_checkpoint_path(entry, base_dir=tmp_path)
+    assert resolved_local == local_copy.resolve()
+    assert len(calls) == 1
+
+
+def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_path: Path) -> None:
+    from daedalus.ddpm import discover_checkpoints, resolve_ddpm_execution_target
+    from daedalus.registry import load_registry
+
+    registry = load_registry("configs/registry.yaml")
+    discovered = discover_checkpoints(registry, base_dir=tmp_path)
+    by_id = {c.id: c for c in discovered}
+
+    # Hugging Face entries are remotely sampleable; kind='local' entries are NOT
+    assert by_id["ddpm-sprites-e50"].remote_available is True
+    assert by_id["ddpm-fashion-e30"].remote_available is False
+
+    # Pure routing policy enforces remote-only / local-only constraints without FastAPI or HTTP
+    local_only_decision = resolve_ddpm_execution_target(
+        [by_id["ddpm-fashion-e30"]],
+        "remote",
+        total_workers=1,
+        healthy_workers=1,
+    )
+    assert local_only_decision.use_remote is False
+    assert local_only_decision.error_kind == "local_only"
+    assert local_only_decision.error_detail is not None
+
+    no_worker_decision = resolve_ddpm_execution_target(
+        [by_id["ddpm-sprites-e50"]],
+        "remote",
+        total_workers=0,
+        healthy_workers=0,
+    )
+    assert no_worker_decision.error_kind == "no_worker"
+
+    auto_remote = resolve_ddpm_execution_target(
+        [by_id["ddpm-sprites-e50"]],
+        "auto",
+        total_workers=1,
+        healthy_workers=1,
+    )
+    assert auto_remote.use_remote is True
+    assert auto_remote.error_kind is None
+
+
+def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from daedalus.ddpm import DdpmSampleOptions, compare_remote_checkpoints_and_save_run
+    from daedalus.inference import (
+        WorkerEndpoint,
+        WorkerFailoverEvent,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        create_worker_app,
+    )
+    from daedalus.registry import load_registry
+    from daedalus.runs import load_run
+
+    registry = load_registry("configs/registry.yaml")
+    worker_app = create_worker_app(
+        registry=registry,
+        token="ddpm-secret-token",
+        mock=True,
+        worker_label="Backup T4",
+    )
+    worker_client = TestClient(worker_app)
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "dead-worker.local":
+            raise httpx.ConnectError("simulated disconnect", request=request)
+        res = worker_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    pool = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint("w1", "http://dead-worker.local", "tok-1", "Primary T4")
+            ),
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint(
+                    "w2", "http://live-worker.local", "ddpm-secret-token", "Backup T4"
+                )
+            ),
+        ),
+        active_worker_id="w1",
+    )
+    failovers: list[WorkerFailoverEvent] = []
+    opts = DdpmSampleOptions(ddim_steps=10, seed=42, grid_size="2x2", capture_strip=True)
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        record, results, updated_pool = compare_remote_checkpoints_and_save_run(
+            ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            pool_state=pool,
+            runs_dir=tmp_path / "remote_runs",
+            options=opts,
+            client=http_client,
+            on_failover=failovers.append,
+        )
+
+    assert len(failovers) == 1
+    assert updated_pool.active_worker_id == "w2"
+    assert len(results) == 2
+    assert record.manifest.parameters.execution_mode == "remote"
+    assert all(s.worker_label == "Backup T4" for s in record.manifest.slots)
+    reloaded = load_run(record.root_dir)
+    assert (reloaded.root_dir / "slots/slot_00.png").is_file()
+    assert (reloaded.root_dir / "strips/slot_00_strip.png").is_file()
+
+
+def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path: Path) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from daedalus.inference import (
+        WorkerEndpoint,
+        WorkerHealth,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        create_worker_app,
+    )
+    from daedalus.registry import load_registry
+    from daedalus.ui import StudioConfig, WorkerPoolStore, create_studio_app
+
+    registry = load_registry("configs/registry.yaml")
+    worker_app = create_worker_app(
+        registry=registry,
+        token="ddpm-secret-token",
+        mock=True,
+        worker_label="Backup T4",
+    )
+    worker_client = TestClient(worker_app)
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        res = worker_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    # Unprobed Worker (health=None) must NOT be reported as healthy (consistent with /api/workers)
+    unprobed_pool = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint(
+                    "w-unprobed", "http://live-worker.local", "ddpm-secret-token", "Unprobed T4"
+                ),
+                health=None,
+            ),
+        ),
+        active_worker_id="w-unprobed",
+    )
+    unprobed_client = TestClient(
+        create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=Path("configs/registry.yaml"),
+                runs_dir=tmp_path / "unprobed_runs",
+                showcase_dir=tmp_path / "unprobed_runs" / "showcase",
+            ),
+            registry=registry,
+            worker_pool=WorkerPoolStore(initial_state=unprobed_pool),
+        )
+    )
+    unprobed_ddpm = unprobed_client.get("/api/ddpm/checkpoints").json()
+    unprobed_workers = unprobed_client.get("/api/workers").json()
+    assert unprobed_ddpm["healthy_workers"] == unprobed_workers["healthy_workers"] == 0
+    assert unprobed_ddpm["worker_connected"] is False
+
+    # Probed healthy Worker routes HF checkpoints cleanly and rejects local-only ddpm-fashion-e30
+    healthy_pool = WorkerPoolState(
+        entries=(
+            WorkerPoolEntry(
+                endpoint=WorkerEndpoint(
+                    "w2", "http://live-worker.local", "ddpm-secret-token", "Backup T4"
+                ),
+                health=WorkerHealth(healthy=True, status_code=200, latency_ms=12.0, mode="mock"),
+            ),
+        ),
+        active_worker_id="w2",
+    )
+    store = WorkerPoolStore(
+        initial_state=healthy_pool,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(_dispatch),
+            timeout=timeout,
+        ),
+    )
+    studio_app = create_studio_app(
+        StudioConfig(
+            mode="local",
+            registry_path=Path("configs/registry.yaml"),
+            runs_dir=tmp_path / "studio_runs",
+            showcase_dir=tmp_path / "studio_runs" / "showcase",
+        ),
+        registry=registry,
+        worker_pool=store,
+    )
+    studio_client = TestClient(studio_app)
+
+    list_resp = studio_client.get("/api/ddpm/checkpoints")
+    assert list_resp.status_code == 200
+    list_data = list_resp.json()
+    assert list_data["worker_connected"] is True
+    assert list_data["remote_available_count"] == 4
+    by_id = {c["id"]: c for c in list_data["checkpoints"]}
+    assert by_id["ddpm-fashion-e30"]["remote_available"] is False
+    assert by_id["ddpm-fashion-e30"]["selectable_on_worker"] is False
+
+    # Local-only checkpoint rejected on execution_target="remote" with 400
+    local_on_remote = studio_client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ["ddpm-fashion-e30"],
+            "execution_target": "remote",
+        },
+    )
+    assert local_on_remote.status_code == 400
+
+    # HF checkpoints succeed on execution_target="remote"
+    cmp_resp = studio_client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            "seed": 42,
+            "ddim_steps": 10,
+            "grid_size": "2x2",
+            "capture_strip": True,
+            "execution_target": "remote",
+        },
+    )
+    assert cmp_resp.status_code == 200
+    cmp_data = cmp_resp.json()
+    assert cmp_data["parameters"]["execution_mode"] == "remote"
+    assert len(cmp_data["slots"]) == 2
+    assert all(s["worker_label"] == "Backup T4" for s in cmp_data["slots"])
+
+    # Empty Worker Pool rejects execution_target="remote" cleanly with 503
+    no_worker_client = TestClient(
+        create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=Path("configs/registry.yaml"),
+                runs_dir=tmp_path / "studio_runs_empty",
+                showcase_dir=tmp_path / "studio_runs_empty" / "showcase",
+            ),
+            registry=registry,
+        )
+    )
+    no_worker_resp = no_worker_client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            "execution_target": "remote",
+        },
+    )
+    assert no_worker_resp.status_code == 503
+

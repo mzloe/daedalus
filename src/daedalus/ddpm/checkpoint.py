@@ -59,9 +59,12 @@ def _parse_checkpoint_meta(raw: object, *, source: str) -> ScratchCheckpointMeta
             f"Invalid Scratch Checkpoint ({source}): 'dataset' must be a non-empty string"
         )
 
-    loss_raw = raw.get("loss", 0.0)
-    if isinstance(loss_raw, bool) or not isinstance(loss_raw, (int, float)):
-        raise DdpmError(f"Invalid Scratch Checkpoint ({source}): 'loss' must be numeric")
+    loss_raw = raw.get("loss")
+    loss_val: float | None = None
+    if loss_raw is not None:
+        if isinstance(loss_raw, bool) or not isinstance(loss_raw, (int, float)):
+            raise DdpmError(f"Invalid Scratch Checkpoint ({source}): 'loss' must be numeric")
+        loss_val = float(loss_raw)
 
     name_raw = raw.get("name", "")
     name = name_raw if isinstance(name_raw, str) else ""
@@ -80,7 +83,7 @@ def _parse_checkpoint_meta(raw: object, *, source: str) -> ScratchCheckpointMeta
         timesteps=timesteps,
         epoch=epoch,
         dataset=dataset_raw.strip(),
-        loss=float(loss_raw),
+        loss=loss_val,
         name=name.strip(),
         schema_version=schema_version,
     )
@@ -199,25 +202,38 @@ def discover_checkpoints(
         noise_schedule = sc.noise_schedule
         timesteps = sc.timesteps
 
+        candidate: Path | None = None
         if sc.source.kind == "local":
             candidate = _resolve_local_location(sc.source.location, anchor)
-            if candidate.is_file():
-                try:
-                    meta = inspect_scratch_checkpoint(candidate)
-                except DdpmError:
-                    available = False
-                else:
-                    resolved = candidate.resolve()
-                    available = True
-                    base_channels = meta.base_channels
-                    loss = meta.loss
-                    epoch = meta.epoch
-                    dataset = meta.dataset
-                    in_channels = meta.in_channels
-                    image_size = meta.image_size
-                    noise_schedule = meta.noise_schedule
-                    timesteps = meta.timesteps
-                    seen_paths.add(resolved)
+        elif sc.source.kind == "huggingface" and sc.source.weight_name:
+            # Reuse matching local checkpoints/<weight_name> when present so there are no duplicates
+            search_roots: list[Path] = [Path(d) for d in checkpoints_dirs]
+            if anchor is not None:
+                search_roots.append(anchor / "checkpoints")
+            search_roots.append(Path("checkpoints"))
+            for root in search_roots:
+                maybe = root / sc.source.weight_name
+                if maybe.is_file():
+                    candidate = maybe.resolve()
+                    break
+
+        if candidate is not None and candidate.is_file():
+            try:
+                meta = inspect_scratch_checkpoint(candidate)
+            except DdpmError:
+                available = False
+            else:
+                resolved = candidate.resolve()
+                available = True
+                base_channels = meta.base_channels
+                loss = meta.loss
+                epoch = meta.epoch
+                dataset = meta.dataset
+                in_channels = meta.in_channels
+                image_size = meta.image_size
+                noise_schedule = meta.noise_schedule
+                timesteps = meta.timesteps
+                seen_paths.add(resolved)
 
         seen_ids.add(sc.id)
         discovered.append(
@@ -232,9 +248,14 @@ def discover_checkpoints(
                 noise_schedule=noise_schedule,
                 timesteps=timesteps,
                 source_kind=sc.source.kind,
-                source_location=sc.source.location,
+                source_location=(
+                    f"{sc.source.location}/{sc.source.weight_name}"
+                    if sc.source.kind == "huggingface" and sc.source.weight_name
+                    else sc.source.location
+                ),
                 resolved_path=resolved,
                 available=available,
+                remote_available=sc.source.kind == "huggingface",
                 loss=loss,
                 description=sc.description,
             )
@@ -289,7 +310,8 @@ def discover_checkpoints(
                     loss=meta.loss,
                     description=(
                         f"Discovered {meta.in_channels}x{meta.image_size}x{meta.image_size} "
-                        f"Scratch Checkpoint (base_ch={meta.base_channels}, loss={meta.loss:.4f})."
+                        f"Scratch Checkpoint (base_ch={meta.base_channels}"
+                        + (f", loss={meta.loss:.4f})." if meta.loss is not None else ").")
                     ),
                 )
             )

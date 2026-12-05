@@ -52,11 +52,15 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py doctor \
 Drive the Studio UI via Playwright against system `/usr/bin/chromium` (`executable_path="/usr/bin/chromium"`), targeting stable HTML IDs (ADR-0004):
 
 ```bash
+# Dedicated Single-Image Generation (SDXL 1-Slot + unconditional Scratch DDPM; requires --mode mock + --checkpoints-dir):
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-generate \
+  --state-dir "$VERIFY_DIR"
+
 # Gallery, Shell, Inspector, Reload & Disk Refresh:
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-gallery \
   --state-dir "$VERIFY_DIR"
 
-# Live Scratch DDPM CPU comparison (requires local checkpoints via --checkpoints-dir):
+# Live Scratch DDPM CPU + Remote Worker comparison (requires local checkpoints via --checkpoints-dir):
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-ddpm \
   --state-dir "$VERIFY_DIR"
 
@@ -74,10 +78,11 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-be
 ```
 
 Key stable handles:
-- Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-comparison`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-status-label`, `#worker-status-dot`, `#worker-modal`, `#worker-endpoints-list`, `#worker-add-form`, `#worker-url-input`, `#worker-token-input`, `#worker-label-input`, `#worker-add-btn`, `#workspace-header`, `#workspace-canvas`
-- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#slot-editor-popover`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
-- Benchmark workspace: `#header-benchmark-bar`, `#benchmark-suite-select`, `#benchmark-suite-pills`, `#benchmark-run-btn`, `#benchmark-open-gallery-btn`, `#view-benchmark`, `#benchmark-notice-banner`, `#benchmark-progress`, `#benchmark-progress-bar`, `#benchmark-overview`, `#benchmark-slot-toggle-0`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`, `#benchmark-results`, `#benchmark-plotly-chart`, `#benchmark-ranking-table`, `#benchmark-per-prompt-table`, `#benchmark-csv-link`, `#benchmark-json-link`, `#benchmark-inspect-saved-btn`
-- Scratch DDPM workspace: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`, `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-run-btn`
+- Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-generation`, `#nav-generate`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-status-label`, `#worker-status-dot`, `#worker-modal`, `#worker-endpoints-list`, `#worker-add-form`, `#worker-url-input`, `#worker-token-input`, `#worker-label-input`, `#worker-add-btn`, `#workspace-header`, `#workspace-canvas`
+- Generate workspace: `#header-generate-bar`, `#generate-model-btn`, `#generate-model-popover`, `#generate-compare-shortcut-btn`, `#generate-compute-toggle`, `#view-generate`, `#generate-hero`, `#generate-feed`, `#generate-result-img`, `#generate-strips-section`, `#generate-sdxl-composer`, `#generate-prompt`, `#generate-settings-btn`, `#generate-settings-popover`, `#generate-submit`, `#generate-ddpm-composer`, `#gen-ddpm-seed`, `#gen-ddpm-steps`, `#gen-ddpm-grid-size`, `#gen-ddpm-strip`, `#generate-ddpm-submit`
+- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#compare-compute-btn`, `#slot-editor-popover`, `#slot-blend-toggle`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
+- Benchmark workspace: `#header-benchmark-bar`, `#benchmark-suite-select`, `#benchmark-suite-pills`, `#benchmark-compute-btn`, `#benchmark-run-btn`, `#benchmark-open-gallery-btn`, `#view-benchmark`, `#benchmark-notice-banner`, `#benchmark-progress`, `#benchmark-progress-bar`, `#benchmark-overview`, `#benchmark-slot-toggle-0`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`, `#benchmark-results`, `#benchmark-plotly-chart`, `#benchmark-ranking-table`, `#benchmark-per-prompt-table`, `#benchmark-csv-link`, `#benchmark-json-link`, `#benchmark-inspect-saved-btn`
+- Scratch DDPM workspace: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`, `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-unavailable-details`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-compute-target`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-run-btn`
 - Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
 
 ## Evidence
@@ -101,7 +106,7 @@ Confirm after cleanup that `$VERIFY_DIR/proof/report.json` and all `.png` screen
 
 ## Helpers
 
-- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, `drive-benchmark`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
+- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-generate`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, `drive-benchmark`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
 
 ## Feature Map
 
