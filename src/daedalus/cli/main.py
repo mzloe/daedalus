@@ -886,7 +886,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dataset-id",
         default=None,
         metavar="HF_ID",
-        help="Hugging Face dataset ID (e.g. lambdalabs/pokemon-blip-captions).",
+        help="Hugging Face dataset ID (e.g. diffusers/pokemon-gpt4-captions).",
     )
     lora_centroid.add_argument(
         "--split",
