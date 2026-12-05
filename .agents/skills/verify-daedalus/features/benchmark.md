@@ -2,9 +2,9 @@
 
 ## Sub-features
 
-- Declarative Benchmark YAML suite selector (`configs/benchmark_styles.yaml`) showing fixed prompts, candidate Slots, locked seed, and generation presets.
+- Declarative Benchmark YAML suite selector (`configs/benchmark_styles.yaml`) showing fixed prompts, interactive clickable candidate Slot toggles (`#benchmark-slot-toggle-<idx>`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`), locked seed, and generation presets.
 - Authenticated remote Worker CLIP scoring endpoint (`POST /v1/score`, HTTP `401` on missing/invalid bearer token, no SSE per ADR-0003) and local `--mock` / lazy OpenCLIP scorers.
-- CLI execution (`daedalus benchmark --config ... --mock`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
+- CLI execution (`daedalus benchmark --config ... --mock [--slot <label-or-index>]`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
 - Live streaming NDJSON Benchmark execution in Studio UI (`POST /api/benchmark/run`) with progress strip (`#benchmark-progress`).
 - 100% offline interactive Plotly Alignment-vs-Style trade-off scatter plot (`#benchmark-plotly-chart`, bundled `/api/vendor/plotly.min.js`, error bars `±1 std`).
 - Ranked Slot Summary table (`#benchmark-ranking-table`), Per-Prompt Breakdown table (`#benchmark-per-prompt-table`) with Lightbox thumbnails, `scores.csv` / `scores.json` export links, and automatic persistence into Runs Gallery.

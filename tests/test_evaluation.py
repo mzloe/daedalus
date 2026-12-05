@@ -978,5 +978,144 @@ def test_studio_benchmark_persists_partial_cells_when_worker_pool_exhausted(
     assert (rec.root_dir / "slots/slot_01.png").is_file()
 
 
+def test_select_benchmark_slots_unit_cli_and_studio_api(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from daedalus.cli import main as cli_main
+    from daedalus.evaluation import select_benchmark_slots
+    from daedalus.registry import load_benchmark_config, load_registry
+    from daedalus.ui import StudioConfig, create_studio_app
+
+    registry = load_registry("configs/registry.yaml")
+    bench_cfg = load_benchmark_config("configs/benchmark_styles.yaml")
+
+    # Domain helper: filter by indices (dedup + preserve suite order)
+    by_idx = select_benchmark_slots(bench_cfg, slot_indices=[2, 0, 2])
+    assert [s.label for s in by_idx.slots] == ["SDXL Base", "LoL Splash (0.8)"]
+
+    # Domain helper: filter by label (case-insensitive) and 0-based index string
+    by_sel = select_benchmark_slots(bench_cfg, slot_selectors=["pokemon (0.8)", "0"])
+    assert [s.label for s in by_sel.slots] == ["SDXL Base", "Pokemon (0.8)"]
+
+    # Domain helper validation errors
+    with pytest.raises(EvaluationError):
+        select_benchmark_slots(bench_cfg, slot_indices=[])
+    with pytest.raises(EvaluationError):
+        select_benchmark_slots(bench_cfg, slot_indices=[99])
+    with pytest.raises(EvaluationError):
+        select_benchmark_slots(bench_cfg, slot_selectors=["Nonexistent Slot"])
+
+    # Engine: run_benchmark with slot_indices evaluates only selected Slots
+    outcome = run_benchmark(
+        bench_cfg,
+        registry,
+        MockAdapter(),
+        MockClipScorer(),
+        max_prompts=2,
+        slot_indices=[0, 1],
+    )
+    assert [s.label for s in outcome.slots] == ["SDXL Base", "Pokemon (0.8)"]
+    assert len(outcome.cells) == 4
+    assert len(outcome.aggregates) == 2
+
+    # CLI: repeatable --slot filters the evaluated Slots and persists only those
+    cli_runs = tmp_path / "cli_subset_runs"
+    rc = cli_main(
+        [
+            "benchmark",
+            "--config",
+            "configs/benchmark_styles.yaml",
+            "--registry",
+            "configs/registry.yaml",
+            "--mock",
+            "--max-prompts",
+            "2",
+            "--slot",
+            "SDXL Base",
+            "--slot",
+            "2",
+            "--runs-dir",
+            str(cli_runs),
+        ]
+    )
+    out = capsys.readouterr()
+    assert rc == 0, out.err
+    assert "slots=2" in out.out
+    assert "LoL Splash (0.8)" in out.out
+    assert "Pokemon (0.8)" not in out.out
+    saved_dirs = [p for p in cli_runs.iterdir() if p.is_dir()]
+    assert len(saved_dirs) == 1
+    cli_run = load_run(saved_dirs[0])
+    assert [s.slot.label for s in cli_run.manifest.slots] == ["SDXL Base", "LoL Splash (0.8)"]
+
+    # Invalid CLI --slot returns non-zero with clear stderr message
+    bad_rc = cli_main(
+        [
+            "benchmark",
+            "--config",
+            "configs/benchmark_styles.yaml",
+            "--registry",
+            "configs/registry.yaml",
+            "--mock",
+            "--slot",
+            "Does Not Exist",
+            "--runs-dir",
+            str(cli_runs),
+        ]
+    )
+    bad_out = capsys.readouterr()
+    assert bad_rc == 1
+    assert "Unknown Benchmark Slot" in bad_out.err
+
+    # Studio API: selected_slot_indices filters execution and rejects invalid payloads cleanly
+    ui_runs = tmp_path / "ui_subset_runs"
+    app = create_studio_app(
+        StudioConfig(
+            mode="mock",
+            registry_path=Path("configs/registry.yaml"),
+            runs_dir=ui_runs,
+            showcase_dir=ui_runs / "showcase",
+        )
+    )
+    client = TestClient(app)
+
+    bad_api = client.post(
+        "/api/benchmark/run",
+        json={"suite_id": "benchmark_styles", "selected_slot_indices": []},
+    )
+    assert bad_api.status_code == 400
+
+    bad_api_oob = client.post(
+        "/api/benchmark/run",
+        json={"suite_id": "benchmark_styles", "selected_slot_indices": [0, 9]},
+    )
+    assert bad_api_oob.status_code == 400
+
+    ok_api = client.post(
+        "/api/benchmark/run",
+        json={
+            "suite_id": "benchmark_styles",
+            "max_prompts": 2,
+            "selected_slot_indices": [0, 3],
+        },
+    )
+    assert ok_api.status_code == 200
+    events = [json.loads(line) for line in ok_api.text.splitlines() if line.strip()]
+    assert events[0]["event"] == "benchmark_started"
+    assert events[0]["total_slots"] == 2
+    assert events[0]["total_cells"] == 4
+    assert sum(1 for ev in events if ev["event"] == "cell_completed") == 4
+    saved_ev = events[-1]
+    assert saved_ev["event"] == "benchmark_saved"
+    assert sorted(a["slot_label"] for a in saved_ev["aggregates"]) == [
+        "Pokemon + LoL Blend (0.5 / 0.5)",
+        "SDXL Base",
+    ]
+
+
+
 
 

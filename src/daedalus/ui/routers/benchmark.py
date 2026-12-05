@@ -23,6 +23,7 @@ from daedalus.evaluation import (
     resolve_centroid_base_dir,
     run_benchmark_stream,
     save_benchmark_outcome,
+    select_benchmark_slots,
 )
 from daedalus.inference import (
     InferenceAdapter,
@@ -263,10 +264,27 @@ def create_benchmark_router(
             max_prompts = max_prompts_raw
 
         suite_id, suite_path, bench_cfg = selected
+
+        selected_slots_raw = body.get("selected_slot_indices")
+        filtered_cfg = bench_cfg
+        if selected_slots_raw is not None:
+            if not isinstance(selected_slots_raw, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail="selected_slot_indices must be a non-empty list of integers or null.",
+                )
+            try:
+                filtered_cfg = select_benchmark_slots(
+                    bench_cfg,
+                    slot_indices=selected_slots_raw,
+                )
+            except EvaluationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         effective_cfg = (
-            replace(bench_cfg, prompts=bench_cfg.prompts[:max_prompts])
+            replace(filtered_cfg, prompts=filtered_cfg.prompts[:max_prompts])
             if max_prompts is not None
-            else bench_cfg
+            else filtered_cfg
         )
         slots = resolve_benchmark_slots(effective_cfg, registry)
 
@@ -315,11 +333,10 @@ def create_benchmark_router(
             emitted_failovers = 0
             try:
                 for progress in run_benchmark_stream(
-                    bench_cfg,
+                    effective_cfg,
                     registry,
                     resolved_adapter,
                     resolved_scorer,
-                    max_prompts=max_prompts,
                     centroids=loaded_centroids,
                     merge_suite_centroids=False,
                 ):

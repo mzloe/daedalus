@@ -84,6 +84,7 @@ export const state = {
   benchmark: {
     suites: [],
     selectedSuiteId: null,
+    selectedSlotIndicesBySuite: {},
     executionAvailable: false,
     unavailableReason: null,
     mode: "local",

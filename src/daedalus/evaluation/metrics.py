@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 import numpy.typing as npt
@@ -93,6 +94,70 @@ def combine_weighted_centroids(
 
     unit = acc / acc_norm
     return tuple(float(x) for x in unit.tolist())
+
+
+def select_benchmark_slots(
+    config: BenchmarkConfig,
+    *,
+    slot_indices: Sequence[int] | None = None,
+    slot_selectors: Sequence[str] | None = None,
+) -> BenchmarkConfig:
+    """Return a BenchmarkConfig filtered to the selected subset of Slots in suite order."""
+    if slot_indices is None and slot_selectors is None:
+        return config
+    if slot_indices is not None and slot_selectors is not None:
+        raise EvaluationError("Provide either slot_indices or slot_selectors, not both.")
+
+    total = len(config.slots)
+    chosen: set[int] = set()
+
+    if slot_indices is not None:
+        if not slot_indices:
+            raise EvaluationError("Select at least one Benchmark Slot to evaluate.")
+        for raw_idx in slot_indices:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                raise EvaluationError(
+                    f"Benchmark Slot index must be an integer, got {raw_idx!r}."
+                )
+            if raw_idx < 0 or raw_idx >= total:
+                raise EvaluationError(
+                    f"Benchmark Slot index {raw_idx} is out of range [0, {total - 1}]."
+                )
+            chosen.add(raw_idx)
+    elif slot_selectors is not None:
+        if not slot_selectors:
+            raise EvaluationError("Select at least one Benchmark Slot to evaluate.")
+        available = ", ".join(f"{idx}:{slot.label}" for idx, slot in enumerate(config.slots))
+        for raw_sel in slot_selectors:
+            needle = raw_sel.strip()
+            if not needle:
+                raise EvaluationError("Benchmark Slot selector must be a non-empty label or index.")
+            exact_matches = [
+                idx for idx, slot in enumerate(config.slots) if slot.label == needle
+            ]
+            if exact_matches:
+                chosen.add(exact_matches[0])
+                continue
+            ci_matches = [
+                idx
+                for idx, slot in enumerate(config.slots)
+                if slot.label.lower() == needle.lower()
+            ]
+            if len(ci_matches) == 1:
+                chosen.add(ci_matches[0])
+                continue
+            if needle.isdigit():
+                parsed_idx = int(needle)
+                if 0 <= parsed_idx < total:
+                    chosen.add(parsed_idx)
+                    continue
+            raise EvaluationError(
+                f"Unknown Benchmark Slot '{needle}' in suite '{config.name}'. "
+                f"Available slots: {available}"
+            )
+
+    filtered_slots = tuple(config.slots[idx] for idx in sorted(chosen))
+    return replace(config, slots=filtered_slots)
 
 
 def resolve_benchmark_slots(

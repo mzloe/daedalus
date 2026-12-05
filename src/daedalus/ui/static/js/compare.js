@@ -67,7 +67,7 @@ function getAnonymousLabel(comparison, displayIdx) {
   if (comparison.anonymousLabels && comparison.anonymousLabels[displayIdx]) {
     return comparison.anonymousLabels[displayIdx];
   }
-  return BLIND_LABELS[displayIdx] || `Model ${displayIdx + 1}`;
+  return makeAnonymousLabel(displayIdx);
 }
 
 /* ============================================================================
@@ -768,7 +768,7 @@ function handleStreamEvent(evt) {
       anonymousLabels:
         bs.anonymous_labels?.length === slots.length
           ? [...bs.anonymous_labels]
-          : slots.map((_, i) => BLIND_LABELS[i] || `Model ${i + 1}`),
+          : slots.map((_, i) => makeAnonymousLabel(i)),
       slots,
     };
     renderCompareView();

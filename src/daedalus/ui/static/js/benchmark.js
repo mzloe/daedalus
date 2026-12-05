@@ -83,6 +83,48 @@ function getSelectedSuite() {
   return b.suites.find((s) => s.id === b.selectedSuiteId) || b.suites[0];
 }
 
+function getSelectedSlotIndices(suite) {
+  if (!suite || !Array.isArray(suite.slots) || !suite.slots.length) return [];
+  const allIndices = suite.slots.map((_, idx) => idx);
+  const stored = state.benchmark.selectedSlotIndicesBySuite?.[suite.id];
+  if (!Array.isArray(stored)) {
+    return allIndices;
+  }
+  const valid = [...new Set(stored)]
+    .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < suite.slots.length)
+    .sort((a, z) => a - z);
+  return valid.length ? valid : allIndices;
+}
+
+function setSelectedSlotIndices(suite, indices) {
+  if (!suite) return;
+  if (!state.benchmark.selectedSlotIndicesBySuite) {
+    state.benchmark.selectedSlotIndicesBySuite = {};
+  }
+  state.benchmark.selectedSlotIndicesBySuite[suite.id] = [...new Set(indices)].sort(
+    (a, z) => a - z
+  );
+}
+
+function toggleBenchmarkSlot(suite, slotIndex) {
+  if (!suite || state.benchmark.running) return;
+  const current = getSelectedSlotIndices(suite);
+  if (current.includes(slotIndex)) {
+    if (current.length <= 1) {
+      showToast("Keep at least 1 Slot selected for Benchmark.");
+      return;
+    }
+    setSelectedSlotIndices(
+      suite,
+      current.filter((idx) => idx !== slotIndex)
+    );
+  } else {
+    setSelectedSlotIndices(suite, [...current, slotIndex]);
+  }
+  renderBenchmarkHeader();
+  renderOverview();
+}
+
 export function resizeBenchmarkChart() {
   if (state.view !== "benchmark" || !window.Plotly) return;
   const chartEl = document.getElementById("benchmark-plotly-chart");
@@ -167,9 +209,14 @@ function renderBenchmarkHeader() {
 
   if (pillsEl) {
     if (suite) {
+      const selectedIndices = getSelectedSlotIndices(suite);
+      const slotPillText =
+        selectedIndices.length < suite.slots_count
+          ? `${selectedIndices.length}/${suite.slots_count} slots`
+          : `${suite.slots_count} slots`;
       pillsEl.innerHTML = `
         <span class="header-status-pill">${suite.prompts_count} prompts</span>
-        <span class="header-status-pill">${suite.slots_count} slots</span>
+        <span class="header-status-pill">${slotPillText}</span>
         <span class="header-status-pill">${suite.resolution}px · Seed ${suite.seed}</span>
       `;
     } else {
@@ -286,20 +333,34 @@ function renderOverview() {
     return;
   }
 
+  const selectedIndices = getSelectedSlotIndices(suite);
+  const selectedSet = new Set(selectedIndices);
+  const selectedCount = selectedIndices.length;
+  const selectedCells = suite.prompts_count * selectedCount;
+  const isSubset = selectedCount < suite.slots_count;
+
   const slotCardsHtml = suite.slots
     .map((slot, idx) => {
       const color = SLOT_COLORS[idx % SLOT_COLORS.length];
+      const isSelected = selectedSet.has(idx);
       const spec = slot.adapters?.length
         ? slot.adapters.map((a) => `${a.adapter_id} @ ${a.strength}`).join(" + ")
         : `${slot.base_model_id} (base only)`;
       return `
-        <div class="benchmark-slot-item">
+        <button
+          id="benchmark-slot-toggle-${idx}"
+          class="benchmark-slot-item benchmark-slot-toggle ${isSelected ? "is-selected" : ""}"
+          type="button"
+          data-benchmark-slot-index="${idx}"
+          aria-pressed="${isSelected ? "true" : "false"}"
+        >
           <span class="benchmark-color-dot" style="background:${color}"></span>
           <div class="benchmark-slot-item-text">
             <div class="slot-output-label">${escapeHtml(slot.label)}</div>
             <div class="slot-output-sub mono">${escapeHtml(spec)}</div>
           </div>
-        </div>
+          <span class="benchmark-slot-check" aria-hidden="true">${isSelected ? "✓" : ""}</span>
+        </button>
       `;
     })
     .join("");
@@ -360,14 +421,15 @@ function renderOverview() {
         <h2 class="workspace-intro-title">${escapeHtml(suite.name)}</h2>
         <p class="workspace-intro-desc">
           Evaluate CLIP text-image alignment against target style centroid similarity across
-          <strong>${suite.prompts_count} fixed prompts</strong> and <strong>${suite.slots_count} Slots</strong>
+          <strong>${suite.prompts_count} fixed prompts</strong> and
+          <strong>${selectedCount}${isSubset ? ` of ${suite.slots_count}` : ""} Slot${selectedCount === 1 ? "" : "s"}</strong>
           under a locked seed (<code>${suite.seed}</code>). Every completed Benchmark saves PNGs,
           <code>scores.csv</code>, and <code>scores.json</code> into Runs Gallery.
         </p>
       </div>
       <div class="chip-row">
         <span class="param-chip">Mode <strong>${escapeHtml(b.mode)}</strong></span>
-        <span class="param-chip">Cells <strong>${suite.total_cells}</strong></span>
+        <span class="param-chip">Cells <strong>${selectedCells}</strong></span>
         <span class="param-chip">Steps <strong>${suite.steps}</strong></span>
         <span class="param-chip">CFG <strong>${suite.guidance_scale}</strong></span>
         <span class="param-chip">Res <strong>${suite.resolution}px</strong></span>
@@ -376,8 +438,15 @@ function renderOverview() {
 
     <div class="card-grid-2">
       <div class="info-card">
-        <div class="info-card-title">Benchmark Slots (${suite.slots_count})</div>
-        <p class="info-card-desc">Evaluated on identical seeds per prompt for fair Pareto comparison.</p>
+        <div class="benchmark-card-head-row">
+          <div class="info-card-title">Benchmark Slots (${selectedCount}/${suite.slots_count})</div>
+          ${
+            isSubset
+              ? `<button id="benchmark-select-all-slots" class="ghost-btn-sm" type="button">Select All</button>`
+              : ""
+          }
+        </div>
+        <p class="info-card-desc">Click Slots to include or exclude them; evaluated on identical seeds per prompt.</p>
         <div class="benchmark-slot-list">${slotCardsHtml}</div>
       </div>
 
@@ -390,6 +459,21 @@ function renderOverview() {
 
     ${savedRunsHtml}
   `;
+
+  overview.querySelectorAll("[data-benchmark-slot-index]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleBenchmarkSlot(suite, Number(btn.dataset.benchmarkSlotIndex));
+    });
+  });
+
+  overview.querySelector("#benchmark-select-all-slots")?.addEventListener("click", () => {
+    setSelectedSlotIndices(
+      suite,
+      suite.slots.map((_, idx) => idx)
+    );
+    renderBenchmarkHeader();
+    renderOverview();
+  });
 
   overview.querySelectorAll("[data-inspect-run-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -645,11 +729,26 @@ function renderRankingTable() {
         `<button id="benchmark-inspect-saved-btn" class="ghost-btn-sm" type="button">Inspect Run</button>`
       );
     }
+    if (!b.running) {
+      links.push(
+        `<button id="benchmark-change-slots-btn" class="ghost-btn-sm" type="button">Change Slots</button>`
+      );
+    }
     linksEl.innerHTML = links.join("");
     linksEl.querySelector("#benchmark-inspect-saved-btn")?.addEventListener("click", () => {
       if (b.savedRun) {
         onInspectRun(b.savedRun.run_id, b.savedRun.origin || "local");
       }
+    });
+    linksEl.querySelector("#benchmark-change-slots-btn")?.addEventListener("click", () => {
+      b.cells = [];
+      b.aggregates = [];
+      b.savedRun = null;
+      b.partial = false;
+      b.completedCells = 0;
+      b.error = null;
+      b.errorIsUnavailableNotice = false;
+      renderBenchmarkWorkspace();
     });
   }
 
@@ -801,16 +900,21 @@ export async function startBenchmarkRun() {
     return;
   }
 
+  const selectedIndices = getSelectedSlotIndices(suite);
+  const selectedSlotCount = selectedIndices.length;
+  const selectedTotalCells = suite.prompts_count * selectedSlotCount;
+
   b.running = true;
   b.partial = false;
   b.error = null;
+  b.errorIsUnavailableNotice = false;
   b.cells = [];
   b.aggregates = [];
   b.savedRun = null;
   b.activeSuite = suite;
   b.totalPrompts = suite.prompts_count;
-  b.totalSlots = suite.slots_count;
-  b.totalCells = suite.total_cells;
+  b.totalSlots = selectedSlotCount;
+  b.totalCells = selectedTotalCells;
   b.completedCells = 0;
   b.scorerModel = "";
   renderBenchmarkWorkspace();
@@ -820,7 +924,10 @@ export async function startBenchmarkRun() {
     await ensurePlotlyLoaded();
 
     await streamBenchmarkRun(
-      { suite_id: suite.id },
+      {
+        suite_id: suite.id,
+        selected_slot_indices: selectedIndices,
+      },
       {
         onEvent: (ev) => {
           if (ev.event === "benchmark_started") {

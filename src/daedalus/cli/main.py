@@ -504,6 +504,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         resolve_centroid_base_dir,
         run_benchmark_stream,
         save_benchmark_outcome,
+        select_benchmark_slots,
     )
     from daedalus.inference import (
         InferenceError,
@@ -523,10 +524,20 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
+    try:
+        filtered_cfg = (
+            select_benchmark_slots(bench_cfg, slot_selectors=args.slot)
+            if args.slot
+            else bench_cfg
+        )
+    except EvaluationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
     effective_cfg = (
-        replace(bench_cfg, prompts=bench_cfg.prompts[: args.max_prompts])
+        replace(filtered_cfg, prompts=filtered_cfg.prompts[: args.max_prompts])
         if args.max_prompts is not None
-        else bench_cfg
+        else filtered_cfg
     )
     centroid_base_dir = resolve_centroid_base_dir(Path(args.registry))
 
@@ -544,11 +555,10 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             )
         cells = []
         for event in run_benchmark_stream(
-            bench_cfg,
+            effective_cfg,
             registry,
             adapter,
             scorer,
-            max_prompts=args.max_prompts,
             centroids=loaded_centroids,
             merge_suite_centroids=False,
         ):
@@ -894,6 +904,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Optional cap on the number of prompts from the suite to evaluate.",
+    )
+    benchmark_parser.add_argument(
+        "--slot",
+        action="append",
+        default=None,
+        metavar="LABEL_OR_INDEX",
+        help="Select a subset of Slots from the suite by label or 0-based index (repeatable).",
     )
     benchmark_parser.set_defaults(handler=_handle_benchmark)
 

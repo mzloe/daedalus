@@ -1944,6 +1944,19 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
         suite_options = page.locator("#benchmark-suite-select option").count()
         assertions["suite_options_loaded"] = suite_options >= 1
 
+        # Verify subset Slot selection toggles cleanly in Overview, then restore all Slots
+        slot_toggle_count = page.locator("[data-benchmark-slot-index]").count()
+        assertions["slot_toggles_rendered"] = slot_toggle_count == 4
+        page.click("#benchmark-slot-toggle-3")
+        page.wait_for_selector("#benchmark-select-all-slots", state="visible", timeout=5_000)
+        subset_pills_text = page.locator("#benchmark-suite-pills").inner_text()
+        assertions["subset_slot_toggle_updates_header"] = "3/4 slots" in subset_pills_text
+        # Restore full 4-Slot suite so the Benchmark verifies all 4 Slots + blend on the chart
+        page.click("#benchmark-select-all-slots")
+        page.wait_for_timeout(150)
+        restored_pills_text = page.locator("#benchmark-suite-pills").inner_text()
+        assertions["select_all_slots_restores_full_suite"] = "4 slots" in restored_pills_text
+
         # Trigger live CLIP Benchmark run in mock mode
         page.click("#benchmark-run-btn")
         page.wait_for_selector("#benchmark-results:not([hidden])", state="visible", timeout=30_000)
@@ -2024,6 +2037,9 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
         not console_errors
         and not page_errors
         and bool(assertions["suite_options_loaded"])
+        and bool(assertions["slot_toggles_rendered"])
+        and bool(assertions["subset_slot_toggle_updates_header"])
+        and bool(assertions["select_all_slots_restores_full_suite"])
         and bool(assertions["plotly_chart_visible_and_sized"])
         and int(assertions["ranking_rows_count"]) >= 2
         and int(assertions["per_prompt_rows_count"]) >= 4

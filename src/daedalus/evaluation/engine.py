@@ -14,6 +14,7 @@ from daedalus.evaluation.metrics import (
     aggregate_benchmark_scores,
     combine_weighted_centroids,
     resolve_benchmark_slots,
+    select_benchmark_slots,
 )
 from daedalus.evaluation.records import (
     BenchmarkCellResult,
@@ -169,22 +170,26 @@ def run_benchmark_stream(
     scorer: ClipScorer,
     *,
     max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
     merge_suite_centroids: bool = True,
 ) -> Iterator[BenchmarkProgressEvent]:
     """Execute a Benchmark prompt suite sequentially across Slots, yielding live cell events."""
+    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
     if max_prompts is not None:
         if isinstance(max_prompts, bool) or max_prompts < 1:
             raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
-        prompts = config.prompts[:max_prompts]
+        prompts = filtered_config.prompts[:max_prompts]
     else:
-        prompts = config.prompts
+        prompts = filtered_config.prompts
 
     if not prompts:
-        raise EvaluationError(f"Benchmark suite '{config.name}' has no prompts to evaluate.")
+        raise EvaluationError(
+            f"Benchmark suite '{filtered_config.name}' has no prompts to evaluate."
+        )
 
-    slots = resolve_benchmark_slots(config, registry)
+    slots = resolve_benchmark_slots(filtered_config, registry)
     if centroids is not None and not merge_suite_centroids:
         resolved_centroids: dict[str, tuple[float, ...]] = {
             aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
@@ -274,16 +279,18 @@ def run_benchmark(
     scorer: ClipScorer,
     *,
     max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
     execution_mode: str = "mock",
     created_at: str | None = None,
 ) -> BenchmarkRunOutcome:
     """Execute a full Benchmark suite and return an immutable BenchmarkRunOutcome."""
+    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
     effective_config = (
-        replace(config, prompts=config.prompts[:max_prompts])
+        replace(filtered_config, prompts=filtered_config.prompts[:max_prompts])
         if max_prompts is not None
-        else config
+        else filtered_config
     )
     slots = resolve_benchmark_slots(effective_config, registry)
     resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
@@ -294,11 +301,10 @@ def run_benchmark(
     cells = tuple(
         event.cell
         for event in run_benchmark_stream(
-            config,
+            effective_config,
             registry,
             adapter,
             scorer,
-            max_prompts=max_prompts,
             centroids=resolved_centroids,
             merge_suite_centroids=False,
         )

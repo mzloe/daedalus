@@ -15,6 +15,7 @@ from daedalus.evaluation.metrics import (
     cosine_similarity,
     format_benchmark_ranking_table,
     resolve_benchmark_slots,
+    select_benchmark_slots,
 )
 from daedalus.evaluation.records import (
     BenchmarkCellResult,
@@ -72,6 +73,7 @@ __all__ = [
     "run_benchmark",
     "run_benchmark_stream",
     "save_benchmark_outcome",
+    "select_benchmark_slots",
     "serialize_score_request",
     "serialize_score_result",
 ]
