@@ -25,6 +25,7 @@ from daedalus.evaluation.records import (
     EvaluationError,
 )
 from daedalus.inference.engine import SlotGenerator
+from daedalus.inference.planner import apply_slot_trigger_words
 from daedalus.inference.records import (
     InferenceAdapter,
     InferenceError,
@@ -221,7 +222,7 @@ def run_benchmark_stream(
         for slot in slots:
             gen_request = SlotGenerationRequest(
                 slot=slot,
-                prompt=prompt_entry.prompt,
+                prompt=apply_slot_trigger_words(prompt_entry.prompt, slot),
                 negative_prompt=prompt_entry.negative_prompt,
                 seed=prompt_seed,
                 steps=config.steps,
