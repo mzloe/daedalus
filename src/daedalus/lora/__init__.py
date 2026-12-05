@@ -57,6 +57,7 @@ from daedalus.lora.errors import (
     DataDragonParseError,
     LoraPipelineError,
     MissingGpuDependenciesError,
+    SplashImageNotFoundError,
 )
 from daedalus.lora.trainer import (
     DEFAULT_SDXL_BASE_MODEL,
@@ -98,6 +99,7 @@ __all__ = [
     "PreparedDatasetSummary",
     "SplashArtSpec",
     "SplashCaptioner",
+    "SplashImageNotFoundError",
     "StyleCentroid",
     "TrainingSampleRef",
     "apply_trigger_word",

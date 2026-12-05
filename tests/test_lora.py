@@ -654,3 +654,64 @@ def test_build_style_centroid_from_hf_dataset_and_cli(
     loaded = load_centroid(out_path)
     assert loaded.sample_count == 4
     assert loaded.vector == pytest.approx(centroid.vector, abs=1e-6)
+
+
+def test_ddragon_skips_chroma_parent_skins_and_unavailable_403_splashes(tmp_path: Path) -> None:
+    from daedalus.lora import SplashImageNotFoundError
+
+    payload = {
+        "version": "16.23.1",
+        "data": {
+            "Aatrox": {
+                "id": "Aatrox",
+                "name": "Aatrox",
+                "title": "the Darkin Blade",
+                "tags": ["Fighter"],
+                "skins": [
+                    {"id": "266000", "num": 0, "name": "default", "chromas": False},
+                    {"id": "266001", "num": 1, "name": "Justicar Aatrox", "chromas": False},
+                    {"id": "266002", "num": 2, "name": "Mecha Aatrox", "chromas": True},
+                    {
+                        "id": "266004",
+                        "num": 4,
+                        "name": "Mecha Aatrox (Obsidian)",
+                        "chromas": False,
+                        "parentSkin": 2,
+                    },
+                    {"id": "266007", "num": 7, "name": "Blood Moon Aatrox", "chromas": True},
+                ],
+            }
+        },
+    }
+
+    # Chroma with parentSkin=2 is excluded cleanly at parse time
+    specs = parse_ddragon_champions(payload)
+    assert [s.file_name for s in specs] == [
+        "Aatrox_0.jpg",
+        "Aatrox_1.jpg",
+        "Aatrox_2.jpg",
+        "Aatrox_7.jpg",
+    ]
+
+    # When a non-chroma splash returns 403/404, prepare_lol_dataset skips it and still hits limit
+    sample_jpeg = _make_sample_jpeg_bytes((180, 50, 60))
+
+    def flaky_fetcher(url: str) -> bytes:
+        if url.endswith("Aatrox_1.jpg"):
+            raise SplashImageNotFoundError(f"403 Forbidden for {url}")
+        return sample_jpeg
+
+    summary = prepare_lol_dataset(
+        output_dir=tmp_path / "lol_clean",
+        payload=payload,
+        fetcher=flaky_fetcher,
+        limit=3,
+    )
+    assert summary.sample_count == 3
+    assert summary.image_files == ("Aatrox_0.jpg", "Aatrox_2.jpg", "Aatrox_7.jpg")
+    rows = [
+        json.loads(line)
+        for line in summary.manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["file_name"] for r in rows] == ["Aatrox_0.jpg", "Aatrox_2.jpg", "Aatrox_7.jpg"]
