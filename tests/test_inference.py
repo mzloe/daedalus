@@ -389,8 +389,17 @@ def test_run_comparison_stream_propagates_shared_params_and_yields_sequentially(
     assert [r.slot.slot_index for r in rest] == [1, 2]
     assert len(seen_requests) == 3
 
+    assert seen_requests[0].prompt == "floating botanical glasshouse at dawn"
+    assert (
+        seen_requests[1].prompt
+        == "pokemon style illustration, floating botanical glasshouse at dawn"
+    )
+    assert (
+        seen_requests[2].prompt
+        == "league champion splash art, pokemon style illustration, "
+        "floating botanical glasshouse at dawn"
+    )
     for slot_req in seen_requests:
-        assert slot_req.prompt == "floating botanical glasshouse at dawn"
         assert slot_req.negative_prompt == "blurry"
         assert slot_req.seed == 9001
         assert slot_req.steps == 20
@@ -873,6 +882,56 @@ def test_single_slot_generation_plan_and_api_run_persists_run(tmp_path: Path) ->
     assert len(reloaded.manifest.slots) == 1
     assert (reloaded.root_dir / "slots/slot_00.png").is_file()
     assert (reloaded.root_dir / "strips/slot_00_strip.png").is_file()
+
+
+def test_apply_slot_trigger_words_deduplicates_skips_zero_strength_and_is_idempotent() -> None:
+    from daedalus.inference import ResolvedAdapter, ResolvedSlot, apply_slot_trigger_words
+
+    registry = _sample_registry()
+    base = registry.base_models[0]
+    poke = registry.style_adapters[0]
+    lol = registry.style_adapters[1]
+
+    base_slot = ResolvedSlot(slot_index=0, label="SDXL Base", base_model=base)
+    assert apply_slot_trigger_words("a flame fox", base_slot) == "a flame fox"
+
+    zero_slot = ResolvedSlot(
+        slot_index=1,
+        label="Zero",
+        base_model=base,
+        adapters=(ResolvedAdapter(adapter=poke, strength=0.0),),
+    )
+    assert apply_slot_trigger_words("a flame fox", zero_slot) == "a flame fox"
+
+    poke_slot = ResolvedSlot(
+        slot_index=2,
+        label="Pokemon",
+        base_model=base,
+        adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+    )
+    once = apply_slot_trigger_words("a flame fox", poke_slot)
+    assert once == "pokemon style illustration, a flame fox"
+    # Idempotent & case-insensitive deduplication
+    assert apply_slot_trigger_words(once, poke_slot) == once
+    assert (
+        apply_slot_trigger_words("Pokemon Style Illustration, a flame fox", poke_slot)
+        == "Pokemon Style Illustration, a flame fox"
+    )
+
+    # Blend orders active triggers by descending strength
+    blend_slot = ResolvedSlot(
+        slot_index=3,
+        label="Blend",
+        base_model=base,
+        adapters=(
+            ResolvedAdapter(adapter=poke, strength=0.45),
+            ResolvedAdapter(adapter=lol, strength=0.75),
+        ),
+    )
+    blended = apply_slot_trigger_words("a flame fox", blend_slot)
+    assert blended == "league champion splash art, pokemon style illustration, a flame fox"
+    assert apply_slot_trigger_words(blended, blend_slot) == blended
+
 
 
 

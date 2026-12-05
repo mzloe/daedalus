@@ -640,3 +640,63 @@ def test_extract_http_error_detail_clamps_huge_worker_tracebacks() -> None:
     assert extracted.startswith("Worker inference failed:")
     assert extracted.endswith("…")
 
+
+def test_sdxl_cuda_adapter_injects_slot_trigger_word_idempotently(tmp_path: Path) -> None:
+    captured_prompts: list[str] = []
+
+    class _PromptCapturingPipe(_FakeSdxlPipeline):
+        def __call__(self, **kwargs: Any) -> _FakeSdxlOutput:
+            captured_prompts.append(str(kwargs["prompt"]))
+            return super().__call__(**kwargs)
+
+    registry = _sample_registry(tmp_path)
+    base = registry.base_models[0]
+    poke = registry.style_adapters[0]
+    adapter = SdxlCudaAdapter(
+        base_model=base,
+        worker_label="t4-trigger",
+        pipeline_factory=lambda _c: _PromptCapturingPipe(),
+    )
+
+    # Direct Worker call without pre-enrichment injects trigger word
+    adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(
+                slot_index=0,
+                label="Pokemon",
+                base_model=base,
+                adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+            ),
+            prompt="a crystal dragon soaring above clouds",
+            negative_prompt="",
+            seed=42,
+            steps=10,
+            guidance_scale=7.0,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    # Pre-enriched call from client does NOT double-inject
+    adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(
+                slot_index=0,
+                label="Pokemon",
+                base_model=base,
+                adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+            ),
+            prompt="pokemon style illustration, a crystal dragon soaring above clouds",
+            negative_prompt="",
+            seed=42,
+            steps=10,
+            guidance_scale=7.0,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    assert captured_prompts == [
+        "pokemon style illustration, a crystal dragon soaring above clouds",
+        "pokemon style illustration, a crystal dragon soaring above clouds",
+    ]
+
+

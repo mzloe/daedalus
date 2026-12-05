@@ -339,12 +339,55 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
     )
 
 
+def apply_slot_trigger_words(prompt: str, slot: ResolvedSlot) -> str:
+    """Prepend active Style Adapter trigger words for a Slot (deduplicated, idempotent).
+
+    Active adapters (`strength > 0`) with a non-empty `trigger_word` are ordered by
+    descending strength (preserving Slot order on ties) and prepended only when not
+    already present in the prompt (case-insensitive). Bare Base Model Slots and
+    zero-strength adapters leave the prompt unchanged.
+    """
+    cleaned_prompt = prompt.strip()
+    if not slot.adapters:
+        return cleaned_prompt
+
+    active = [
+        (idx, item)
+        for idx, item in enumerate(slot.adapters)
+        if item.strength > 0.0 and item.adapter.trigger_word and item.adapter.trigger_word.strip()
+    ]
+    if not active:
+        return cleaned_prompt
+
+    # Strongest active adapter leads; preserve original Slot order on equal weights.
+    active.sort(key=lambda pair: (-pair[1].strength, pair[0]))
+
+    prompt_lower = cleaned_prompt.lower()
+    seen_triggers: set[str] = set()
+    to_prepend: list[str] = []
+    for _idx, item in active:
+        trigger = (item.adapter.trigger_word or "").strip()
+        trigger_lower = trigger.lower()
+        if not trigger_lower or trigger_lower in seen_triggers:
+            continue
+        seen_triggers.add(trigger_lower)
+        if trigger_lower in prompt_lower:
+            continue
+        to_prepend.append(trigger)
+
+    if not to_prepend:
+        return cleaned_prompt
+    if not cleaned_prompt:
+        return ", ".join(to_prepend)
+    return f"{', '.join(to_prepend)}, {cleaned_prompt}"
+
+
 def build_slot_requests(plan: ComparisonPlan) -> tuple[SlotGenerationRequest, ...]:
-    """Propagate shared ComparisonPlan parameters identically into per-Slot requests."""
+    """Propagate shared ComparisonPlan parameters and per-Slot trigger words into requests."""
     return tuple(
         SlotGenerationRequest(
             slot=slot,
-            prompt=plan.prompt,
+            prompt=apply_slot_trigger_words(plan.prompt, slot),
             negative_prompt=plan.negative_prompt,
             seed=plan.seed,
             steps=plan.steps,

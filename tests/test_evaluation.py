@@ -1116,6 +1116,46 @@ def test_select_benchmark_slots_unit_cli_and_studio_api(
     ]
 
 
+def test_run_benchmark_injects_trigger_words_for_generation_but_scores_raw_prompt(
+    tmp_path: Path,
+) -> None:
+    from daedalus.inference import SlotGenerationRequest, SlotGenerationResult
+
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+
+    seen_gen_prompts: list[tuple[str, str]] = []
+    seen_score_prompts: list[tuple[str, str]] = []
+
+    def _spy_gen(req: SlotGenerationRequest) -> SlotGenerationResult:
+        seen_gen_prompts.append((req.slot.label, req.prompt))
+        return SlotGenerationResult(
+            slot=req.slot,
+            image=Image.new("RGB", (64, 64), (90, 120, 150)),
+            worker_label="spy-gen",
+        )
+
+    class _SpyScorer(MockClipScorer):
+        def score(self, request: ClipScoreRequest) -> Any:
+            seen_score_prompts.append((request.slot_label, request.prompt))
+            return super().score(request)
+
+    outcome = run_benchmark(config, registry, _spy_gen, _SpyScorer(), max_prompts=1)
+    assert len(outcome.cells) == 4
+    raw_prompt = config.prompts[0].prompt
+    by_label = dict(seen_gen_prompts)
+    assert by_label["SDXL Base"] == raw_prompt
+    assert by_label["Pokemon (0.8)"] == f"pokemon style illustration, {raw_prompt}"
+    assert by_label["LoL Splash (0.8)"] == f"league champion splash art, {raw_prompt}"
+    assert (
+        by_label["Pokemon + LoL Blend (0.5 / 0.5)"]
+        == f"pokemon style illustration, league champion splash art, {raw_prompt}"
+    )
+    # CLIP text adherence scores every Slot against the exact neutral benchmark prompt
+    assert all(prompt == raw_prompt for _label, prompt in seen_score_prompts)
+
+
+
 
 
 

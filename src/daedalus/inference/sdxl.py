@@ -20,6 +20,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw
 
+from daedalus.inference.planner import apply_slot_trigger_words
 from daedalus.inference.records import (
     InferenceError,
     ResolvedSlot,
@@ -510,8 +511,9 @@ class SdxlCudaAdapter:
                 else set()
             )
 
+            effective_prompt = apply_slot_trigger_words(request.prompt, request.slot)
             call_kwargs: dict[str, Any] = {
-                "prompt": request.prompt,
+                "prompt": effective_prompt,
                 "negative_prompt": request.negative_prompt or None,
                 "num_inference_steps": request.steps,
                 "guidance_scale": request.guidance_scale,

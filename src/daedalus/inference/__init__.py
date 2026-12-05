@@ -10,6 +10,7 @@ from daedalus.inference.engine import (
 )
 from daedalus.inference.mock import MockAdapter
 from daedalus.inference.planner import (
+    apply_slot_trigger_words,
     blind_assignment_from_run_state,
     blind_assignment_to_run_state,
     build_slot_requests,
@@ -145,6 +146,7 @@ __all__ = [
     "activate_worker_in_pool",
     "active_worker_entry",
     "add_worker_to_pool",
+    "apply_slot_trigger_words",
     "blind_assignment_from_run_state",
     "blind_assignment_to_run_state",
     "build_slot_requests",
