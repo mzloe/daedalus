@@ -11,6 +11,10 @@ class DataDragonParseError(ValueError):
     """Raised when a Riot Data Dragon champion metadata payload is malformed."""
 
 
+class SplashImageNotFoundError(LoraPipelineError):
+    """Raised when Riot Data Dragon CDN returns HTTP 403/404 for an unavailable splash key."""
+
+
 class MissingGpuDependenciesError(LoraPipelineError):
     """Raised when an operation requires optional `[gpu]` packages not installed locally."""
 

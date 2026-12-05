@@ -22,6 +22,7 @@ from daedalus.lora.errors import (
     DataDragonParseError,
     LoraPipelineError,
     MissingGpuDependenciesError,
+    SplashImageNotFoundError,
 )
 
 DEFAULT_DDRAGON_CDN = "https://ddragon.leagueoflegends.com/cdn"
@@ -125,7 +126,15 @@ def _parse_skins(
             )
         skin_name = _require_non_empty_str(skin_map, "name", skin_ctx)
         seen_nums.add(raw_num)
+        # Skip Riot Data Dragon chroma entries (they set parentSkin and lack splash art on S3).
+        if skin_map.get("parentSkin") is not None:
+            continue
         skins.append((raw_num, skin_name))
+
+    if not skins:
+        raise DataDragonParseError(
+            f"{context}.skins must contain at least one non-chroma skin for '{champion_id}'"
+        )
 
     skins.sort(key=lambda pair: pair[0])
     if not include_skins:
@@ -301,12 +310,27 @@ def fetch_ddragon_champions_json(
     return resolved_version, payload
 
 
-def fetch_image_bytes(url: str, *, timeout: float = 30.0) -> bytes:
+def fetch_image_bytes(
+    url: str,
+    *,
+    timeout: float = 30.0,
+    client: httpx.Client | None = None,
+) -> bytes:
     """Download raw image bytes from a remote HTTP URL."""
     try:
-        response = httpx.get(url, timeout=timeout, follow_redirects=True)
+        response = (
+            client.get(url, timeout=timeout, follow_redirects=True)
+            if client is not None
+            else httpx.get(url, timeout=timeout, follow_redirects=True)
+        )
         response.raise_for_status()
         return response.content
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in {403, 404}:
+            raise SplashImageNotFoundError(
+                f"Splash image unavailable ({exc.response.status_code}) at {url}"
+            ) from exc
+        raise LoraPipelineError(f"Failed to download splash image from {url}: {exc}") from exc
     except httpx.HTTPError as exc:
         raise LoraPipelineError(f"Failed to download splash image from {url}: {exc}") from exc
 
@@ -425,10 +449,8 @@ def prepare_lol_dataset(
         include_skins=include_skins,
         cdn_base_url=cdn_base_url,
     )
-    selected_specs = specs[:limit] if limit is not None else specs
 
     caption_fn, captioner_label = _resolve_captioner(captioner, trigger_word=trigger_word)
-    fetch_fn: ImageFetcher = fetcher if fetcher is not None else fetch_image_bytes
 
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -436,18 +458,42 @@ def prepare_lol_dataset(
     manifest_entries: list[CaptionManifestEntry] = []
     written_files: list[str] = []
 
-    for spec in selected_specs:
-        img_bytes = fetch_fn(spec.splash_url)
-        _validate_image_bytes(img_bytes, label=spec.file_name)
+    http_client: httpx.Client | None = (
+        httpx.Client(follow_redirects=True) if fetcher is None else None
+    )
+    try:
+        fetch_fn: ImageFetcher = (
+            fetcher
+            if fetcher is not None
+            else lambda url: fetch_image_bytes(url, client=http_client)
+        )
+        for spec in specs:
+            if limit is not None and len(manifest_entries) >= limit:
+                break
+            try:
+                img_bytes = fetch_fn(spec.splash_url)
+            except SplashImageNotFoundError:
+                continue
+            _validate_image_bytes(img_bytes, label=spec.file_name)
 
-        dest_file = out_path / spec.file_name
-        dest_file.write_bytes(img_bytes)
-        written_files.append(spec.file_name)
+            dest_file = out_path / spec.file_name
+            dest_file.write_bytes(img_bytes)
+            written_files.append(spec.file_name)
 
-        caption_text = caption_fn(spec, img_bytes).strip()
-        if not caption_text:
-            raise LoraPipelineError(f"Captioner returned empty caption for {spec.file_name}")
-        manifest_entries.append(CaptionManifestEntry(file_name=spec.file_name, text=caption_text))
+            caption_text = caption_fn(spec, img_bytes).strip()
+            if not caption_text:
+                raise LoraPipelineError(f"Captioner returned empty caption for {spec.file_name}")
+            manifest_entries.append(
+                CaptionManifestEntry(file_name=spec.file_name, text=caption_text)
+            )
+    finally:
+        if http_client is not None:
+            http_client.close()
+
+    if not manifest_entries:
+        raise LoraPipelineError(
+            "No valid splash images could be downloaded from Riot Data Dragon."
+        )
 
     manifest_path = out_path / "metadata.jsonl"
     manifest_path.write_text(build_metadata_jsonl(manifest_entries), encoding="utf-8")
