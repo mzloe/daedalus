@@ -41,7 +41,9 @@ def create_blind_assignment(
     blind_seed: int | None = None,
 ) -> BlindAssignment:
     """Create an immutable BlindAssignment with optional seeded or fresh shuffle."""
-    if slot_count < 2:
+    if slot_count < 1:
+        raise ComparisonValidationError("At least 1 Slot is required.")
+    if enabled and slot_count < 2:
         raise ComparisonValidationError("Blind Mode requires at least 2 Slots.")
 
     if not enabled:
@@ -241,8 +243,10 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
     ):
         issues.append("blind_seed must be an integer or null.")
 
-    if len(request.slots) < 2:
-        issues.append(f"Comparison requires at least 2 Slots, got {len(request.slots)}.")
+    if len(request.slots) < 1:
+        issues.append(f"Generation requires at least 1 Slot, got {len(request.slots)}.")
+    if request.blind_mode and len(request.slots) < 2:
+        issues.append(f"Blind Mode requires at least 2 Slots, got {len(request.slots)}.")
 
     base_models_by_id: dict[str, BaseModel] = {bm.id: bm for bm in registry.base_models}
     adapters_by_id: dict[str, StyleAdapter] = {sa.id: sa for sa in registry.style_adapters}

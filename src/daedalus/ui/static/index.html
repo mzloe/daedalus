@@ -39,17 +39,24 @@
       </div>
 
       <div class="sidebar-cta-wrap">
-        <button id="nav-new-comparison" class="sidebar-cta" type="button">
+        <button id="nav-new-generation" class="sidebar-cta" type="button">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
             <line x1="10" y1="4" x2="10" y2="16" />
             <line x1="4" y1="10" x2="16" y2="10" />
           </svg>
-          <span class="sidebar-label">New Comparison</span>
+          <span class="sidebar-label">New Generation</span>
         </button>
       </div>
 
       <nav class="sidebar-nav" aria-label="Workspaces">
-        <button id="nav-compare" class="nav-item is-active" type="button" data-view="compare" aria-current="page">
+        <button id="nav-generate" class="nav-item is-active" type="button" data-view="generate" aria-current="page">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 3l1.8 4.4L16.5 9l-4.7 1.6L10 15l-1.8-4.4L3.5 9l4.7-1.6L10 3Z" />
+          </svg>
+          <span class="sidebar-label">Generate</span>
+        </button>
+
+        <button id="nav-compare" class="nav-item" type="button" data-view="compare">
           <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <rect x="2.5" y="3.5" width="6" height="13" rx="1.4" />
             <rect x="11.5" y="3.5" width="6" height="13" rx="1.4" />
@@ -123,21 +130,65 @@
     <div class="workspace-main">
       <!-- Slim Context Header (~52px) -->
       <header id="workspace-header" class="workspace-header">
-        <!-- Compare Header: Active Slot Pills Bar -->
-        <div id="header-compare-bar" class="header-context is-visible">
+        <!-- Generate Header: Sleek Borderless Model Picker + Clear Compute Switcher -->
+        <div id="header-generate-bar" class="header-context is-visible">
           <div class="header-slot-wrap">
-            <span class="header-micro-label">Slots</span>
-            <div id="header-slot-bar" class="header-slot-bar" role="list" aria-label="Active Comparison Slots"></div>
-            <button id="add-slot-btn" class="slot-add-btn" type="button" title="Add Comparison Slot">
+            <button
+              id="generate-model-btn"
+              class="model-selector-btn"
+              type="button"
+              aria-expanded="false"
+              aria-controls="generate-model-popover"
+              title="Choose SDXL Base / Style Adapter or Scratch DDPM Checkpoint"
+            >
+              <span id="generate-model-btn-label" class="model-selector-label">SDXL 1.0 Base</span>
+              <span id="generate-model-kind-badge" class="gen-kind-pill is-sdxl">SDXL</span>
+              <svg class="model-selector-chevron" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 4.5 6 7.5 9 4.5" />
+              </svg>
+            </button>
+            <button
+              id="generate-compare-shortcut-btn"
+              class="icon-btn-sm model-plus-btn"
+              type="button"
+              title="Open side-by-side Compare workspace"
+              aria-label="Open Compare workspace"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <line x1="8" y1="3" x2="8" y2="13" />
+                <line x1="3" y1="8" x2="13" y2="8" />
+              </svg>
+            </button>
+          </div>
+          <div class="header-right-meta">
+            <span id="generate-mock-pill" class="header-status-pill" hidden>Mock Mode</span>
+            <div id="generate-compute-toggle" class="segmented-group" role="group" aria-label="Compute target">
+              <button class="seg-btn is-active" type="button" data-compute-target="cpu">Local CPU</button>
+              <button class="seg-btn seg-btn-with-dot" type="button" data-compute-target="remote">
+                <span id="generate-remote-dot" class="status-dot status-idle" aria-hidden="true"></span>
+                <span>Remote GPU</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Compare Header: Clean Reference-Faithful Model Selector Bar -->
+        <div id="header-compare-bar" class="header-context">
+          <div class="header-slot-wrap compare-slot-wrap">
+            <div id="header-slot-bar" class="header-slot-bar compare-model-strip" role="list" aria-label="Active Comparison Slots"></div>
+            <button id="add-slot-btn" class="slot-add-btn" type="button" title="Add another model to compare">
               <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                 <line x1="8" y1="3" x2="8" y2="13" />
                 <line x1="3" y1="8" x2="13" y2="8" />
               </svg>
-              <span>Add Slot</span>
+              <span>Add Model</span>
             </button>
           </div>
           <div class="header-right-meta">
-            <span id="header-registry-pill" class="header-subtle-pill"></span>
+            <button id="compare-compute-btn" class="header-compute-btn" type="button" title="Manage Local CPU / Remote GPU Worker Pool">
+              <span class="status-dot status-local_cpu" aria-hidden="true"></span>
+              <span class="header-compute-label">Local CPU</span>
+            </button>
             <button id="header-shuffle-btn" class="header-action-btn" type="button" title="Shuffle Slot order">
               <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="14 4 17 7 14 10" />
@@ -201,6 +252,10 @@
             <div id="benchmark-suite-pills" class="benchmark-header-pills"></div>
           </div>
           <div class="header-right-meta">
+            <button id="benchmark-compute-btn" class="header-compute-btn" type="button" title="Manage Local CPU / Remote GPU Worker Pool">
+              <span class="status-dot status-local_cpu" aria-hidden="true"></span>
+              <span class="header-compute-label">Local CPU</span>
+            </button>
             <button
               id="benchmark-open-gallery-btn"
               class="header-action-btn"
@@ -230,7 +285,10 @@
             <div id="ddpm-checkpoint-bar" class="header-slot-bar" role="list" aria-label="Selectable Scratch Checkpoints"></div>
           </div>
           <div class="header-right-meta">
-            <span id="header-ddpm-pill" class="header-status-pill">Local CPU · DDIM Sampler</span>
+            <button id="header-ddpm-pill" class="header-compute-btn" type="button" title="Open Worker Pool to connect or inspect remote GPU Workers">
+              <span class="status-dot status-local_cpu" aria-hidden="true"></span>
+              <span class="header-compute-label">Local CPU · DDIM Sampler</span>
+            </button>
             <button id="ddpm-refresh-ckpts-btn" class="header-action-btn" type="button" title="Rescan local Scratch Checkpoints">
               <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3" />
@@ -247,8 +305,224 @@
 
       <!-- Main Visual Canvas -->
       <main id="workspace-canvas" class="workspace-canvas">
+        <!-- VIEW: GENERATE (Dedicated Single-Image Workspace) -->
+        <section id="view-generate" class="view-section is-active is-hero" aria-label="Generate Workspace">
+          <div id="generate-hero" class="compare-hero">
+            <div class="hero-brand">
+              <svg class="hero-emblem" viewBox="0 0 512 512" width="32" height="32" fill="currentColor" aria-hidden="true">
+                <path d="M22.472 28.76c107.552 68.108 207.02 121.53 322.01 133.68c40.707 4.3 47.814 34.94 31.675 70.102c-26.52 57.774 16.43 143.547 112.342 195.465c-5.983 27.987-46.316 51.545-71.16 43.272c-20.682-43.168-52.9-88.738-87.806-76.376c-71.394 25.286-144.915 30.663-194.836 3.448c66.227-8.987 129.273-26.595 184.8-54.342C219.18 359.013 100.407 359.4 55.4 309.038c91.057 3.638 164.862-5.6 247.26-26.224C192.912 272.707 72.247 252.64 38.277 185.35c80.977 25.247 189.57 34.646 263.032 35.158C186.86 191.675 32.936 112.722 22.47 28.76z" />
+              </svg>
+              <span class="hero-wordmark">Daedalus</span>
+            </div>
+            <p id="generate-hero-subtitle" class="hero-subtitle">Generate images with SDXL 1.0 &amp; fine-tuned Style Adapters.</p>
+            <p id="generate-hero-tip" class="hero-tip">Switch between SDXL Style Adapters or unconditional Scratch DDPM models in the top bar.</p>
+            <div id="generate-hero-meta" class="chip-row" style="justify-content:center;margin-top:8px;" hidden></div>
+          </div>
+
+          <div id="generate-feed" class="generate-feed" aria-live="polite"></div>
+
+          <div id="generate-composer-stage" class="composer-stage">
+            <div id="generate-notice-banner" class="compare-notice" hidden role="status" aria-live="polite"></div>
+
+            <!-- SDXL Prompt Composer -->
+            <div id="generate-sdxl-composer" class="composer-box">
+              <div id="generate-settings-popover" class="popover composer-settings-popover" hidden role="dialog" aria-label="Generation Parameters">
+                <div class="popover-header">
+                  <span class="popover-title">Generation Parameters</span>
+                  <button id="generate-close-settings-btn" class="icon-btn-sm" type="button" aria-label="Close parameters">
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                      <line x1="4" y1="4" x2="12" y2="12" />
+                      <line x1="12" y1="4" x2="4" y2="12" />
+                    </svg>
+                  </button>
+                </div>
+
+                <div class="popover-body">
+                  <label class="field-block">
+                    <span class="field-label">Negative Prompt</span>
+                    <textarea
+                      id="gen-param-negative-prompt"
+                      class="field-textarea"
+                      rows="2"
+                      placeholder="blurry, low quality, deformed, watermark"
+                    ></textarea>
+                  </label>
+
+                  <div class="field-grid-2">
+                    <label class="field-block">
+                      <span class="field-label">Locked Seed</span>
+                      <div class="seed-input-row">
+                        <input id="gen-param-seed" class="field-input mono" type="number" min="0" max="2147483647" step="1" value="42" />
+                        <button id="gen-param-seed-random" class="seed-rand-btn" type="button" title="Randomize seed" aria-label="Randomize seed">
+                          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="3" width="14" height="14" rx="2.5" />
+                            <circle cx="7.2" cy="7.2" r="0.9" fill="currentColor" />
+                            <circle cx="12.8" cy="12.8" r="0.9" fill="currentColor" />
+                            <circle cx="10" cy="10" r="0.9" fill="currentColor" />
+                          </svg>
+                        </button>
+                      </div>
+                    </label>
+
+                    <div class="field-block">
+                      <span class="field-label">Resolution</span>
+                      <div id="gen-param-resolution" class="segmented-group segmented-full" role="group" aria-label="Resolution preset">
+                        <button class="seg-btn is-active" type="button" data-resolution="768">768px Fast</button>
+                        <button class="seg-btn" type="button" data-resolution="1024">1024px HD</button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field-grid-2">
+                    <label class="field-block">
+                      <span class="field-label-row">
+                        <span>Steps</span>
+                        <span id="gen-param-steps-value" class="mono value-pill">25</span>
+                      </span>
+                      <input id="gen-param-steps" class="field-range" type="range" min="10" max="50" step="1" value="25" />
+                    </label>
+
+                    <label class="field-block">
+                      <span class="field-label-row">
+                        <span>CFG Scale</span>
+                        <span id="gen-param-cfg-value" class="mono value-pill">7.5</span>
+                      </span>
+                      <input id="gen-param-cfg" class="field-range" type="range" min="1" max="15" step="0.5" value="7.5" />
+                    </label>
+                  </div>
+
+                  <label class="toggle-row">
+                    <div>
+                      <div class="toggle-title">Denoising Strip</div>
+                      <div class="toggle-sub">Capture intermediate diffusion steps alongside final PNG</div>
+                    </div>
+                    <input id="gen-param-denoising-strip" class="switch-input" type="checkbox" />
+                  </label>
+                </div>
+              </div>
+
+              <textarea
+                id="generate-prompt"
+                class="composer-prompt"
+                rows="2"
+                placeholder="Describe the image you want Daedalus to generate..."
+                aria-label="Single image prompt"
+              ></textarea>
+
+              <div class="composer-toolbar">
+                <div class="composer-toolbar-left">
+                  <button
+                    id="generate-settings-btn"
+                    class="composer-tool-pill"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="generate-settings-popover"
+                  >
+                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="3" y1="6" x2="17" y2="6" />
+                      <circle cx="7" cy="6" r="1.8" fill="#111318" />
+                      <line x1="3" y1="14" x2="17" y2="14" />
+                      <circle cx="13" cy="14" r="1.8" fill="#111318" />
+                    </svg>
+                    <span>Parameters</span>
+                  </button>
+
+                  <button
+                    id="generate-params-summary"
+                    class="composer-summary-chip mono"
+                    type="button"
+                    title="Click to adjust generation parameters"
+                  >
+                    768px · 25 steps · Seed 42
+                  </button>
+                </div>
+
+                <div class="composer-toolbar-right">
+                  <span id="generate-active-model-chip" class="composer-slot-count mono">SDXL 1.0 Base</span>
+                  <button
+                    id="generate-submit"
+                    class="composer-submit-btn"
+                    type="button"
+                    title="Generate image (Ctrl+Enter)"
+                    aria-label="Generate image"
+                  >
+                    <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="10" y1="15.5" x2="10" y2="4.5" />
+                      <polyline points="5.5 9 10 4.5 14.5 9" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Unconditional Scratch DDPM Composer (shown when a Scratch DDPM Checkpoint is selected) -->
+            <div id="generate-ddpm-composer" class="ddpm-control-bar generate-ddpm-composer" hidden>
+              <div class="gen-ddpm-banner">
+                <span class="badge badge-kind-ddpm">UNCONDITIONAL</span>
+                <span class="gen-ddpm-banner-text">From-scratch DDPM generates directly from Gaussian noise — no text prompt used.</span>
+              </div>
+              <div class="ddpm-control-row">
+                <div class="ddpm-control-group">
+                  <label class="ddpm-field-label" for="gen-ddpm-seed">Seed</label>
+                  <div class="seed-input-row ddpm-seed-wrap">
+                    <input
+                      id="gen-ddpm-seed"
+                      class="field-input mono ddpm-seed-input"
+                      type="number"
+                      min="0"
+                      max="2147483647"
+                      step="1"
+                      value="42"
+                    />
+                    <button id="gen-ddpm-seed-random" class="seed-rand-btn" type="button" title="Randomize seed" aria-label="Randomize seed">
+                      <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="14" height="14" rx="2.5" />
+                        <circle cx="7.2" cy="7.2" r="0.9" fill="currentColor" />
+                        <circle cx="12.8" cy="12.8" r="0.9" fill="currentColor" />
+                        <circle cx="10" cy="10" r="0.9" fill="currentColor" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="ddpm-control-group ddpm-steps-group">
+                  <div class="ddpm-steps-head">
+                    <label class="ddpm-field-label" for="gen-ddpm-steps">DDIM Steps</label>
+                    <span id="gen-ddpm-steps-value" class="mono value-pill">50</span>
+                  </div>
+                  <input id="gen-ddpm-steps" class="field-range" type="range" min="5" max="100" step="1" value="50" />
+                </div>
+
+                <div class="ddpm-control-group">
+                  <span class="ddpm-field-label">Grid</span>
+                  <div id="gen-ddpm-grid-size" class="segmented-group" role="group" aria-label="Output grid size">
+                    <button class="seg-btn is-active" type="button" data-grid="2x2">2×2</button>
+                    <button class="seg-btn" type="button" data-grid="4x4">4×4</button>
+                  </div>
+                </div>
+
+                <label class="ddpm-strip-toggle" for="gen-ddpm-strip">
+                  <span class="ddpm-field-label">Denoising Strip</span>
+                  <input id="gen-ddpm-strip" class="switch-input" type="checkbox" checked />
+                </label>
+              </div>
+              <div class="ddpm-control-footer">
+                <span id="gen-ddpm-summary" class="ddpm-run-status mono">Local CPU · 2×2 grid · 50 DDIM steps · Seed 42</span>
+                <button id="generate-ddpm-submit" class="primary-btn ddpm-run-btn" type="button">
+                  <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="6 4 16 10 6 16 6 4" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span id="generate-ddpm-submit-label">Sample Image Grid</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="generate-starter-chips" class="starter-chips" aria-label="Starter prompts"></div>
+          </div>
+        </section>
+
         <!-- VIEW: COMPARE -->
-        <section id="view-compare" class="view-section is-active is-hero" aria-label="Compare Workspace">
+        <section id="view-compare" class="view-section is-hero" aria-label="Compare Workspace">
           <div id="compare-hero" class="compare-hero">
             <div class="hero-brand">
               <svg class="hero-emblem" viewBox="0 0 512 512" width="32" height="32" fill="currentColor" aria-hidden="true">
@@ -679,6 +953,20 @@
         </section>
       </main>
     </div>
+  </div>
+
+  <!-- Anchored Single-Generation Model Picker Popover -->
+  <div id="generate-model-popover" class="popover generate-model-popover" hidden role="dialog" aria-label="Select Generation Model">
+    <div class="popover-header">
+      <span class="popover-title">Choose Model</span>
+      <button id="generate-model-popover-close" class="icon-btn-sm" type="button" aria-label="Close model picker">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <line x1="4" y1="4" x2="12" y2="12" />
+          <line x1="12" y1="4" x2="4" y2="12" />
+        </svg>
+      </button>
+    </div>
+    <div id="generate-model-popover-body" class="popover-body generate-model-popover-body"></div>
   </div>
 
   <!-- Anchored Slot Editor Popover -->

@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from PIL import Image
 
-from daedalus.ddpm.checkpoint import format_dataset_label
-from daedalus.ddpm.records import DdpmError
-from daedalus.ddpm.sampler import parse_grid_spec
-from daedalus.ddpm.worker_routes import (
+from daedalus.ddpm.records import (
+    DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
+    DdpmError,
+    DdpmSampleOptions,
+    DdpmSlotRunInput,
     DdpmWorkerSampleRequest,
     DdpmWorkerSampleResult,
+)
+from daedalus.ddpm.sampler import parse_grid_spec, save_ddpm_run
+from daedalus.ddpm.worker_routes import (
     parse_ddpm_sample_result,
     serialize_ddpm_sample_request,
 )
@@ -24,23 +26,14 @@ from daedalus.inference.remote import (
     WorkerPoolState,
     post_worker_json_with_failover,
 )
-from daedalus.runs import (
-    RunManifest,
-    RunParameters,
-    RunRecord,
-    RunSlotConfig,
-    RunSlotOutput,
-    allocate_unique_run_id,
-    save_run,
-)
-
-DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS = 120.0
+from daedalus.runs import RunRecord
 
 
 def sample_checkpoint_remote(
     pool_state: WorkerPoolState,
     *,
     checkpoint_id: str,
+    options: DdpmSampleOptions | None = None,
     ddim_steps: int = 50,
     seed: int = 42,
     grid_size: str = "2x2",
@@ -51,12 +44,19 @@ def sample_checkpoint_remote(
     on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
 ) -> tuple[DdpmWorkerSampleResult, WorkerPoolState]:
     """Sample one registered Scratch Checkpoint on the remote Worker Pool with failover."""
-    req = DdpmWorkerSampleRequest(
-        checkpoint_id=checkpoint_id,
+    opts = options or DdpmSampleOptions(
         ddim_steps=ddim_steps,
         seed=seed,
         grid_size=grid_size,
         capture_strip=capture_strip,
+        timeout_seconds=timeout_seconds,
+    )
+    req = DdpmWorkerSampleRequest(
+        checkpoint_id=checkpoint_id,
+        ddim_steps=opts.ddim_steps,
+        seed=opts.seed,
+        grid_size=opts.grid_size,
+        capture_strip=opts.capture_strip,
     )
     payload = serialize_ddpm_sample_request(req)
 
@@ -65,7 +65,7 @@ def sample_checkpoint_remote(
             pool_state,
             path="/v1/ddpm/sample",
             payload=payload,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=opts.timeout_seconds,
             operation_label="DDPM sampling",
             client=client,
             client_factory=client_factory,
@@ -86,6 +86,7 @@ def compare_remote_checkpoints_and_save_run(
     *,
     pool_state: WorkerPoolState,
     runs_dir: Path | str,
+    options: DdpmSampleOptions | None = None,
     ddim_steps: int = 50,
     seed: int = 42,
     grid_size: str = "2x2",
@@ -100,108 +101,55 @@ def compare_remote_checkpoints_and_save_run(
     if not checkpoint_ids:
         raise DdpmError("At least one Scratch Checkpoint is required for DDIM sampling.")
 
-    rows, cols = parse_grid_spec(grid_size)
+    opts = options or DdpmSampleOptions(
+        ddim_steps=ddim_steps,
+        seed=seed,
+        grid_size=grid_size,
+        capture_strip=capture_strip,
+        timeout_seconds=timeout_seconds,
+    )
+    rows, cols = parse_grid_spec(opts.grid_size)
+    normalized_opts = DdpmSampleOptions(
+        ddim_steps=opts.ddim_steps,
+        seed=opts.seed,
+        grid_size=f"{rows}x{cols}",
+        capture_strip=opts.capture_strip,
+        strip_frames=opts.strip_frames,
+        timeout_seconds=opts.timeout_seconds,
+    )
+
     current_state = pool_state
     results: list[DdpmWorkerSampleResult] = []
-    slot_outputs: list[RunSlotOutput] = []
-    slot_images: dict[int, Image.Image] = {}
-    slot_strips: dict[int, Image.Image] = {}
+    slot_inputs: list[DdpmSlotRunInput] = []
 
-    for slot_idx, ckpt_id in enumerate(checkpoint_ids):
+    for ckpt_id in checkpoint_ids:
         res, current_state = sample_checkpoint_remote(
             current_state,
             checkpoint_id=ckpt_id,
-            ddim_steps=ddim_steps,
-            seed=seed,
-            grid_size=f"{rows}x{cols}",
-            capture_strip=capture_strip,
-            timeout_seconds=timeout_seconds,
+            options=normalized_opts,
             client=client,
             client_factory=client_factory,
             on_failover=on_failover,
         )
         results.append(res)
-        image_rel = f"slots/slot_{slot_idx:02d}.png"
-        strip_rel = f"strips/slot_{slot_idx:02d}_strip.png" if res.strip_image is not None else None
-        slot_images[slot_idx] = res.grid_image
-        if res.strip_image is not None:
-            slot_strips[slot_idx] = res.strip_image
-
-        effective_label = res.label.strip() or (
-            res.meta.name or f"Epoch {res.meta.epoch} ({res.meta.noise_schedule})"
-        )
-        slot_outputs.append(
-            RunSlotOutput(
-                slot=RunSlotConfig(
-                    slot_index=slot_idx,
-                    label=effective_label,
-                    scratch_checkpoint_id=ckpt_id,
-                ),
-                image_relpath=image_rel,
-                strip_relpath=strip_rel,
-                elapsed_seconds=round(res.elapsed_seconds, 3),
+        slot_inputs.append(
+            DdpmSlotRunInput(
+                checkpoint_id=ckpt_id,
+                label=res.label,
+                meta=res.meta,
+                grid_image=res.grid_image,
+                strip_image=res.strip_image,
+                elapsed_seconds=res.elapsed_seconds,
                 worker_label=res.worker_label,
             )
         )
 
-    first_meta = results[0].meta
-    now = datetime.now(UTC)
-    epochs_label = " vs ".join(f"E{r.meta.epoch}" for r in results)
-    unique_datasets = list(dict.fromkeys(r.meta.dataset for r in results))
-    datasets_label = " + ".join(format_dataset_label(ds) for ds in unique_datasets)
-    resolved_title = (
-        title.strip()
-        if title and title.strip()
-        else f"Scratch DDPM {datasets_label} ({epochs_label})"
-    )
-    base_runs_dir = Path(runs_dir)
-    slug_datasets = "-".join(unique_datasets)
-    run_id = allocate_unique_run_id(
-        base_runs_dir,
-        "ddpm",
-        created_at=now,
-        slug=f"{slug_datasets}-{epochs_label}",
-    )
-
-    prompt_desc = (
-        f"Unconditional {first_meta.in_channels}x{first_meta.image_size}x{first_meta.image_size} "
-        f"{first_meta.dataset} · {first_meta.noise_schedule} DDIM "
-        f"({ddim_steps} steps, {rows}x{cols})"
-    )
-    manifest = RunManifest(
-        run_id=run_id,
-        kind="ddpm",
-        title=resolved_title,
-        created_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        parameters=RunParameters(
-            prompt=prompt_desc,
-            negative_prompt="",
-            seed=seed,
-            steps=ddim_steps,
-            guidance_scale=1.0,
-            resolution=first_meta.image_size,
-            capture_strip=capture_strip,
-            execution_mode="remote",
-            extra=(
-                ("dataset", first_meta.dataset),
-                ("noise_schedule", first_meta.noise_schedule),
-                ("grid_size", f"{rows}x{cols}"),
-                ("in_channels", str(first_meta.in_channels)),
-                ("compute_target", "remote"),
-            ),
-        ),
-        slots=tuple(slot_outputs),
-        notes=(
-            f"Deterministic remote Worker DDIM comparison across {len(results)} "
-            "Scratch Checkpoint(s)."
-        ),
-    )
-
-    record = save_run(
-        manifest,
-        runs_dir=base_runs_dir,
-        slot_images=slot_images,
-        slot_strips=slot_strips if slot_strips else None,
-        origin="local",
+    record = save_ddpm_run(
+        slot_inputs,
+        runs_dir=runs_dir,
+        options=normalized_opts,
+        execution_mode="remote",
+        title=title,
+        extra_fields=(("compute_target", "remote"),),
     )
     return record, tuple(results), current_state

@@ -3,7 +3,7 @@
  */
 
 export const state = {
-  view: "compare", // "compare" | "gallery" | "benchmark" | "ddpm"
+  view: "generate", // "generate" | "compare" | "gallery" | "benchmark" | "ddpm"
   sidebarCollapsed: false,
   mode: "local",
   version: "0.1.0",
@@ -33,6 +33,34 @@ export const state = {
     scratch_checkpoints: 0,
   },
   starterPrompts: [],
+
+  // Single-Image Generate workspace state
+  generate: {
+    modelKind: "sdxl", // "sdxl" | "ddpm"
+    baseModelId: "sdxl-base-1.0",
+    adapters: [], // [{ adapter_id, strength }]
+    checkpointId: null,
+    computeTarget: "cpu", // "cpu" | "remote"
+    userSelectedTarget: false,
+    params: {
+      prompt: "",
+      negative_prompt: "blurry, low quality, deformed, watermark",
+      seed: 42,
+      steps: 25,
+      guidance_scale: 7.5,
+      resolution: 768,
+      capture_strip: false,
+    },
+    ddpmParams: {
+      seed: 42,
+      ddimSteps: 50,
+      gridSize: "2x2",
+      captureStrip: true,
+    },
+    running: false,
+    activeResult: null, // null -> hero state; object -> single-image output state
+    notice: null,
+  },
 
   // Compare state
   slots: [],

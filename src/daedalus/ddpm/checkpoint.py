@@ -59,9 +59,12 @@ def _parse_checkpoint_meta(raw: object, *, source: str) -> ScratchCheckpointMeta
             f"Invalid Scratch Checkpoint ({source}): 'dataset' must be a non-empty string"
         )
 
-    loss_raw = raw.get("loss", 0.0)
-    if isinstance(loss_raw, bool) or not isinstance(loss_raw, (int, float)):
-        raise DdpmError(f"Invalid Scratch Checkpoint ({source}): 'loss' must be numeric")
+    loss_raw = raw.get("loss")
+    loss_val: float | None = None
+    if loss_raw is not None:
+        if isinstance(loss_raw, bool) or not isinstance(loss_raw, (int, float)):
+            raise DdpmError(f"Invalid Scratch Checkpoint ({source}): 'loss' must be numeric")
+        loss_val = float(loss_raw)
 
     name_raw = raw.get("name", "")
     name = name_raw if isinstance(name_raw, str) else ""
@@ -80,7 +83,7 @@ def _parse_checkpoint_meta(raw: object, *, source: str) -> ScratchCheckpointMeta
         timesteps=timesteps,
         epoch=epoch,
         dataset=dataset_raw.strip(),
-        loss=float(loss_raw),
+        loss=loss_val,
         name=name.strip(),
         schema_version=schema_version,
     )
@@ -252,7 +255,7 @@ def discover_checkpoints(
                 ),
                 resolved_path=resolved,
                 available=available,
-                remote_available=True,
+                remote_available=sc.source.kind in {"huggingface", "gdrive"},
                 loss=loss,
                 description=sc.description,
             )
@@ -307,7 +310,8 @@ def discover_checkpoints(
                     loss=meta.loss,
                     description=(
                         f"Discovered {meta.in_channels}x{meta.image_size}x{meta.image_size} "
-                        f"Scratch Checkpoint (base_ch={meta.base_channels}, loss={meta.loss:.4f})."
+                        f"Scratch Checkpoint (base_ch={meta.base_channels}"
+                        + (f", loss={meta.loss:.4f})." if meta.loss is not None else ").")
                     ),
                 )
             )

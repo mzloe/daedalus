@@ -1,4 +1,4 @@
-"""Stage 1 from-scratch DDPM training, Noise Schedules, U-Net, and CPU DDIM sampling."""
+"""Stage 1 from-scratch DDPM training, Noise Schedules, U-Net, and CPU/Worker DDIM sampling."""
 
 from __future__ import annotations
 
@@ -16,8 +16,15 @@ from daedalus.ddpm.datasets import (
     make_synthetic_dataset,
 )
 from daedalus.ddpm.records import (
+    DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
     DdimSampleResult,
     DdpmError,
+    DdpmExecutionTarget,
+    DdpmRouteDecision,
+    DdpmSampleOptions,
+    DdpmSlotRunInput,
+    DdpmWorkerSampleRequest,
+    DdpmWorkerSampleResult,
     DiscoveredCheckpoint,
     NoiseSchedule,
     ScratchCheckpointMeta,
@@ -25,16 +32,17 @@ from daedalus.ddpm.records import (
     TrainingSummary,
 )
 from daedalus.ddpm.remote import (
-    DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
     compare_remote_checkpoints_and_save_run,
     sample_checkpoint_remote,
 )
+from daedalus.ddpm.routing import resolve_ddpm_execution_target
 from daedalus.ddpm.sampler import (
     compare_checkpoints_and_save_run,
     parse_grid_spec,
     render_denoising_strip,
     sample_checkpoint,
     sample_ddim,
+    save_ddpm_run,
     tensor_to_pil_grid,
 )
 from daedalus.ddpm.schedule import (
@@ -46,14 +54,11 @@ from daedalus.ddpm.schedule import (
 )
 from daedalus.ddpm.trainer import resolve_device, train_ddpm, train_ddpm_step
 from daedalus.ddpm.unet import DdpmUNet, count_parameters
+from daedalus.ddpm.worker_io import resolve_worker_checkpoint_path, sample_checkpoint_mock
 from daedalus.ddpm.worker_routes import (
-    DdpmWorkerSampleRequest,
-    DdpmWorkerSampleResult,
     create_ddpm_worker_router,
     parse_ddpm_sample_request,
     parse_ddpm_sample_result,
-    resolve_worker_checkpoint_path,
-    sample_checkpoint_mock,
     serialize_ddpm_sample_request,
     serialize_ddpm_sample_result,
 )
@@ -62,6 +67,10 @@ __all__ = [
     "DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS",
     "DdimSampleResult",
     "DdpmError",
+    "DdpmExecutionTarget",
+    "DdpmRouteDecision",
+    "DdpmSampleOptions",
+    "DdpmSlotRunInput",
     "DdpmUNet",
     "DdpmWorkerSampleRequest",
     "DdpmWorkerSampleResult",
@@ -90,12 +99,14 @@ __all__ = [
     "parse_grid_spec",
     "q_sample",
     "render_denoising_strip",
+    "resolve_ddpm_execution_target",
     "resolve_device",
     "resolve_worker_checkpoint_path",
     "sample_checkpoint",
     "sample_checkpoint_mock",
     "sample_checkpoint_remote",
     "sample_ddim",
+    "save_ddpm_run",
     "save_scratch_checkpoint",
     "select_strip_step_indices",
     "serialize_ddpm_sample_request",

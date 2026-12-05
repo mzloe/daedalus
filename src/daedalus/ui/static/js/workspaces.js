@@ -124,6 +124,29 @@ export function renderWorkerStatusButton() {
   if (labelEl) labelEl.textContent = ws.label;
   if (dotEl) dotEl.className = `status-dot status-${ws.kind}`;
   if (btnEl) btnEl.title = ws.detail;
+
+  // Keep workspace header compute indicator buttons synchronized across Compare & Benchmark
+  ["compare-compute-btn", "benchmark-compute-btn"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const dot = el.querySelector(".status-dot");
+    const lbl = el.querySelector(".header-compute-label");
+    if (dot) dot.className = `status-dot status-${ws.kind}`;
+    if (lbl) {
+      if (ws.kind === "connected") {
+        lbl.textContent = `Remote GPU (${ws.active_workers || 1})`;
+      } else if (ws.kind === "mock") {
+        lbl.textContent = "Mock Mode";
+      } else if (ws.kind === "degraded") {
+        lbl.textContent = "Workers Offline";
+      } else if (ws.kind === "local_gpu") {
+        lbl.textContent = "Local GPU";
+      } else {
+        lbl.textContent = "Local CPU · Connect GPU";
+      }
+    }
+    el.title = ws.detail;
+  });
 }
 
 function _formatWorkerHealthSummary(worker) {

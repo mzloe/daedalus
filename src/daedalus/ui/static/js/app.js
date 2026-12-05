@@ -32,6 +32,17 @@ import {
   renderDdpmWorkspace,
 } from "./ddpm.js";
 import {
+  bindGenerateEvents,
+  configureGenerateCallbacks,
+  handleGenerateCheckpointsUpdated,
+  handleGenerateWorkerPoolUpdated,
+  renderGenerateStarterChips,
+  renderGenerateWorkspace,
+  resetGenerateToHero,
+  setGenerateModelPopoverOpen,
+  setGenerateSettingsOpen,
+} from "./generate.js";
+import {
   bindGalleryEvents,
   closeRunInspector,
   configureGalleryCallbacks,
@@ -55,6 +66,7 @@ import {
 } from "./workspaces.js";
 
 const VIEW_MAP = {
+  generate: { navId: "nav-generate", headerId: "header-generate-bar", viewId: "view-generate" },
   compare: { navId: "nav-compare", headerId: "header-compare-bar", viewId: "view-compare" },
   benchmark: { navId: "nav-benchmark", headerId: "header-benchmark-bar", viewId: "view-benchmark" },
   ddpm: { navId: "nav-ddpm", headerId: "header-ddpm-bar", viewId: "view-ddpm" },
@@ -67,6 +79,8 @@ function setActiveView(viewName, { preserveInspector = false } = {}) {
 
   closeSlotEditor();
   setSettingsPopoverOpen(false);
+  setGenerateModelPopoverOpen(false);
+  setGenerateSettingsOpen(false);
 
   Object.entries(VIEW_MAP).forEach(([name, ids]) => {
     const active = name === viewName;
@@ -83,6 +97,9 @@ function setActiveView(viewName, { preserveInspector = false } = {}) {
     viewEl?.classList.toggle("is-active", active);
   });
 
+  if (viewName === "generate") {
+    renderGenerateWorkspace();
+  }
   if (viewName === "gallery" && !preserveInspector) {
     closeRunInspector();
   }
@@ -162,12 +179,17 @@ function bindGlobalEvents() {
     }, 210);
   });
 
-  // + New Comparison CTA
-  document.getElementById("nav-new-comparison")?.addEventListener("click", () => {
-    setActiveView("compare");
-    resetCompareToHero();
-    document.getElementById("composer-prompt")?.focus();
+  // + New Generation CTA
+  document.getElementById("nav-new-generation")?.addEventListener("click", () => {
+    setActiveView("generate");
+    resetGenerateToHero();
+    document.getElementById("generate-prompt")?.focus();
   });
+
+  // Header Compute Mode buttons (Compare / Benchmark / DDPM) open Worker Pool directly
+  document.getElementById("compare-compute-btn")?.addEventListener("click", openWorkerModal);
+  document.getElementById("benchmark-compute-btn")?.addEventListener("click", openWorkerModal);
+  document.getElementById("header-ddpm-pill")?.addEventListener("click", openWorkerModal);
 
   // Sidebar workspace nav buttons
   Object.entries(VIEW_MAP).forEach(([viewName, ids]) => {
@@ -209,6 +231,27 @@ function bindGlobalEvents() {
     ) {
       setSettingsPopoverOpen(false);
     }
+
+    const genModelPop = document.getElementById("generate-model-popover");
+    if (
+      genModelPop &&
+      !genModelPop.hidden &&
+      !genModelPop.contains(evt.target) &&
+      !evt.target.closest?.("#generate-model-btn")
+    ) {
+      setGenerateModelPopoverOpen(false);
+    }
+
+    const genSettingsPop = document.getElementById("generate-settings-popover");
+    if (
+      genSettingsPop &&
+      !genSettingsPop.hidden &&
+      !genSettingsPop.contains(evt.target) &&
+      !evt.target.closest?.("#generate-settings-btn") &&
+      !evt.target.closest?.("#generate-params-summary")
+    ) {
+      setGenerateSettingsOpen(false);
+    }
   });
 
   // Keyboard shortcuts
@@ -229,18 +272,39 @@ function bindGlobalEvents() {
       closeWorkerModal();
       closeSlotEditor();
       setSettingsPopoverOpen(false);
+      setGenerateModelPopoverOpen(false);
+      setGenerateSettingsOpen(false);
     }
   });
 }
 
 async function init() {
   bindGlobalEvents();
+  bindGenerateEvents();
   bindCompareEvents();
   bindBenchmarkEvents();
   bindDdpmEvents();
   bindGalleryEvents();
   bindWorkerModalEvents();
   bindLightboxEvents();
+
+  configureGenerateCallbacks({
+    runSaved: async () => {
+      try {
+        await refreshGalleryRuns({ keepInspector: true });
+      } catch {
+        // Non-fatal
+      }
+      await refreshWorkerPool();
+    },
+    inspectRun: async (runId, origin) => {
+      setActiveView("gallery", { preserveInspector: true });
+      await openRunInspector(runId, origin);
+    },
+    openWorkerModal,
+    openCompare: () => setActiveView("compare"),
+    workerPoolChanged: refreshWorkerPool,
+  });
 
   configureBenchmarkCallbacks({
     benchmarkSaved: async () => {
@@ -268,6 +332,7 @@ async function init() {
     },
     openWorkerModal,
     workerPoolChanged: refreshWorkerPool,
+    checkpointsUpdated: handleGenerateCheckpointsUpdated,
   });
 
   configureGalleryCallbacks({
@@ -295,6 +360,7 @@ async function init() {
 
   configureWorkerPoolCallbacks({
     poolUpdated: () => {
+      handleGenerateWorkerPoolUpdated();
       handleCompareWorkerPoolUpdated();
       handleBenchmarkWorkerPoolUpdated();
       handleDdpmWorkerPoolUpdated();
@@ -314,10 +380,14 @@ async function init() {
     state.starterPrompts = boot.starter_prompts || [];
     state.slots = (boot.default_slots || []).map((s) => ({ ...s }));
     state.params = { ...state.params, ...(boot.default_parameters || {}) };
+    state.generate.baseModelId = state.registry.base_models?.[0]?.id || "sdxl-base-1.0";
+    state.generate.params = { ...state.generate.params, ...(boot.default_parameters || {}) };
     state.allRuns = boot.runs || [];
     state.filteredRuns = [...state.allRuns];
 
     renderWorkerStatusButton();
+    renderGenerateStarterChips();
+    renderGenerateWorkspace();
     renderSlotBar();
     renderStarterChips();
     syncComposerControls();
@@ -326,6 +396,7 @@ async function init() {
     renderGalleryGrid();
     await loadBenchmarkSuites();
     await loadDdpmCheckpoints();
+    handleGenerateCheckpointsUpdated();
   } catch (err) {
     showToast(`Failed to bootstrap Daedalus Studio: ${err.message}`);
   }

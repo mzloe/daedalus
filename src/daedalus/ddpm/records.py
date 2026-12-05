@@ -4,14 +4,40 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from PIL import Image
 
 from daedalus.registry import ChannelCount, NoiseScheduleKind
 
+DdpmExecutionTarget = Literal["auto", "cpu", "remote"]
+
+DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS = 100.0
+
 
 class DdpmError(ValueError):
     """Raised when DDPM configuration, checkpoint, dataset, or sampling fails validation."""
+
+
+@dataclass(frozen=True)
+class DdpmSampleOptions:
+    """Immutable DDIM sampling options shared across Local CPU and Remote Worker execution."""
+
+    ddim_steps: int = 50
+    seed: int = 42
+    grid_size: str = "2x2"
+    capture_strip: bool = True
+    strip_frames: int = 7
+    timeout_seconds: float = DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
+class DdpmRouteDecision:
+    """Pure compute-target routing decision for Scratch DDPM sampling."""
+
+    use_remote: bool
+    error_status: int | None = None
+    error_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -38,9 +64,47 @@ class ScratchCheckpointMeta:
     timesteps: int
     epoch: int
     dataset: str
-    loss: float
+    loss: float | None = None
     name: str = ""
     schema_version: int = 1
+
+
+@dataclass(frozen=True)
+class DdpmSlotRunInput:
+    """Normalized per-Slot visual output consumed by the shared DDPM Run persistence helper."""
+
+    checkpoint_id: str
+    label: str
+    meta: ScratchCheckpointMeta
+    grid_image: Image.Image
+    strip_image: Image.Image | None
+    elapsed_seconds: float
+    worker_label: str
+
+
+@dataclass(frozen=True)
+class DdpmWorkerSampleRequest:
+    """Validated discrete request for sampling one registered Scratch Checkpoint on a Worker."""
+
+    checkpoint_id: str
+    ddim_steps: int = 50
+    seed: int = 42
+    grid_size: str = "2x2"
+    capture_strip: bool = True
+
+
+@dataclass(frozen=True)
+class DdpmWorkerSampleResult:
+    """Immutable decoded output returned by a Worker `/v1/ddpm/sample` call."""
+
+    checkpoint_id: str
+    label: str
+    meta: ScratchCheckpointMeta
+    grid_image: Image.Image
+    strip_image: Image.Image | None
+    elapsed_seconds: float
+    worker_label: str
+    device: str
 
 
 @dataclass(frozen=True)

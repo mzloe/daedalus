@@ -1,19 +1,15 @@
-"""Authenticated Worker HTTP endpoint (`POST /v1/ddpm/sample`) for remote Scratch DDPM sampling.
+"""Authenticated Worker HTTP endpoint (`POST /v1/ddpm/sample`) and boundary codecs.
 
 Follows ADR-0001 and ADR-0003:
 - Discrete short-lived HTTP POST per Scratch Checkpoint (no SSE, safe under Cloudflare tunnels).
-- Downloads Hugging Face Hub `.pt` checkpoints on demand (cached by `huggingface_hub`) or reads
-  local/Google Drive paths on the Worker host, then samples on CUDA GPU when available (else CPU).
-- Deterministic `--mock` path allows full remote HTTP + failover testing without GPU or `.pt` files.
+- Strict boundary validation on both incoming requests and Worker responses.
+- Delegates checkpoint path resolution / HF Hub download IO and mock sampling to `worker_io.py`.
 """
 
 from __future__ import annotations
 
-import hashlib
-import importlib
-import time
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -21,13 +17,14 @@ import torch
 from fastapi import APIRouter, Body, HTTPException
 from PIL import Image
 
-from daedalus.ddpm.records import DdpmError, ScratchCheckpointMeta
-from daedalus.ddpm.sampler import (
-    parse_grid_spec,
-    render_denoising_strip,
-    sample_checkpoint,
-    tensor_to_pil_grid,
+from daedalus.ddpm.records import (
+    DdpmError,
+    DdpmWorkerSampleRequest,
+    DdpmWorkerSampleResult,
+    ScratchCheckpointMeta,
 )
+from daedalus.ddpm.sampler import parse_grid_spec, sample_checkpoint
+from daedalus.ddpm.worker_io import resolve_worker_checkpoint_path, sample_checkpoint_mock
 from daedalus.inference.worker import decode_image_base64_png, encode_image_base64_png
 from daedalus.registry import (
     ChannelCount,
@@ -37,30 +34,7 @@ from daedalus.registry import (
     find_scratch_checkpoint,
 )
 
-
-@dataclass(frozen=True)
-class DdpmWorkerSampleRequest:
-    """Validated discrete request for sampling one registered Scratch Checkpoint on a Worker."""
-
-    checkpoint_id: str
-    ddim_steps: int = 50
-    seed: int = 42
-    grid_size: str = "2x2"
-    capture_strip: bool = True
-
-
-@dataclass(frozen=True)
-class DdpmWorkerSampleResult:
-    """Immutable decoded output returned by a Worker `/v1/ddpm/sample` call."""
-
-    checkpoint_id: str
-    label: str
-    meta: ScratchCheckpointMeta
-    grid_image: Image.Image
-    strip_image: Image.Image | None
-    elapsed_seconds: float
-    worker_label: str
-    device: str
+_VALID_SCHEDULES: frozenset[str] = frozenset({"linear", "cosine"})
 
 
 def serialize_ddpm_sample_request(request: DdpmWorkerSampleRequest) -> dict[str, object]:
@@ -142,10 +116,17 @@ def serialize_ddpm_sample_result(result: DdpmWorkerSampleResult) -> dict[str, ob
             "timesteps": int(result.meta.timesteps),
             "epoch": int(result.meta.epoch),
             "dataset": result.meta.dataset,
-            "loss": round(float(result.meta.loss), 6),
+            "loss": None if result.meta.loss is None else round(float(result.meta.loss), 6),
             "name": result.meta.name,
         },
     }
+
+
+def _require_strict_int(raw_meta: Mapping[str, Any], key: str) -> int:
+    val = raw_meta.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise DdpmError(f"Worker DDPM metadata '{key}' must be an integer, got {val!r}.")
+    return val
 
 
 def parse_ddpm_sample_result(
@@ -153,7 +134,7 @@ def parse_ddpm_sample_result(
     *,
     fallback_worker_label: str,
 ) -> DdpmWorkerSampleResult:
-    """Decode and validate a Worker `/v1/ddpm/sample` JSON response into immutable domain types."""
+    """Decode and strictly validate a Worker `/v1/ddpm/sample` JSON response."""
     if not isinstance(payload, Mapping):
         raise DdpmError("Worker DDPM response must be a JSON object.")
 
@@ -162,7 +143,7 @@ def parse_ddpm_sample_result(
         raise DdpmError("Worker DDPM response missing checkpoint_id.")
 
     label = payload.get("label")
-    label_str = label.strip() if isinstance(label, str) and label.strip() else ckpt_id
+    label_str = label.strip() if isinstance(label, str) and label.strip() else ckpt_id.strip()
 
     grid_b64 = payload.get("grid_png_b64")
     if not isinstance(grid_b64, str) or not grid_b64.strip():
@@ -171,35 +152,82 @@ def parse_ddpm_sample_result(
 
     strip_b64 = payload.get("strip_png_b64")
     strip_image: Image.Image | None = None
-    if isinstance(strip_b64, str) and strip_b64.strip():
-        strip_image = decode_image_base64_png(strip_b64)
+    if strip_b64 is not None:
+        if not isinstance(strip_b64, str):
+            raise DdpmError("Worker DDPM response 'strip_png_b64' must be a string or null.")
+        if strip_b64.strip():
+            strip_image = decode_image_base64_png(strip_b64)
 
     raw_meta = payload.get("metadata")
     if not isinstance(raw_meta, Mapping):
         raise DdpmError("Worker DDPM response missing metadata object.")
 
-    in_ch_raw = int(raw_meta.get("in_channels", 3))
-    in_channels: ChannelCount = 1 if in_ch_raw == 1 else 3
-    schedule_raw = str(raw_meta.get("noise_schedule", "cosine"))
-    noise_schedule: NoiseScheduleKind = (
-        cast(NoiseScheduleKind, schedule_raw)
-        if schedule_raw in {"linear", "cosine"}
-        else "cosine"
-    )
+    in_ch_raw = _require_strict_int(raw_meta, "in_channels")
+    if in_ch_raw not in (1, 3):
+        raise DdpmError(f"Worker DDPM metadata 'in_channels' must be 1 or 3, got {in_ch_raw}.")
+    image_size = _require_strict_int(raw_meta, "image_size")
+    if image_size < 8:
+        raise DdpmError(f"Worker DDPM metadata 'image_size' must be >= 8, got {image_size}.")
+    base_channels = _require_strict_int(raw_meta, "base_channels")
+    if base_channels < 4:
+        raise DdpmError(
+            f"Worker DDPM metadata 'base_channels' must be >= 4, got {base_channels}."
+        )
+    timesteps = _require_strict_int(raw_meta, "timesteps")
+    if timesteps < 2:
+        raise DdpmError(f"Worker DDPM metadata 'timesteps' must be >= 2, got {timesteps}.")
+    epoch = _require_strict_int(raw_meta, "epoch")
+    if epoch < 0:
+        raise DdpmError(f"Worker DDPM metadata 'epoch' must be >= 0, got {epoch}.")
+
+    schedule_raw = raw_meta.get("noise_schedule")
+    if not isinstance(schedule_raw, str) or schedule_raw not in _VALID_SCHEDULES:
+        raise DdpmError(
+            f"Worker DDPM metadata 'noise_schedule' must be 'linear' or 'cosine', "
+            f"got {schedule_raw!r}."
+        )
+
+    dataset_raw = raw_meta.get("dataset")
+    if not isinstance(dataset_raw, str) or not dataset_raw.strip():
+        raise DdpmError("Worker DDPM metadata 'dataset' must be a non-empty string.")
+
+    loss_raw = raw_meta.get("loss")
+    loss_val: float | None = None
+    if loss_raw is not None:
+        if (
+            isinstance(loss_raw, bool)
+            or not isinstance(loss_raw, (int, float))
+            or not math.isfinite(float(loss_raw))
+        ):
+            raise DdpmError(
+                f"Worker DDPM metadata 'loss' must be a finite number or null, got {loss_raw!r}."
+            )
+        loss_val = float(loss_raw)
+
+    name_raw = raw_meta.get("name", label_str)
+    name_str = name_raw.strip() if isinstance(name_raw, str) and name_raw.strip() else label_str
+
     meta = ScratchCheckpointMeta(
-        in_channels=in_channels,
-        image_size=max(8, int(raw_meta.get("image_size", 32))),
-        base_channels=max(4, int(raw_meta.get("base_channels", 64))),
-        noise_schedule=noise_schedule,
-        timesteps=max(2, int(raw_meta.get("timesteps", 1000))),
-        epoch=max(0, int(raw_meta.get("epoch", 0))),
-        dataset=str(raw_meta.get("dataset", "pixel_sprites")),
-        loss=float(raw_meta.get("loss", 0.0)),
-        name=str(raw_meta.get("name", label_str)),
+        in_channels=cast(ChannelCount, in_ch_raw),
+        image_size=image_size,
+        base_channels=base_channels,
+        noise_schedule=cast(NoiseScheduleKind, schedule_raw),
+        timesteps=timesteps,
+        epoch=epoch,
+        dataset=dataset_raw.strip(),
+        loss=loss_val,
+        name=name_str,
     )
 
     elapsed_raw = payload.get("elapsed_seconds", 0.0)
-    elapsed = float(elapsed_raw) if isinstance(elapsed_raw, (int, float)) else 0.0
+    if (
+        isinstance(elapsed_raw, bool)
+        or not isinstance(elapsed_raw, (int, float))
+        or not math.isfinite(float(elapsed_raw))
+    ):
+        raise DdpmError(f"Worker DDPM response 'elapsed_seconds' invalid: {elapsed_raw!r}.")
+    elapsed = float(elapsed_raw)
+
     worker_label_raw = payload.get("worker_label")
     worker_label = (
         worker_label_raw.strip()
@@ -218,137 +246,6 @@ def parse_ddpm_sample_result(
         elapsed_seconds=round(max(0.0, elapsed), 3),
         worker_label=worker_label,
         device=device,
-    )
-
-
-def resolve_worker_checkpoint_path(
-    entry: ScratchCheckpoint,
-    *,
-    base_dir: Path | None = None,
-) -> Path:
-    """Resolve a registered ScratchCheckpoint to a readable `.pt` path on the Worker host."""
-    src = entry.source
-    if src.kind in {"local", "gdrive"}:
-        candidate = Path(src.location)
-        if candidate.is_file():
-            return candidate.resolve()
-        if not candidate.is_absolute() and base_dir is not None:
-            anchored = base_dir / candidate
-            if anchored.is_file():
-                return anchored.resolve()
-        raise DdpmError(
-            f"Scratch Checkpoint '{entry.id}' not found on Worker disk at '{src.location}'."
-        )
-
-    if src.kind == "huggingface":
-        if not src.weight_name:
-            raise DdpmError(
-                f"Hugging Face Scratch Checkpoint '{entry.id}' is missing required 'weight_name'."
-            )
-        # Prefer local cached copy under checkpoints/<weight_name> if present on host
-        if base_dir is not None:
-            local_match = base_dir / "checkpoints" / src.weight_name
-            if local_match.is_file():
-                return local_match.resolve()
-        try:
-            hf_hub = importlib.import_module("huggingface_hub")
-        except ImportError as exc:
-            raise DdpmError(
-                f"Cannot download Hugging Face Scratch Checkpoint '{entry.id}': "
-                "install 'huggingface_hub' (included in `pip install -e '.[gpu]'`)."
-            ) from exc
-        try:
-            downloaded = hf_hub.hf_hub_download(
-                repo_id=src.location,
-                filename=src.weight_name,
-                revision=src.revision,
-                subfolder=src.subfolder,
-            )
-        except Exception as exc:
-            raise DdpmError(
-                f"Failed to download Scratch Checkpoint '{entry.id}' "
-                f"from Hugging Face '{src.location}/{src.weight_name}': {exc}"
-            ) from exc
-        return Path(downloaded).resolve()
-
-    raise DdpmError(f"Unsupported Scratch Checkpoint source kind '{src.kind}'.")
-
-
-def sample_checkpoint_mock(
-    entry: ScratchCheckpoint,
-    *,
-    ddim_steps: int,
-    seed: int,
-    grid_size: str,
-    capture_strip: bool,
-    worker_label: str,
-) -> DdpmWorkerSampleResult:
-    """Produce deterministic mock DDPM grid and strip PNGs for `--mock` Workers and tests."""
-    t0 = time.perf_counter()
-    rows, cols = parse_grid_spec(grid_size)
-    num_samples = rows * cols
-    digest = hashlib.sha256(f"{entry.id}:{seed}:{ddim_steps}".encode()).digest()
-    seed_int = int.from_bytes(digest[:4], "big")
-    gen = torch.Generator().manual_seed(seed_int)
-
-    # Generate structured deterministic pixel pattern that varies cleanly by epoch & seed
-    size = entry.image_size
-    ch = entry.in_channels
-    samples = torch.full((num_samples, ch, size, size), -0.85, dtype=torch.float32)
-    ys = torch.linspace(-1.0, 1.0, size).view(size, 1).expand(size, size)
-    xs = torch.linspace(-1.0, 1.0, size).view(1, size).expand(size, size)
-    sharpness = min(1.0, 0.25 + (entry.epoch / 50.0) * 0.75)
-
-    for idx in range(num_samples):
-        cx = float(torch.empty(()).uniform_(-0.25, 0.25, generator=gen))
-        cy = float(torch.empty(()).uniform_(-0.25, 0.25, generator=gen))
-        radius = float(torch.empty(()).uniform_(0.32, 0.58, generator=gen))
-        mask = ((xs - cx) ** 2 + (ys - cy) ** 2) <= (radius**2)
-        if ch == 1:
-            samples[idx, 0][mask] = 0.75
-        else:
-            r = 0.3 + 0.6 * ((seed_int + idx * 37) % 10) / 10.0
-            g = 0.3 + 0.6 * ((seed_int + idx * 71 + entry.epoch) % 10) / 10.0
-            b = 0.3 + 0.6 * ((seed_int + idx * 113) % 10) / 10.0
-            samples[idx, 0][mask] = r * 2.0 - 1.0
-            samples[idx, 1][mask] = g * 2.0 - 1.0
-            samples[idx, 2][mask] = b * 2.0 - 1.0
-        noise = torch.randn((ch, size, size), generator=gen) * (1.0 - sharpness) * 0.45
-        samples[idx] = (samples[idx] + noise).clamp(-1.0, 1.0)
-
-    tile_size = 128 if max(rows, cols) <= 2 else 80
-    grid_img = tensor_to_pil_grid(samples, rows=rows, cols=cols, tile_size=tile_size)
-
-    strip_img: Image.Image | None = None
-    if capture_strip:
-        frames: list[tuple[int, torch.Tensor]] = []
-        base_noise = torch.randn_like(samples)
-        for frac, t_val in ((0.0, 999), (0.25, 749), (0.5, 499), (0.75, 249), (1.0, 0)):
-            blended = (1.0 - frac) * base_noise + frac * samples
-            frames.append((t_val, blended.clamp(-1.0, 1.0)))
-        strip_img = render_denoising_strip(frames, panel_size=128, sample_index=0)
-
-    meta = ScratchCheckpointMeta(
-        in_channels=entry.in_channels,
-        image_size=entry.image_size,
-        base_channels=64,
-        noise_schedule=entry.noise_schedule,
-        timesteps=entry.timesteps,
-        epoch=entry.epoch,
-        dataset=entry.dataset,
-        loss=round(max(0.015, 0.25 / max(1, entry.epoch)), 5),
-        name=entry.name,
-    )
-    elapsed = time.perf_counter() - t0
-    return DdpmWorkerSampleResult(
-        checkpoint_id=entry.id,
-        label=entry.name,
-        meta=meta,
-        grid_image=grid_img,
-        strip_image=strip_img,
-        elapsed_seconds=round(elapsed, 3),
-        worker_label=worker_label,
-        device="mock",
     )
 
 

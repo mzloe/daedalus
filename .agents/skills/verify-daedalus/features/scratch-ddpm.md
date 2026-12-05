@@ -1,10 +1,10 @@
 # Scratch DDPM Workspace
 
-Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints** via CLI (`daedalus ddpm train`), sampling on CPU (`daedalus ddpm sample`), and comparing 2 to 4 **Scratch Checkpoints** side-by-side live on local CPU inside Daedalus Studio with persisted **Runs** and wide denoising progression strips.
+Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints** via CLI (`daedalus ddpm train`), sampling on CPU (`daedalus ddpm sample`), and comparing 1 to 4 **Scratch Checkpoints** side-by-side live on **Local CPU** or **Remote GPU Worker** (`#ddpm-compute-target`) inside Daedalus Studio with persisted **Runs**, wide denoising progression strips, and zero broken placeholder cards (unavailable local-only checkpoints are tucked under collapsed `#ddpm-unavailable-details`).
 
 ## Source entry points
 
-- Core math, U-Net, trainer, checkpoint I/O, CPU DDIM sampler, and Remote Worker DDPM transport: `src/daedalus/ddpm/` (`schedule.py`, `unet.py`, `datasets.py`, `checkpoint.py`, `trainer.py`, `sampler.py`, `worker_routes.py`, `remote.py`)
+- Core math, U-Net, trainer, checkpoint I/O, pure routing policy, CPU DDIM sampler, Worker IO/mock sampler, and Remote Worker DDPM transport: `src/daedalus/ddpm/` (`schedule.py`, `unet.py`, `datasets.py`, `checkpoint.py`, `routing.py`, `trainer.py`, `sampler.py`, `worker_io.py`, `worker_routes.py`, `remote.py`)
 - CLI subcommands: `src/daedalus/cli/main.py` (`daedalus ddpm train`, `daedalus ddpm sample`)
 - FastAPI router: `src/daedalus/ui/routers/ddpm.py` (`GET /api/ddpm/checkpoints`, `POST /api/ddpm/compare`) mounted at `/api/ddpm` in `src/daedalus/ui/app.py`
 - Studio SPA workspace: `src/daedalus/ui/static/js/ddpm.js`, `#header-ddpm-bar`, `#view-ddpm`, `#ddpm-workspace` in `src/daedalus/ui/static/index.html`
@@ -13,7 +13,7 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 ## Stable selectors
 
 - Header checkpoint bar & actions: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `.ddpm-ckpt-pill`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`
-- Canvas overview & live results: `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-run-header`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-inspect-run-btn`
+- Canvas overview & live results: `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-unavailable-details`, `#ddpm-run-header`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-inspect-run-btn`
 - Bottom-docked Odysseus-style control bar: `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-steps-value`, `#ddpm-compute-target`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-selected-count`, `#ddpm-run-status`, `#ddpm-reset-btn`, `#ddpm-run-btn`
 
 ## Verification recipe
@@ -39,13 +39,14 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
      --state-dir "$VERIFY_DIR"
    ```
    Confirms:
-   - `#ddpm-checkpoint-bar` shows discovered local `.pt` checkpoints as ready and selectable alongside Registry entries.
-   - Driving `#ddpm-seed`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, and clicking `#ddpm-run-btn` executes real CPU DDIM sampling (`POST /api/ddpm/compare`).
+   - `#ddpm-checkpoint-bar` shows discovered local `.pt` checkpoints and remotely hosted Hugging Face entries without broken `Not on Disk` placeholder cards (untrained local-only checkpoints like `ddpm-fashion-e30` are tucked inside collapsed `#ddpm-unavailable-details`).
+   - Driving `#ddpm-seed`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, and clicking `#ddpm-run-btn` executes real Local CPU DDIM sampling (`POST /api/ddpm/compare` with `execution_target="cpu"`).
+   - Attaching a live local `daedalus worker --mock` via `#worker-modal`, switching `#ddpm-compute-target` to `Remote Worker`, and sampling Hugging Face–registered checkpoints executes live Remote Worker DDPM sampling (`POST /v1/ddpm/sample`) and saves a Run with `execution_mode="remote"`.
    - `#ddpm-results-grid` displays side-by-side PNG grids (`naturalWidth > 0`) and `#ddpm-strips` displays wide unclipped denoising progression strips (`width > height * 2`), clickable for Lightbox zoom.
-   - Sidebar Recent Runs and Runs Gallery (`#view-gallery`) automatically include the newly saved `kind="ddpm"` Run.
+   - Sidebar Recent Runs and Runs Gallery (`#view-gallery`) automatically include the newly saved `kind="ddpm"` Runs.
    - `manifest.json`, `slots/slot_00.png`, `slots/slot_01.png`, and `strips/slot_00_strip.png` exist on disk under `$VERIFY_DIR/runs/<run_id>/`.
    - Zero browser `console.error` and zero uncaught `pageerror` events.
-4. Visually inspect all captured screenshots (`ddpm_01_*.png` through `ddpm_04_*.png`) and run `cleanup` to stop only the launched PID.
+4. Visually inspect all captured screenshots (`ddpm_01_*.png` through `ddpm_06_*.png`) and run `cleanup` to stop only the launched PID.
 
 ## Gotchas
 
