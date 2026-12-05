@@ -1,0 +1,35 @@
+# Daedalus verification map
+
+This directory is the maintained source for verifying the user-facing behavior of Daedalus. Read this index before driving the app, then follow the matching feature recipe.
+
+## Baseline preconditions
+
+- Launch Daedalus Studio on an ephemeral `127.0.0.1` port with a disposable `--state-dir` outside the repository (for example `/tmp/daedalus-verify-<run_id>`).
+- Pass `--seed` to populate isolated local `runs/` and `runs/showcase/` directories with representative Comparison, Benchmark, and Scratch DDPM Runs.
+- Run `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` and require `healthy: true`, `api_status: "ok"`, `app_title: "Daedalus Studio"`, and `/usr/bin/chromium` present.
+- Never drive an instance that was not started by the current verification run.
+
+## Driving conventions
+
+- Prefer stable HTML `id` selectors (`#sidebar`, `#nav-gallery`, `#composer-prompt`, `#run-inspector`, `#lightbox-modal`, etc.) over coordinates or fragile DOM indices.
+- Assert zero browser `console.error` messages and zero uncaught `pageerror` exceptions on every browser journey.
+- Verify on-disk side effects (`manifest.json`, PNG assets, `benchmark/scores.csv`) alongside UI state.
+- Visually inspect every captured PNG screenshot for layout, contrast, clipping, image framing, and hierarchy issues.
+- Stop only the PID started by this run during cleanup. Never remove proof artifacts in `$VERIFY_DIR/proof/`.
+
+## Proof and skip reporting
+
+- Capture both the user action and the resulting state, not only a final static screen.
+- UI proof includes PNG screenshots and `$VERIFY_DIR/proof/report.json`.
+- CLI proof includes the exact command, stdout, stderr, and exit code.
+- Report any unreachable or not-yet-implemented path honestly in `Gotchas` with its blocking ticket; never weaken a journey to fake a pass.
+
+## Features
+
+- [Studio Shell & Worker Pool](./studio-shell.md) covers the full-bleed FastAPI dark obsidian/charcoal layout, collapsible left sidebar with Recent Runs history, pinned Worker Pool status modal, and workspace switching.
+- [Worker Pool & Remote GPU Worker](./worker-pool.md) covers `daedalus worker` bearer-token HTTP endpoints, `/api/workers` CRUD & health probing, interactive `#worker-modal`, live multi-Worker Comparison dispatch, real disconnect failover, and `notebooks/colab_worker_tunnel.ipynb`.
+- [Compare](./compare.md) covers active Slot pills & 2-adapter blend editing, live streaming N-way Comparison execution (`/api/compare/run`), optional denoising progression strips, Odysseus-style Blind Mode voting & Reveal persistence (`/api/compare/{run_id}/blind`), Local CPU notice handling, and reloaded Runs.
+- [Quantitative CLIP Benchmark](./benchmark.md) covers `daedalus benchmark`, Worker `POST /v1/score`, streaming `/api/benchmark/run`, offline Plotly Alignment-vs-Style charts, ranked `mean ± std` tables, CSV/JSON exports, and Run persistence.
+- [Scratch DDPM](./scratch-ddpm.md) covers Stage 1 `daedalus ddpm train` / `daedalus ddpm sample`, `/api/ddpm` checkpoint discovery and live CPU DDIM comparison, wide denoising progression strips, Lightbox zoom, and automatic Run persistence into Runs Gallery.
+- [Runs Gallery](./runs-gallery.md) covers offline visual grid browsing across local and showcase Runs, origin/kind/search filtering, Run Inspector (Slot images, Lightbox zoom, wide denoising strips, CLIP Benchmark tables, collapsed Manifest JSON), Reload into Compare, and live disk refresh.
+- [CLI Config Validation](./cli-validate.md) covers `daedalus validate` on valid and invalid YAML registries and configs.

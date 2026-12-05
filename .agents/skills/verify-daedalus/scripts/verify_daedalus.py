@@ -1,0 +1,2144 @@
+#!/usr/bin/env python3
+"""Executable verification harness for Daedalus Studio UI and Run persistence.
+
+Supports isolated ephemeral-port launch, read-only doctor checks, Playwright/Chromium
+driving against system /usr/bin/chromium, disk side-effect verification, and PID-scoped
+cleanup that always preserves proof artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw
+
+from daedalus.runs import (
+    DEFAULT_BENCHMARK_CSV_RELPATH,
+    RunAdapterRef,
+    RunBenchmarkRow,
+    RunBenchmarkSlotSummary,
+    RunBenchmarkSummary,
+    RunBlindState,
+    RunManifest,
+    RunParameters,
+    RunSlotConfig,
+    RunSlotOutput,
+    list_runs,
+    load_run,
+    resolve_run_asset,
+    save_run,
+)
+
+CHROMIUM_PATH = "/usr/bin/chromium"
+
+
+def _pick_ephemeral_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _make_sample_image(
+    size: tuple[int, int],
+    *,
+    top_rgb: tuple[int, int, int],
+    bottom_rgb: tuple[int, int, int],
+    accent_rgb: tuple[int, int, int],
+    label: str,
+) -> Image.Image:
+    w, h = size
+    img = Image.new("RGB", (w, h))
+    px = img.load()
+    assert px is not None
+    for y in range(h):
+        t = y / max(h - 1, 1)
+        r = int(top_rgb[0] * (1 - t) + bottom_rgb[0] * t)
+        g = int(top_rgb[1] * (1 - t) + bottom_rgb[1] * t)
+        b = int(top_rgb[2] * (1 - t) + bottom_rgb[2] * t)
+        for x in range(w):
+            px[x, y] = (r, g, b)
+    draw = ImageDraw.Draw(img)
+    pad = max(w // 8, 8)
+    draw.rounded_rectangle(
+        [pad, pad, w - pad, h - pad],
+        radius=max(w // 12, 6),
+        outline=accent_rgb,
+        width=max(w // 48, 2),
+    )
+    draw.ellipse(
+        [w // 3, h // 3, (2 * w) // 3, (2 * h) // 3],
+        fill=accent_rgb,
+    )
+    draw.text((pad + 8, pad + 8), label, fill=(248, 250, 252))
+    return img
+
+
+def _make_strip_image(
+    panel_size: int,
+    colors: list[tuple[int, int, int]],
+) -> Image.Image:
+    strip = Image.new("RGB", (panel_size * len(colors), panel_size))
+    draw = ImageDraw.Draw(strip)
+    for idx, rgb in enumerate(colors):
+        x0 = idx * panel_size
+        x1 = x0 + panel_size - 1
+        draw.rectangle([x0, 0, x1, panel_size - 1], fill=rgb, outline=(30, 41, 59), width=2)
+        draw.text((x0 + 8, 8), f"t={1000 - idx * 250}", fill=(248, 250, 252))
+    return strip
+
+
+def seed_sample_runs(runs_dir: Path, showcase_dir: Path) -> list[str]:
+    """Seed realistic local and showcase Runs with PNGs, denoising strips, and Benchmark tables."""
+    created_ids: list[str] = []
+
+    # 1. Showcase Comparison Run with denoising strip and revealed Blind Mode
+    showcase_manifest = RunManifest(
+        run_id="20261203_140000_comparison_flame-fox",
+        kind="comparison",
+        title="Flame Fox: Base vs Pokemon Adapter",
+        created_at="2026-12-03T14:00:00Z",
+        parameters=RunParameters(
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            negative_prompt="blurry, watermark, low contrast, deformed",
+            seed=2026,
+            steps=25,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=True,
+            execution_mode="mock",
+            extra=(("preset", "fast-preview"),),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=0,
+                    label="SDXL Base",
+                    base_model_id="sdxl-base-1.0",
+                ),
+                image_relpath="slots/slot_00.png",
+                strip_relpath="strips/slot_00_strip.png",
+                elapsed_seconds=12.4,
+                worker_label="colab-t4-01",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="Pokemon Style (0.8)",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef(adapter_id="pokemon-sdxl-lora", strength=0.8),),
+                ),
+                image_relpath="slots/slot_01.png",
+                strip_relpath="strips/slot_01_strip.png",
+                elapsed_seconds=14.1,
+                worker_label="colab-t4-01",
+            ),
+        ),
+        blind_state=RunBlindState(
+            enabled=True,
+            display_order=(1, 0),
+            anonymous_labels=("Model A", "Model B"),
+            winner_anonymous_label="Model A",
+            winner_slot_index=1,
+            revealed=True,
+        ),
+        notes="Curated showcase comparison demonstrating Blind Mode reveal and denoising strips.",
+    )
+    save_run(
+        showcase_manifest,
+        runs_dir=showcase_dir,
+        origin="showcase",
+        slot_images={
+            0: _make_sample_image(
+                (256, 256),
+                top_rgb=(18, 34, 66),
+                bottom_rgb=(54, 88, 138),
+                accent_rgb=(125, 211, 252),
+                label="SDXL Base",
+            ),
+            1: _make_sample_image(
+                (256, 256),
+                top_rgb=(76, 29, 95),
+                bottom_rgb=(194, 65, 12),
+                accent_rgb=(251, 191, 36),
+                label="Pokemon 0.8",
+            ),
+        },
+        slot_strips={
+            0: _make_strip_image(
+                96, [(71, 85, 105), (51, 65, 85), (30, 58, 138), (14, 116, 144)]
+            ),
+            1: _make_strip_image(
+                96, [(71, 85, 105), (107, 33, 168), (154, 52, 18), (217, 119, 6)]
+            ),
+        },
+    )
+    created_ids.append(showcase_manifest.run_id)
+
+    # 2. Local Benchmark Run with CLIP scores + CSV/JSON tables
+    bench_rows = (
+        RunBenchmarkRow(
+            prompt_id="flame-fox",
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            slot_label="SDXL Base",
+            clip_text_score=0.3182,
+            clip_style_score=0.1420,
+            image_relpath="slots/slot_00.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="flame-fox",
+            prompt="a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+            slot_label="LoL Splash (0.8)",
+            clip_text_score=0.3045,
+            clip_style_score=0.4285,
+            image_relpath="slots/slot_01.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="storm-knight",
+            prompt="an armored storm knight wielding a glowing spear in driving rain",
+            slot_label="SDXL Base",
+            clip_text_score=0.3240,
+            clip_style_score=0.1510,
+            image_relpath="slots/slot_00.png",
+        ),
+        RunBenchmarkRow(
+            prompt_id="storm-knight",
+            prompt="an armored storm knight wielding a glowing spear in driving rain",
+            slot_label="LoL Splash (0.8)",
+            clip_text_score=0.3118,
+            clip_style_score=0.4410,
+            image_relpath="slots/slot_01.png",
+        ),
+    )
+    bench_summaries = (
+        RunBenchmarkSlotSummary(
+            slot_label="SDXL Base",
+            mean_clip_text=0.3211,
+            std_clip_text=0.0029,
+            sample_count=2,
+            mean_clip_style=0.1465,
+            std_clip_style=0.0045,
+        ),
+        RunBenchmarkSlotSummary(
+            slot_label="LoL Splash (0.8)",
+            mean_clip_text=0.3082,
+            std_clip_text=0.0036,
+            sample_count=2,
+            mean_clip_style=0.4348,
+            std_clip_style=0.0063,
+        ),
+    )
+    bench_manifest = RunManifest(
+        run_id="20261204_160000_benchmark_style-tradeoff",
+        kind="benchmark",
+        title="Style Tradeoff CLIP Benchmark",
+        created_at="2026-12-04T16:00:00Z",
+        parameters=RunParameters(
+            prompt="Suite: style-tradeoff-suite-v1 (2 prompts x 2 slots)",
+            negative_prompt="blurry, watermark",
+            seed=2026,
+            steps=25,
+            guidance_scale=7.5,
+            resolution=1024,
+            capture_strip=False,
+            execution_mode="mock",
+            extra=(("suite", "style-tradeoff-suite-v1"),),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(slot_index=0, label="SDXL Base", base_model_id="sdxl-base-1.0"),
+                image_relpath="slots/slot_00.png",
+                elapsed_seconds=9.8,
+                worker_label="mock",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="LoL Splash (0.8)",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef(adapter_id="lol-splash-sdxl-lora", strength=0.8),),
+                ),
+                image_relpath="slots/slot_01.png",
+                elapsed_seconds=10.2,
+                worker_label="mock",
+            ),
+        ),
+        benchmark=RunBenchmarkSummary(
+            suite_name="style-tradeoff-suite-v1",
+            rows=bench_rows,
+            slot_summaries=bench_summaries,
+        ),
+        notes="Seeded quantitative CLIP benchmark run.",
+    )
+    save_run(
+        bench_manifest,
+        runs_dir=runs_dir,
+        origin="local",
+        slot_images={
+            0: _make_sample_image(
+                (256, 256),
+                top_rgb=(15, 23, 42),
+                bottom_rgb=(51, 65, 85),
+                accent_rgb=(148, 163, 184),
+                label="Bench Base",
+            ),
+            1: _make_sample_image(
+                (256, 256),
+                top_rgb=(17, 24, 39),
+                bottom_rgb=(49, 46, 129),
+                accent_rgb=(56, 189, 248),
+                label="LoL Splash",
+            ),
+        },
+    )
+    created_ids.append(bench_manifest.run_id)
+
+    # 3. Local Scratch DDPM Run (newest timestamp so it appears first initially)
+    ddpm_manifest = RunManifest(
+        run_id="20261204_193000_ddpm_sprites-sweep",
+        kind="ddpm",
+        title="Scratch DDPM Epoch 15 vs Epoch 50",
+        created_at="2026-12-04T19:30:00Z",
+        parameters=RunParameters(
+            prompt="Unconditional 32x32 Pixel Sprites (Cosine DDIM 50 steps)",
+            negative_prompt="",
+            seed=42,
+            steps=50,
+            guidance_scale=1.0,
+            resolution=32,
+            capture_strip=True,
+            execution_mode="local",
+            extra=(("noise_schedule", "cosine"), ("dataset", "pixel_sprites")),
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=0,
+                    label="Epoch 15 (Cosine)",
+                    scratch_checkpoint_id="ddpm-fashion-e15",
+                ),
+                image_relpath="slots/slot_00.png",
+                strip_relpath="strips/slot_00_strip.png",
+                elapsed_seconds=1.2,
+                worker_label="local-cpu",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="Epoch 50 (Cosine)",
+                    scratch_checkpoint_id="ddpm-sprites-e50",
+                ),
+                image_relpath="slots/slot_01.png",
+                strip_relpath="strips/slot_01_strip.png",
+                elapsed_seconds=1.3,
+                worker_label="local-cpu",
+            ),
+        ),
+        notes="Seeded local CPU DDIM checkpoint comparison.",
+    )
+    save_run(
+        ddpm_manifest,
+        runs_dir=runs_dir,
+        origin="local",
+        slot_images={
+            0: _make_sample_image(
+                (128, 128),
+                top_rgb=(30, 41, 59),
+                bottom_rgb=(71, 85, 105),
+                accent_rgb=(165, 180, 252),
+                label="Epoch 15",
+            ),
+            1: _make_sample_image(
+                (128, 128),
+                top_rgb=(6, 78, 59),
+                bottom_rgb=(16, 185, 129),
+                accent_rgb=(110, 231, 183),
+                label="Epoch 50",
+            ),
+        },
+        slot_strips={
+            0: _make_strip_image(64, [(51, 65, 85), (71, 85, 105), (99, 102, 241)]),
+            1: _make_strip_image(64, [(51, 65, 85), (15, 118, 110), (16, 185, 129)]),
+        },
+    )
+    created_ids.append(ddpm_manifest.run_id)
+    return created_ids
+
+
+def _wait_for_ready(
+    url: str,
+    *,
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "unknown"
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(
+                f"Daedalus Studio exited early with code {exit_code}.\nLog output:\n{tail}"
+            )
+        try:
+            with urllib.request.urlopen(f"{url}/api/health", timeout=2.0) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    with urllib.request.urlopen(url, timeout=2.0) as root_resp:
+                        if root_resp.status == 200 and payload.get("status") == "ok":
+                            return dict(payload)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+        time.sleep(0.25)
+    raise RuntimeError(
+        f"Daedalus Studio did not become ready at {url} within {timeout_s}s: {last_err}"
+    )
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    runs_dir = state_dir / "runs"
+    showcase_dir = runs_dir / "showcase"
+    proof_dir = state_dir / "proof"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    showcase_dir.mkdir(parents=True, exist_ok=True)
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    seeded_ids: list[str] = []
+    if args.seed:
+        seeded_ids = seed_sample_runs(runs_dir, showcase_dir)
+
+    port = args.port if args.port > 0 else _pick_ephemeral_port(args.host)
+    url = f"http://{args.host}:{port}"
+    log_path = state_dir / "server.log"
+
+    daedalus_bin = Path(sys.executable).parent / "daedalus"
+    base_cmd = (
+        [str(daedalus_bin)]
+        if daedalus_bin.is_file()
+        else [sys.executable, "-m", "daedalus.cli"]
+    )
+    cmd = [
+        *base_cmd,
+        "ui",
+        "--mode",
+        args.mode,
+        "--host",
+        args.host,
+        "--port",
+        str(port),
+        "--registry",
+        str(Path(args.registry).resolve()),
+        "--runs-dir",
+        str(runs_dir),
+        "--showcase-dir",
+        str(showcase_dir),
+    ]
+    ckpt_dirs = [str(Path(p).resolve()) for p in (args.checkpoints_dir or [])]
+    for ckpt_dir in ckpt_dirs:
+        cmd.extend(["--checkpoints-dir", ckpt_dir])
+
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+    state_file = state_dir / "server.json"
+    state_payload: dict[str, Any] = {
+        "pid": proc.pid,
+        "host": args.host,
+        "port": port,
+        "url": url,
+        "mode": args.mode,
+        "registry_path": str(Path(args.registry).resolve()),
+        "runs_dir": str(runs_dir),
+        "showcase_dir": str(showcase_dir),
+        "checkpoints_dirs": ckpt_dirs,
+        "proof_dir": str(proof_dir),
+        "log_path": str(log_path),
+        "seeded_run_ids": seeded_ids,
+    }
+    state_file.write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        health_data = _wait_for_ready(url, proc=proc, log_path=log_path, timeout_s=args.timeout)
+    except Exception:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, signal.SIGTERM)
+        log_file.close()
+        raise
+
+    log_file.close()
+    print(
+        json.dumps(
+            {
+                "status": "ready",
+                "pid": proc.pid,
+                "url": url,
+                "title": health_data.get("title"),
+                "mode": health_data.get("mode"),
+                "runs_count": health_data.get("runs_count"),
+                "runs_dir": str(runs_dir),
+                "showcase_dir": str(showcase_dir),
+                "proof_dir": str(proof_dir),
+                "seeded_runs": len(seeded_ids),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _load_state(state_dir: Path) -> dict[str, Any]:
+    state_file = state_dir / "server.json"
+    if not state_file.is_file():
+        raise RuntimeError(f"State file not found: {state_file} (run 'launch' first)")
+    return dict(json.loads(state_file.read_text(encoding="utf-8")))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    pid = int(state["pid"])
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+
+    checks: dict[str, Any] = {
+        "pid": pid,
+        "pid_alive": _pid_alive(pid),
+        "url": url,
+        "chromium_present": Path(CHROMIUM_PATH).is_file(),
+        "runs_dir_exists": runs_dir.is_dir(),
+        "showcase_dir_exists": showcase_dir.is_dir(),
+    }
+
+    if not checks["pid_alive"]:
+        print(json.dumps({"healthy": False, "checks": checks}, indent=2))
+        return 1
+
+    try:
+        with urllib.request.urlopen(f"{url}/api/health", timeout=3.0) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            checks["http_status"] = resp.status
+            checks["api_status"] = health.get("status")
+            checks["app_title"] = health.get("title")
+            checks["api_runs_count"] = health.get("runs_count")
+    except Exception as exc:
+        checks["http_error"] = str(exc)
+        print(json.dumps({"healthy": False, "checks": checks}, indent=2))
+        return 1
+
+    loaded_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    checks["persisted_runs_count"] = len(loaded_runs)
+    checks["local_runs_count"] = sum(1 for r in loaded_runs if r.origin == "local")
+    checks["showcase_runs_count"] = sum(1 for r in loaded_runs if r.origin == "showcase")
+
+    healthy = bool(
+        checks["pid_alive"]
+        and checks["chromium_present"]
+        and checks.get("http_status") == 200
+        and checks.get("api_status") == "ok"
+        and checks.get("app_title") == "Daedalus Studio"
+    )
+    print(json.dumps({"healthy": healthy, "checks": checks}, indent=2))
+    return 0 if healthy else 1
+
+
+def cmd_drive_gallery(args: argparse.Namespace) -> int:
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Initial Compare Hero State & Full-Bleed Shell Geometry
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#sidebar").wait_for(state="visible", timeout=15000)
+        page.locator("#composer-box").wait_for(state="visible", timeout=15000)
+        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
+        page.locator("#sidebar-recent-runs .recent-run-item").first.wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(300)
+
+        sidebar_box = page.locator("#sidebar").bounding_box()
+        canvas_box = page.locator("#workspace-canvas").bounding_box()
+        assert sidebar_box is not None and canvas_box is not None
+        canvas_ratio = canvas_box["width"] / (sidebar_box["width"] + canvas_box["width"])
+
+        assertions["sidebar_width_px"] = round(sidebar_box["width"], 1)
+        assertions["canvas_width_ratio"] = round(canvas_ratio, 3)
+        assertions["initial_slot_pills_count"] = page.locator(
+            "#header-slot-bar .slot-pill"
+        ).count()
+        assertions["recent_runs_count_initial"] = page.locator(
+            "#sidebar-recent-runs .recent-run-item"
+        ).count()
+        assertions["settings_popover_collapsed_initially"] = not page.locator(
+            "#composer-settings-popover"
+        ).is_visible()
+
+        shot_1 = proof_dir / "01_compare_hero_initial.png"
+        page.screenshot(path=str(shot_1))
+        screenshots.append(str(shot_1))
+
+        # 2. Blind Mode Toggle + Parameters Popover (progressive disclosure)
+        page.locator("#composer-blind-toggle").click()
+        page.locator("#composer-settings-btn").click()
+        page.locator("#composer-settings-popover").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+
+        blind_hero_pressed = page.locator("#composer-blind-toggle").get_attribute("aria-pressed")
+        blind_pill_pressed = page.locator("#composer-blind-pill").get_attribute("aria-pressed")
+        pop_box = page.locator("#composer-settings-popover").bounding_box()
+        assert pop_box is not None
+        assertions["blind_toggle_synced"] = (
+            blind_hero_pressed == "true" and blind_pill_pressed == "true"
+        )
+        assertions["settings_popover_in_viewport"] = (
+            pop_box["y"] >= 0 and pop_box["y"] + pop_box["height"] <= 900
+        )
+
+        shot_2 = proof_dir / "02_compare_blind_and_params_popover.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Close settings popover via Escape and turn Blind Mode back off before modal
+        page.keyboard.press("Escape")
+        page.locator("#composer-blind-toggle").click()
+        page.wait_for_timeout(150)
+
+        # 3. Worker Pool Modal from pinned sidebar footer
+        page.locator("#worker-status-btn").click()
+        page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        worker_modal_text = page.locator("#worker-modal").inner_text()
+        assertions["worker_modal_opens_cleanly"] = (
+            "Worker Pool" in worker_modal_text and "Local CPU" in worker_modal_text
+        )
+
+        shot_3 = proof_dir / "03_worker_pool_modal.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+
+        page.locator("#worker-modal-close").click()
+        page.wait_for_timeout(150)
+
+        # 4. Runs Gallery Visual Grid (newest-first)
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-grid .run-card").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(300)
+
+        first_card_title = (
+            page.locator("#gallery-grid .run-card .run-card-title").first.inner_text()
+        )
+        gallery_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["gallery_initial_run_is_newest"] = (
+            "Scratch DDPM Epoch 15 vs Epoch 50" in first_card_title
+        )
+        assertions["gallery_initial_count_status"] = gallery_count_text.strip()
+        assertions["gallery_grid_images_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#gallery-grid img'));
+                return imgs.length >= 3 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+
+        shot_4 = proof_dir / "04_runs_gallery_grid.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
+
+        # 5. Filter Origin -> Showcase & open Run Inspector with wide Denoising Strips
+        page.locator("#gallery-origin-filter").get_by_text("Showcase", exact=True).click()
+        page.locator("#gallery-grid .run-card").get_by_text(
+            "Flame Fox: Base vs Pokemon Adapter"
+        ).wait_for(state="visible", timeout=10000)
+        page.locator("#gallery-grid .run-card").first.click()
+        page.locator("#run-inspector").wait_for(state="visible", timeout=15000)
+        page.locator("#run-strips img").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(350)
+
+        assertions["inspector_slot_images_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#run-slot-grid img'));
+                return imgs.length === 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+        assertions["inspector_strips_loaded_unclipped"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#run-strips img'));
+                return imgs.length === 2 && imgs.every(i => {
+                    const r = i.getBoundingClientRect();
+                    return i.complete && i.naturalWidth > 0 && r.width > 120 && r.height > 20;
+                });
+            }"""
+        )
+        assertions["manifest_collapsed_initially"] = not page.locator(
+            "#run-manifest-pre"
+        ).is_visible()
+
+        shot_5 = proof_dir / "05_run_inspector_showcase_strips.png"
+        page.locator("#run-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        page.screenshot(path=str(shot_5))
+        screenshots.append(str(shot_5))
+
+        # 6. Lightbox Zoom Modal on Slot Image
+        page.locator("#run-slot-grid .slot-image-trigger").first.scroll_into_view_if_needed()
+        page.locator("#run-slot-grid .slot-image-trigger").first.click()
+        page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        assertions["lightbox_image_loaded"] = page.evaluate(
+            """() => {
+                const img = document.querySelector('#lightbox-img');
+                return Boolean(img && img.complete && img.naturalWidth > 0);
+            }"""
+        )
+
+        shot_6 = proof_dir / "06_run_inspector_lightbox.png"
+        page.screenshot(path=str(shot_6))
+        screenshots.append(str(shot_6))
+
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 7. Reload into Compare -> Docked Compare Arena + Synced Composer Parameters
+        page.locator("#gallery-reload-btn").click()
+        page.locator("#view-compare.is-active").wait_for(state="visible", timeout=10000)
+        page.locator("#compare-feed .arena-grid").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
+
+        compare_prompt_val = page.locator("#composer-prompt").input_value()
+        compare_seed_val = page.locator("#param-seed").input_value()
+        reloaded_run_id = page.locator(
+            "#compare-feed [data-reloaded-run-id]"
+        ).get_attribute("data-reloaded-run-id")
+        assertions["reloaded_run_id"] = reloaded_run_id
+        assertions["compare_prompt_reloaded"] = (
+            compare_prompt_val
+            == "a mystical flame-tailed fox crouching on a mossy cliff at twilight"
+        )
+        assertions["compare_seed_reloaded"] = compare_seed_val == "2026"
+        assertions["compare_docked_mode_active"] = not page.locator(
+            "#view-compare"
+        ).evaluate("el => el.classList.contains('is-hero')")
+
+        shot_7 = proof_dir / "07_compare_reloaded_arena.png"
+        page.screenshot(path=str(shot_7))
+        screenshots.append(str(shot_7))
+
+        # 8. Runs Gallery -> Filter Benchmark -> Inspect CLIP Summary & Per-Prompt Tables
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-origin-filter").get_by_text("All", exact=True).click()
+        page.locator("#gallery-kind-filter").get_by_text("Benchmark", exact=True).click()
+        page.locator("#gallery-grid .run-card").get_by_text(
+            "Style Tradeoff CLIP Benchmark"
+        ).wait_for(state="visible", timeout=10000)
+        page.locator("#gallery-grid .run-card").first.click()
+        page.locator("#run-benchmark-section").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(300)
+
+        bench_table_text = page.locator("#run-benchmark-summary-table").inner_text()
+        assertions["benchmark_table_has_scores"] = (
+            "0.3211" in bench_table_text and "0.4348" in bench_table_text
+        )
+
+        shot_8 = proof_dir / "08_run_inspector_benchmark_scores.png"
+        page.locator("#run-benchmark-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(150)
+        page.screenshot(path=str(shot_8))
+        screenshots.append(str(shot_8))
+
+        # 9. Real Disk Side-Effect: Save 4th Run on disk & Refresh Gallery
+        live_manifest = RunManifest(
+            run_id="20261204_210000_comparison_live-disk-check",
+            kind="comparison",
+            title="Live Disk Refresh Verification",
+            created_at="2026-12-04T21:00:00Z",
+            parameters=RunParameters(
+                prompt="a lantern-lit obsidian forge overlooking misty mountains",
+                seed=777,
+                steps=20,
+                guidance_scale=7.0,
+                resolution=1024,
+                execution_mode="mock",
+            ),
+            slots=(
+                RunSlotOutput(
+                    slot=RunSlotConfig(
+                        slot_index=0, label="SDXL Base", base_model_id="sdxl-base-1.0"
+                    ),
+                    image_relpath="slots/slot_00.png",
+                    elapsed_seconds=8.5,
+                    worker_label="mock",
+                ),
+            ),
+        )
+        live_saved = save_run(
+            live_manifest,
+            runs_dir=runs_dir,
+            origin="local",
+            slot_images={
+                0: _make_sample_image(
+                    (256, 256),
+                    top_rgb=(30, 27, 75),
+                    bottom_rgb=(88, 28, 135),
+                    accent_rgb=(244, 114, 182),
+                    label="Live Refresh",
+                )
+            },
+        )
+        page.locator("#inspector-back-btn").click()
+        page.locator("#gallery-kind-filter").get_by_text("All", exact=True).click()
+        page.locator("#gallery-refresh-btn").click()
+        page.locator("#gallery-grid .run-card").get_by_text(
+            "Live Disk Refresh Verification"
+        ).wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(300)
+
+        refresh_count_text = page.locator("#gallery-count-status").inner_text()
+        assertions["live_disk_refresh_discovered_4th_run"] = "4 of 4 Runs" in refresh_count_text
+        assertions["sidebar_recent_runs_updated_to_4"] = (
+            page.locator("#sidebar-recent-runs .recent-run-item").count() == 4
+        )
+
+        shot_9 = proof_dir / "09_runs_gallery_after_disk_refresh.png"
+        page.screenshot(path=str(shot_9))
+        screenshots.append(str(shot_9))
+
+        # Smoke-check Benchmark & Scratch DDPM workspace tabs too (zero errors)
+        page.locator("#nav-benchmark").click()
+        page.locator("#benchmark-workspace").wait_for(state="visible", timeout=10000)
+        page.locator("#nav-ddpm").click()
+        page.locator("#ddpm-workspace").wait_for(state="visible", timeout=10000)
+        assertions["ddpm_workspace_shows_checkpoints"] = (
+            "Fashion-MNIST" in page.locator("#ddpm-workspace").inner_text()
+        )
+
+        browser.close()
+
+    # Verify disk side effects directly (manifest, PNG, Benchmark CSV)
+    all_on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    bench_rec = load_run(runs_dir / "20261204_160000_benchmark_style-tradeoff", origin="local")
+    bench_csv = resolve_run_asset(bench_rec, DEFAULT_BENCHMARK_CSV_RELPATH)
+    live_png = resolve_run_asset(live_saved, "slots/slot_00.png")
+
+    disk_checks = {
+        "total_runs_on_disk": len(all_on_disk),
+        "newest_run_id_on_disk": all_on_disk[0].manifest.run_id if all_on_disk else None,
+        "benchmark_csv_exists": bench_csv.is_file(),
+        "live_run_png_exists": live_png.is_file(),
+        "live_run_manifest_exists": (live_saved.root_dir / "manifest.json").is_file(),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and 220 <= assertions["sidebar_width_px"] <= 270
+        and assertions["canvas_width_ratio"] >= 0.78
+        and assertions["initial_slot_pills_count"] == 3
+        and assertions["recent_runs_count_initial"] == 3
+        and assertions["settings_popover_collapsed_initially"]
+        and assertions["blind_toggle_synced"]
+        and assertions["settings_popover_in_viewport"]
+        and assertions["worker_modal_opens_cleanly"]
+        and assertions["gallery_initial_run_is_newest"]
+        and assertions["gallery_grid_images_loaded"]
+        and assertions["inspector_slot_images_loaded"]
+        and assertions["inspector_strips_loaded_unclipped"]
+        and assertions["manifest_collapsed_initially"]
+        and assertions["lightbox_image_loaded"]
+        and assertions["reloaded_run_id"] == "20261203_140000_comparison_flame-fox"
+        and assertions["compare_prompt_reloaded"]
+        and assertions["compare_seed_reloaded"]
+        and assertions["compare_docked_mode_active"]
+        and assertions["benchmark_table_has_scores"]
+        and assertions["live_disk_refresh_discovered_4th_run"]
+        and assertions["sidebar_recent_runs_updated_to_4"]
+        and assertions["ddpm_workspace_shows_checkpoints"]
+        and disk_checks["total_runs_on_disk"] == 4
+        and disk_checks["benchmark_csv_exists"]
+        and disk_checks["live_run_png_exists"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def cmd_drive_ddpm(args: argparse.Namespace) -> int:
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    before_ids = {
+        r.manifest.run_id for r in list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    }
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Navigate to Scratch DDPM Workspace
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#nav-ddpm").click()
+        page.locator("#view-ddpm.is-active").wait_for(state="visible", timeout=15000)
+        page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").first.wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(300)
+
+        avail_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-available").count()
+        selected_pills = page.locator("#ddpm-checkpoint-bar .ddpm-ckpt-pill.is-selected").count()
+        assertions["available_checkpoint_pills"] = avail_pills
+        assertions["initial_selected_pills"] = selected_pills
+        assertions["control_bar_visible"] = page.locator("#ddpm-control-bar").is_visible()
+
+        shot_1 = proof_dir / "ddpm_01_workspace_initial.png"
+        page.screenshot(path=str(shot_1))
+        screenshots.append(str(shot_1))
+
+        # 2. Configure shared seed, DDIM steps, grid size, and denoising strip, then run on CPU
+        page.locator("#ddpm-seed").fill(str(args.seed))
+        page.locator("#ddpm-steps").evaluate(
+            f"""(el) => {{
+                el.value = "{int(args.steps)}";
+                el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            }}"""
+        )
+        page.locator('#ddpm-grid-size [data-grid="2x2"]').click()
+        if not page.locator("#ddpm-capture-strip").is_checked():
+            page.locator("#ddpm-capture-strip").check()
+        page.wait_for_timeout(150)
+
+        page.locator("#ddpm-run-btn").click()
+        page.locator("#ddpm-results-grid img").first.wait_for(state="visible", timeout=60000)
+        page.locator("#ddpm-strips img").first.wait_for(state="visible", timeout=60000)
+        page.wait_for_timeout(350)
+
+        saved_run_id = page.locator("#ddpm-run-header").get_attribute("data-ddpm-run-id")
+        assertions["saved_run_id"] = saved_run_id
+        assertions["ddpm_grids_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#ddpm-results-grid img'));
+                return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0);
+            }"""
+        )
+        assertions["ddpm_strips_loaded_unclipped"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#ddpm-strips img'));
+                return imgs.length >= 2 && imgs.every(i => {
+                    const r = i.getBoundingClientRect();
+                    return (
+                        i.complete
+                        && i.naturalWidth > 0
+                        && r.width > r.height * 2
+                        && r.height > 40
+                    );
+                });
+            }"""
+        )
+
+        shot_2 = proof_dir / "ddpm_02_live_comparison.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Scroll down to capture full denoising strips clearly
+        page.locator("#ddpm-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        shot_2b = proof_dir / "ddpm_03_denoising_strips.png"
+        page.screenshot(path=str(shot_2b))
+        screenshots.append(str(shot_2b))
+
+        # 3. Click first denoising strip to verify Lightbox zoom
+        page.locator("#ddpm-strips .ddpm-strip-trigger").first.click()
+        page.locator("#lightbox-modal").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(200)
+        assertions["ddpm_lightbox_loaded"] = page.evaluate(
+            """() => {
+                const img = document.querySelector('#lightbox-img');
+                return Boolean(img && img.complete && img.naturalWidth > 0);
+            }"""
+        )
+        shot_3 = proof_dir / "ddpm_04_strip_lightbox.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(150)
+
+        # 4. Verify saved DDPM Run appears in Sidebar Recent Runs and Runs Gallery
+        sidebar_has_run = (
+            page.locator(f'#sidebar-recent-runs [data-recent-run-id="{saved_run_id}"]').count()
+            == 1
+        )
+        assertions["sidebar_updated_with_ddpm_run"] = sidebar_has_run
+
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-kind-filter").get_by_text("DDPM", exact=True).click()
+        page.locator(f'#gallery-grid [data-run-id="{saved_run_id}"]').wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(250)
+        assertions["gallery_shows_saved_ddpm_run"] = True
+
+        shot_4 = proof_dir / "ddpm_05_saved_in_gallery.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
+
+        browser.close()
+
+    after_runs = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    new_runs = [r for r in after_runs if r.manifest.run_id not in before_ids]
+    matched_run = next(
+        (r for r in after_runs if r.manifest.run_id == assertions.get("saved_run_id")), None
+    )
+
+    disk_checks: dict[str, Any] = {
+        "new_runs_count": len(new_runs),
+        "saved_run_found_on_disk": matched_run is not None,
+        "manifest_exists": False,
+        "slot_pngs_exist": False,
+        "strip_pngs_exist": False,
+    }
+    if matched_run is not None:
+        disk_checks["manifest_exists"] = (matched_run.root_dir / "manifest.json").is_file()
+        disk_checks["slot_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            resolve_run_asset(matched_run, s.image_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+        disk_checks["strip_pngs_exist"] = len(matched_run.manifest.slots) >= 2 and all(
+            s.strip_relpath is not None
+            and resolve_run_asset(matched_run, s.strip_relpath).is_file()
+            for s in matched_run.manifest.slots
+        )
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["available_checkpoint_pills"] >= 2
+        and assertions["initial_selected_pills"] >= 2
+        and assertions["control_bar_visible"]
+        and bool(assertions.get("saved_run_id"))
+        and assertions["ddpm_grids_loaded"]
+        and assertions["ddpm_strips_loaded_unclipped"]
+        and assertions["ddpm_lightbox_loaded"]
+        and assertions["sidebar_updated_with_ddpm_run"]
+        and assertions["gallery_shows_saved_ddpm_run"]
+        and disk_checks["saved_run_found_on_disk"]
+        and disk_checks["manifest_exists"]
+        and disk_checks["slot_pngs_exist"]
+        and disk_checks["strip_pngs_exist"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "ddpm_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def cmd_drive_compare(args: argparse.Namespace) -> int:
+    """Drive live Compare workspace (normal 3-Slot + 2-adapter blend + strips + Blind Mode)."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    url = str(state["url"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1440, "height": 900},
+            color_scheme="dark",
+        )
+        page = context.new_page()
+
+        def _on_console(msg: Any) -> None:
+            if msg.type == "error":
+                console_errors.append(str(msg.text))
+
+        page.on("console", _on_console)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        # 1. Load Compare Hero in mock mode
+        page.goto(url, wait_until="networkidle", timeout=30000)
+        page.locator("#header-slot-bar .slot-pill").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(250)
+
+        assertions["worker_status_is_mock"] = (
+            page.locator("#worker-status-label").inner_text().strip() == "Mock"
+        )
+        initial_recent_count = page.locator("#sidebar-recent-runs .recent-run-item").count()
+        assertions["initial_recent_runs_count"] = initial_recent_count
+
+        # 2. Configure Slot 3 as a 2-Style-Adapter Blend (Pokemon 0.6 + LoL Splash 0.5)
+        page.locator("#header-slot-bar .slot-pill").nth(2).click()
+        page.locator("#slot-editor-popover").wait_for(state="visible", timeout=10000)
+        page.locator("#slot-edit-adapter-1").select_option("pokemon-sdxl-lora")
+        page.locator("#slot-edit-strength-1").fill("0.6")
+        page.locator("#slot-edit-strength-1").dispatch_event("input")
+        page.locator("#slot-edit-adapter-2").select_option("lol-splash-sdxl-lora")
+        page.locator("#slot-edit-strength-2").fill("0.5")
+        page.locator("#slot-edit-strength-2").dispatch_event("input")
+        page.wait_for_timeout(200)
+
+        pop_box = page.locator("#slot-editor-popover").bounding_box()
+        slot_pill_box = page.locator("#header-slot-bar .slot-pill").nth(2).bounding_box()
+        assert pop_box is not None and slot_pill_box is not None
+        assertions["slot_editor_anchored_below_pill"] = (
+            pop_box["y"] >= slot_pill_box["y"] + slot_pill_box["height"]
+            and abs(pop_box["x"] - slot_pill_box["x"]) < 80
+        )
+
+        shot_1 = proof_dir / "01_compare_slot_blend_editor.png"
+        page.screenshot(path=str(shot_1))
+        screenshots.append(str(shot_1))
+
+        page.locator("#slot-edit-done").click()
+        page.wait_for_timeout(150)
+
+        slot_3_label = page.locator("#header-slot-bar .slot-pill").nth(2).inner_text()
+        assertions["slot_3_blend_configured"] = (
+            "Pokemon" in slot_3_label and "LoL Splash" in slot_3_label
+        )
+
+        # 3. Open Parameters popover, set locked seed 2026 & enable Denoising Strip
+        page.locator("#composer-settings-btn").click()
+        page.locator("#composer-settings-popover").wait_for(state="visible", timeout=10000)
+        page.locator("#param-seed").fill("2026")
+        page.locator("#param-denoising-strip").check()
+        page.wait_for_timeout(150)
+        page.locator("#close-settings-btn").click()
+
+        # Submit normal 3-Slot Comparison
+        prompt_normal = (
+            "a flame-tailed fox crouching on a mossy cliff at twilight, volumetric light"
+        )
+        page.locator("#composer-prompt").fill(prompt_normal)
+        page.locator("#composer-submit").click()
+
+        # Wait until all 3 Slot images + denoising strips render and Run saves
+        page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(2).wait_for(
+            state="visible", timeout=20000
+        )
+        page.locator("#compare-strips-section img").nth(2).wait_for(
+            state="visible", timeout=15000
+        )
+        page.wait_for_timeout(400)
+
+        normal_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+            "data-reloaded-run-id"
+        )
+        assertions["normal_run_id"] = normal_run_id
+        assertions["normal_3_slot_images_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#compare-arena-grid img'));
+                return imgs.length === 3 && imgs.every(i => i.complete && i.naturalWidth >= 768);
+            }"""
+        )
+        assertions["normal_3_strips_loaded"] = page.evaluate(
+            """() => {
+                const imgs = Array.from(document.querySelectorAll('#compare-strips-section img'));
+                return imgs.length === 3 && imgs.every(i => i.complete && i.naturalWidth > 400);
+            }"""
+        )
+
+        shot_2 = proof_dir / "02_compare_normal_3slot_arena.png"
+        page.screenshot(path=str(shot_2))
+        screenshots.append(str(shot_2))
+
+        # Scroll down to capture Denoising Progression Strips clearly
+        page.locator("#compare-strips-section").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        shot_3 = proof_dir / "03_compare_normal_denoising_strips.png"
+        page.screenshot(path=str(shot_3))
+        screenshots.append(str(shot_3))
+
+        # Verify sidebar refreshed immediately with the new Run
+        assertions["sidebar_updated_after_normal_run"] = (
+            page.locator("#sidebar-recent-runs .recent-run-item").count()
+            == initial_recent_count + 1
+        )
+
+        # 4. Blind Mode Comparison: reset to Hero, enable Blind Mode, run 3-Slot Comparison
+        page.locator("#arena-reset-btn").click()
+        page.locator("#compare-hero").wait_for(state="visible", timeout=10000)
+        page.locator("#composer-blind-toggle").click()
+        page.wait_for_timeout(150)
+
+        prompt_blind = "an armored storm knight wielding a glowing halberd in driving rain"
+        page.locator("#composer-prompt").fill(prompt_blind)
+        page.locator("#composer-submit").click()
+
+        page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(2).wait_for(
+            state="visible", timeout=20000
+        )
+        page.locator("#arena-vote-btn-0").wait_for(state="visible", timeout=10000)
+        page.wait_for_timeout(400)
+
+        blind_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+            "data-reloaded-run-id"
+        )
+        assertions["blind_run_id"] = blind_run_id
+
+        # Verify BEFORE REVEAL: anonymous Model A / B / C only — ZERO real adapter names leaked!
+        arena_text_before = page.locator("#compare-feed").inner_text()
+        pane_titles_before = [
+            page.locator("#compare-arena-grid .arena-pane-title").nth(i).inner_text().strip()
+            for i in range(3)
+        ]
+        assertions["blind_before_titles"] = pane_titles_before
+        assertions["blind_before_labels_anonymous"] = pane_titles_before == [
+            "Model A",
+            "Model B",
+            "Model C",
+        ]
+        leaked_tokens = ["SDXL Base", "Pokemon", "LoL Splash", "pokemon-sdxl-lora", "lol-splash"]
+        assertions["blind_before_no_label_leak"] = not any(
+            tok.lower() in arena_text_before.lower() for tok in leaked_tokens
+        )
+
+        # Vote Model A while staying masked
+        page.locator("#arena-vote-btn-0").click()
+        page.wait_for_timeout(300)
+        vote_btn_text = page.locator("#arena-vote-btn-0").inner_text().strip()
+        assertions["blind_vote_recorded_while_masked"] = (
+            "Picked Model A" in vote_btn_text
+            and page.locator("#compare-feed [data-blind-masked]").get_attribute(
+                "data-blind-masked"
+            )
+            == "true"
+        )
+
+        # Scroll back to top of canvas so full Arena + Vote buttons + Tie/Reveal bar show cleanly
+        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        page.wait_for_timeout(200)
+        shot_4 = proof_dir / "04_compare_blind_before_reveal.png"
+        page.screenshot(path=str(shot_4))
+        screenshots.append(str(shot_4))
+
+        # 5. Click Reveal -> verify true Slot identities + Winner highlight + persistence!
+        page.locator("#arena-reveal-btn").click()
+        page.locator("#compare-arena-grid .arena-pane.is-winner").wait_for(
+            state="visible", timeout=10000
+        )
+        page.wait_for_timeout(350)
+
+        pane_titles_after = [
+            page.locator("#compare-arena-grid .arena-pane-title").nth(i).inner_text().strip()
+            for i in range(3)
+        ]
+        assertions["blind_after_titles"] = pane_titles_after
+        assertions["blind_after_reveals_true_identities"] = (
+            "SDXL Base" in pane_titles_after
+            and any("Pokemon" in t and "LoL Splash" in t for t in pane_titles_after)
+            and any(t.startswith("Pokemon · 0.8") for t in pane_titles_after)
+        )
+        assertions["blind_after_winner_highlighted"] = (
+            page.locator("#compare-arena-grid .arena-pane.is-winner").count() == 1
+        )
+        assertions["blind_after_reveal_button_confirmed"] = (
+            "Revealed" in page.locator("#arena-reveal-btn").inner_text()
+        )
+
+        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        page.wait_for_timeout(200)
+        shot_5 = proof_dir / "05_compare_blind_after_reveal.png"
+        page.screenshot(path=str(shot_5))
+        screenshots.append(str(shot_5))
+
+        # 6. Open Runs Gallery and confirm both new Runs appear immediately with thumbnails
+        page.locator("#nav-gallery").click()
+        page.locator("#gallery-grid .run-card").first.wait_for(state="visible", timeout=15000)
+        page.wait_for_timeout(300)
+        gallery_text = page.locator("#gallery-grid").inner_text()
+        assertions["gallery_shows_both_new_comparisons"] = (
+            "flame-tailed fox" in gallery_text.lower()
+            and "armored storm knight" in gallery_text.lower()
+            and "Blind Revealed" in gallery_text
+        )
+
+        shot_6 = proof_dir / "06_runs_gallery_with_live_comparisons.png"
+        page.screenshot(path=str(shot_6))
+        screenshots.append(str(shot_6))
+
+        browser.close()
+
+    # Verify disk side effects for both Runs directly
+    assert normal_run_id and blind_run_id
+    normal_manifest_path = runs_dir / normal_run_id / "manifest.json"
+    blind_manifest_path = runs_dir / blind_run_id / "manifest.json"
+    normal_manifest = json.loads(normal_manifest_path.read_text(encoding="utf-8"))
+    blind_manifest = json.loads(blind_manifest_path.read_text(encoding="utf-8"))
+
+    all_on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    disk_checks = {
+        "normal_manifest_exists": normal_manifest_path.is_file(),
+        "normal_slots_count": len(normal_manifest.get("slots", [])),
+        "normal_pngs_and_strips_exist": all(
+            (runs_dir / normal_run_id / s["image_relpath"]).is_file()
+            and s.get("strip_relpath")
+            and (runs_dir / normal_run_id / s["strip_relpath"]).is_file()
+            for s in normal_manifest.get("slots", [])
+        ),
+        "blind_manifest_exists": blind_manifest_path.is_file(),
+        "blind_state_persisted_revealed": bool(
+            blind_manifest.get("blind_state", {}).get("revealed") is True
+        ),
+        "blind_state_winner_label": blind_manifest.get("blind_state", {}).get(
+            "winner_anonymous_label"
+        ),
+        "blind_state_display_order": blind_manifest.get("blind_state", {}).get("display_order"),
+        "total_runs_on_disk": len(all_on_disk),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["worker_status_is_mock"]
+        and assertions["slot_editor_anchored_below_pill"]
+        and assertions["slot_3_blend_configured"]
+        and assertions["normal_3_slot_images_loaded"]
+        and assertions["normal_3_strips_loaded"]
+        and assertions["sidebar_updated_after_normal_run"]
+        and assertions["blind_before_labels_anonymous"]
+        and assertions["blind_before_no_label_leak"]
+        and assertions["blind_vote_recorded_while_masked"]
+        and assertions["blind_after_reveals_true_identities"]
+        and assertions["blind_after_winner_highlighted"]
+        and assertions["blind_after_reveal_button_confirmed"]
+        and assertions["gallery_shows_both_new_comparisons"]
+        and disk_checks["normal_manifest_exists"]
+        and disk_checks["normal_slots_count"] == 3
+        and disk_checks["normal_pngs_and_strips_exist"]
+        and disk_checks["blind_manifest_exists"]
+        and disk_checks["blind_state_persisted_revealed"]
+        and disk_checks["blind_state_winner_label"] == "Model A"
+        and len(disk_checks["blind_state_display_order"] or []) == 3
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "compare_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def _stop_pid_group(pid: int, proc: subprocess.Popen[bytes] | None = None) -> None:
+    if proc is not None and proc.poll() is not None:
+        return
+    if not _pid_alive(pid):
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    if proc is not None:
+        try:
+            proc.wait(timeout=5.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        deadline = time.monotonic() + 5.0
+        while _pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.15)
+    if _pid_alive(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        if proc is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2.0)
+
+
+def _wait_for_worker_ready(
+    url: str,
+    token: str,
+    *,
+    proc: subprocess.Popen[bytes],
+    log_path: Path,
+    timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    last_err = "unknown"
+    while time.monotonic() < deadline:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(
+                f"daedalus worker exited early with code {exit_code}.\nLog output:\n{tail}"
+            )
+        try:
+            req = urllib.request.Request(
+                f"{url}/health",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if payload.get("status") == "ok":
+                        return dict(payload)
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            last_err = str(exc)
+        time.sleep(0.2)
+    raise RuntimeError(
+        f"daedalus worker did not become ready at {url} within {timeout_s}s: {last_err}"
+    )
+
+
+def _launch_local_mock_worker(
+    *,
+    state_dir: Path,
+    registry_path: Path,
+    host: str,
+    label: str,
+    token: str,
+    slug: str,
+) -> tuple[subprocess.Popen[bytes], str, int, Path]:
+    port = _pick_ephemeral_port(host)
+    url = f"http://{host}:{port}"
+    log_path = state_dir / f"{slug}.log"
+    daedalus_bin = Path(sys.executable).parent / "daedalus"
+    base_cmd = (
+        [str(daedalus_bin)]
+        if daedalus_bin.is_file()
+        else [sys.executable, "-m", "daedalus.cli"]
+    )
+    cmd = [
+        *base_cmd,
+        "worker",
+        "--mock",
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--registry",
+        str(registry_path),
+        "--token",
+        token,
+        "--label",
+        label,
+    ]
+    log_file = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_worker_ready(url, token, proc=proc, log_path=log_path)
+    except Exception:
+        _stop_pid_group(proc.pid)
+        log_file.close()
+        raise
+    log_file.close()
+    return proc, url, port, log_path
+
+
+def cmd_drive_worker(args: argparse.Namespace) -> int:
+    """Drive real 2-Worker pool registration, live HTTP Compare, and real disconnect failover."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    studio_url = str(state["url"])
+    registry_path = Path(state["registry_path"])
+    runs_dir = Path(state["runs_dir"])
+    showcase_dir = Path(state["showcase_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    host = "127.0.0.1"
+    tok1 = "verify-worker-token-primary-01"
+    tok2 = "verify-worker-token-backup-02"
+    workers_file = state_dir / "workers.json"
+
+    proc1: subprocess.Popen[bytes] | None = None
+    proc2: subprocess.Popen[bytes] | None = None
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    try:
+        proc1, w1_url, w1_port, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host=host,
+            label="Worker 1",
+            token=tok1,
+            slug="worker1",
+        )
+        proc2, w2_url, w2_port, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host=host,
+            label="Worker 2",
+            token=tok2,
+            slug="worker2",
+        )
+        workers_file.write_text(
+            json.dumps(
+                {
+                    "worker1": {"pid": proc1.pid, "url": w1_url, "port": w1_port},
+                    "worker2": {"pid": proc2.pid, "url": w2_url, "port": w2_port},
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Verify real Worker HTTP 401 auth boundary directly before driving UI
+        unauth_status: int | None = None
+        try:
+            urllib.request.urlopen(f"{w1_url}/health", timeout=3.0)
+        except urllib.error.HTTPError as exc:
+            unauth_status = exc.code
+        assertions["worker1_rejects_unauthenticated_401"] = unauth_status == 401
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                executable_path=CHROMIUM_PATH,
+                headless=True,
+                args=["--no-sandbox", "--disable-gpu"],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+            )
+            page = context.new_page()
+
+            def _on_console(msg: Any) -> None:
+                if msg.type == "error":
+                    console_errors.append(str(msg.text))
+
+            page.on("console", _on_console)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1. Open Studio in Local CPU mode (NOT --mock!)
+            page.goto(studio_url, wait_until="networkidle", timeout=30000)
+            page.locator("#worker-status-btn").wait_for(state="visible", timeout=15000)
+            page.wait_for_timeout(200)
+            assertions["initial_status_is_local_cpu"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Local CPU"
+            )
+
+            # 2. Open Worker Pool modal, add Worker 1 & Worker 2, test both
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.locator("#worker-url-input").fill(w1_url)
+            page.locator("#worker-token-input").fill(tok1)
+            page.locator("#worker-label-input").fill("Worker 1")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").first.wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(250)
+
+            assertions["sidebar_connected_1_after_w1"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (1)"
+            )
+
+            page.locator("#worker-url-input").fill(w2_url)
+            page.locator("#worker-token-input").fill(tok2)
+            page.locator("#worker-label-input").fill("Worker 2")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").nth(1).wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(250)
+
+            # Click Test on both configured Workers
+            page.locator("#worker-endpoints-list [data-worker-test]").nth(0).click()
+            page.wait_for_timeout(300)
+            page.locator("#worker-endpoints-list [data-worker-test]").nth(1).click()
+            page.wait_for_timeout(300)
+
+            assertions["sidebar_connected_2_after_w2"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (2)"
+            )
+            assertions["both_workers_healthy_in_modal"] = (
+                page.locator('#worker-endpoints-list [data-worker-healthy="true"]').count() == 2
+            )
+
+            shot_1 = proof_dir / "worker_01_modal_two_connected.png"
+            page.screenshot(path=str(shot_1))
+            screenshots.append(str(shot_1))
+
+            page.locator("#worker-modal-close").click()
+            page.wait_for_timeout(150)
+
+            # 3. Run live 3-Slot Comparison over real HTTP to Worker 1
+            prompt_1 = "a glowing crystal phoenix soaring over an obsidian canyon at dusk"
+            page.locator("#composer-prompt").fill(prompt_1)
+            page.locator("#composer-submit").click()
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(
+                2
+            ).wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(450)
+
+            run1_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            assertions["run1_id"] = run1_id
+            worker_tags_1 = [
+                page.locator("#compare-arena-grid .arena-worker-tag").nth(i).inner_text().strip()
+                for i in range(page.locator("#compare-arena-grid .arena-worker-tag").count())
+            ]
+            assertions["run1_worker_tags"] = worker_tags_1
+            assertions["run1_all_slots_on_worker1"] = worker_tags_1 == [
+                "Worker 1",
+                "Worker 1",
+                "Worker 1",
+            ]
+            assertions["run1_images_loaded"] = page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.querySelectorAll('#compare-arena-grid img'));
+                    return imgs.length === 3 && imgs.every(
+                        i => i.complete && i.naturalWidth >= 768
+                    );
+                }"""
+            )
+
+            shot_2 = proof_dir / "worker_02_live_comparison_worker1.png"
+            page.screenshot(path=str(shot_2))
+            screenshots.append(str(shot_2))
+
+            # 4. Real disconnect: kill Worker 1's actual process!
+            _stop_pid_group(proc1.pid, proc=proc1)
+            assertions["worker1_process_stopped"] = (
+                proc1.poll() is not None and not _pid_alive(proc1.pid)
+            )
+
+            # Reset Compare and submit a 2nd 3-Slot Comparison -> automatic failover to Worker 2!
+            page.locator("#arena-reset-btn").click()
+            page.locator("#compare-hero").wait_for(state="visible", timeout=10000)
+            prompt_2 = "a floating botanical conservatory illuminated by warm amber lanterns"
+            page.locator("#composer-prompt").fill(prompt_2)
+            page.locator("#composer-submit").click()
+
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(
+                2
+            ).wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(500)
+
+            run2_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            assertions["run2_id"] = run2_id
+            notice_text = page.locator("#compare-notice-banner").inner_text()
+            assertions["failover_banner_visible"] = page.locator(
+                "#compare-notice-banner"
+            ).is_visible()
+            assertions["failover_banner_mentions_workers"] = (
+                "Worker 1" in notice_text and "Worker 2" in notice_text
+            )
+            worker_tags_2 = [
+                page.locator("#compare-arena-grid .arena-worker-tag").nth(i).inner_text().strip()
+                for i in range(page.locator("#compare-arena-grid .arena-worker-tag").count())
+            ]
+            assertions["run2_worker_tags"] = worker_tags_2
+            assertions["run2_failed_over_to_worker2"] = worker_tags_2 == [
+                "Worker 2",
+                "Worker 2",
+                "Worker 2",
+            ]
+            assertions["sidebar_updated_to_connected_1"] = (
+                page.locator("#worker-status-label").inner_text().strip() == "Connected (1)"
+            )
+
+            shot_3 = proof_dir / "worker_03_failover_to_worker2.png"
+            page.screenshot(path=str(shot_3))
+            screenshots.append(str(shot_3))
+
+            # 5. Open Worker Pool modal to inspect updated Offline / Primary badges
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.wait_for_timeout(300)
+            assertions["modal_shows_1_healthy_1_offline"] = (
+                page.locator('#worker-endpoints-list [data-worker-healthy="true"]').count() == 1
+                and page.locator('#worker-endpoints-list [data-worker-healthy="false"]').count()
+                == 1
+            )
+
+            shot_4 = proof_dir / "worker_04_modal_after_failover.png"
+            page.screenshot(path=str(shot_4))
+            screenshots.append(str(shot_4))
+
+            browser.close()
+    finally:
+        if proc1 is not None:
+            _stop_pid_group(proc1.pid, proc=proc1)
+        if proc2 is not None:
+            _stop_pid_group(proc2.pid, proc=proc2)
+        workers_file.unlink(missing_ok=True)
+
+    # Verify disk side effects for both remote Runs
+    assert assertions.get("run1_id") and assertions.get("run2_id")
+    r1_dir = runs_dir / str(assertions["run1_id"])
+    r2_dir = runs_dir / str(assertions["run2_id"])
+    m1 = json.loads((r1_dir / "manifest.json").read_text(encoding="utf-8"))
+    m2 = json.loads((r2_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    disk_checks = {
+        "run1_execution_mode": m1.get("parameters", {}).get("execution_mode"),
+        "run2_execution_mode": m2.get("parameters", {}).get("execution_mode"),
+        "run1_worker_labels": [s.get("worker_label") for s in m1.get("slots", [])],
+        "run2_worker_labels": [s.get("worker_label") for s in m2.get("slots", [])],
+        "run1_pngs_exist": all(
+            (r1_dir / s["image_relpath"]).is_file() for s in m1.get("slots", [])
+        ),
+        "run2_pngs_exist": all(
+            (r2_dir / s["image_relpath"]).is_file() for s in m2.get("slots", [])
+        ),
+        "total_runs_on_disk": len(list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)),
+    }
+
+    all_passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and assertions["worker1_rejects_unauthenticated_401"]
+        and assertions["initial_status_is_local_cpu"]
+        and assertions["sidebar_connected_1_after_w1"]
+        and assertions["sidebar_connected_2_after_w2"]
+        and assertions["both_workers_healthy_in_modal"]
+        and assertions["run1_all_slots_on_worker1"]
+        and assertions["run1_images_loaded"]
+        and assertions["worker1_process_stopped"]
+        and assertions["failover_banner_visible"]
+        and assertions["failover_banner_mentions_workers"]
+        and assertions["run2_failed_over_to_worker2"]
+        and assertions["sidebar_updated_to_connected_1"]
+        and assertions["modal_shows_1_healthy_1_offline"]
+        and disk_checks["run1_execution_mode"] == "remote"
+        and disk_checks["run2_execution_mode"] == "remote"
+        and disk_checks["run1_worker_labels"] == ["Worker 1", "Worker 1", "Worker 1"]
+        and disk_checks["run2_worker_labels"] == ["Worker 2", "Worker 2", "Worker 2"]
+        and disk_checks["run1_pngs_exist"]
+        and disk_checks["run2_pngs_exist"]
+    )
+
+    report = {
+        "passed": all_passed,
+        "url": studio_url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "worker_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if all_passed else 1
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).resolve()
+    state_file = state_dir / "server.json"
+    workers_file = state_dir / "workers.json"
+    proof_dir = state_dir / "proof"
+
+    killed_pid: int | None = None
+    if state_file.is_file():
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        pid = int(state["pid"])
+        proof_dir = Path(state.get("proof_dir", proof_dir))
+        if _pid_alive(pid):
+            _stop_pid_group(pid)
+            killed_pid = pid
+        state_file.unlink(missing_ok=True)
+
+    stopped_worker_pids: list[int] = []
+    if workers_file.is_file():
+        workers_meta = json.loads(workers_file.read_text(encoding="utf-8"))
+        for info in workers_meta.values():
+            w_pid = int(info["pid"])
+            if _pid_alive(w_pid):
+                _stop_pid_group(w_pid)
+                stopped_worker_pids.append(w_pid)
+        workers_file.unlink(missing_ok=True)
+
+    surviving_proof = sorted(str(p) for p in proof_dir.glob("*")) if proof_dir.is_dir() else []
+    print(
+        json.dumps(
+            {
+                "cleaned": True,
+                "stopped_pid": killed_pid,
+                "stopped_worker_pids": stopped_worker_pids,
+                "proof_dir": str(proof_dir),
+                "surviving_proof_files": surviving_proof,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_drive_benchmark(args: argparse.Namespace) -> int:
+    """Drive the CLIP Benchmark workspace (suite, Plotly chart, tables, disk persistence)."""
+    state_dir = Path(args.state_dir).resolve()
+    info = _load_state(state_dir)
+    url = str(info["url"])
+    runs_dir = Path(str(info["runs_dir"]))
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(str(info["proof_dir"]))
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    from playwright.sync_api import sync_playwright
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    assertions: dict[str, Any] = {}
+    screenshots: list[str] = []
+
+    def capture(page: Any, name: str) -> str:
+        path = proof_dir / name
+        page.screenshot(path=str(path), full_page=False)
+        screenshots.append(str(path))
+        return str(path)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            executable_path=CHROMIUM_PATH,
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        page.on(
+            "console",
+            lambda msg: console_errors.append(f"[{msg.type}] {msg.text}")
+            if msg.type == "error"
+            else None,
+        )
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.goto(url, wait_until="networkidle", timeout=30_000)
+        page.wait_for_selector("#nav-benchmark", state="visible", timeout=15_000)
+        page.click("#nav-benchmark")
+        page.wait_for_selector("#benchmark-suite-select option", state="attached", timeout=15_000)
+        page.wait_for_selector(
+            "#benchmark-overview .workspace-intro-card", state="visible", timeout=15_000
+        )
+        capture(page, "bench_01_overview.png")
+
+        suite_options = page.locator("#benchmark-suite-select option").count()
+        assertions["suite_options_loaded"] = suite_options >= 1
+
+        # Verify subset Slot selection toggles cleanly in Overview, then restore all Slots
+        slot_toggle_count = page.locator("[data-benchmark-slot-index]").count()
+        assertions["slot_toggles_rendered"] = slot_toggle_count == 4
+        page.click("#benchmark-slot-toggle-3")
+        page.wait_for_selector("#benchmark-select-all-slots", state="visible", timeout=5_000)
+        subset_pills_text = page.locator("#benchmark-suite-pills").inner_text()
+        assertions["subset_slot_toggle_updates_header"] = "3/4 slots" in subset_pills_text
+        # Restore full 4-Slot suite so the Benchmark verifies all 4 Slots + blend on the chart
+        page.click("#benchmark-select-all-slots")
+        page.wait_for_timeout(150)
+        restored_pills_text = page.locator("#benchmark-suite-pills").inner_text()
+        assertions["select_all_slots_restores_full_suite"] = "4 slots" in restored_pills_text
+
+        # Trigger live CLIP Benchmark run in mock mode
+        page.click("#benchmark-run-btn")
+        page.wait_for_selector("#benchmark-results:not([hidden])", state="visible", timeout=30_000)
+        page.wait_for_selector(
+            "#benchmark-progress-bar.is-complete", state="attached", timeout=60_000
+        )
+        page.wait_for_selector(
+            "#benchmark-plotly-chart.js-plotly-plot svg.main-svg",
+            state="visible",
+            timeout=20_000,
+        )
+        page.wait_for_timeout(350)
+        capture(page, "bench_02_plotly_and_ranking.png")
+
+        plotly_box = page.locator("#benchmark-plotly-chart.js-plotly-plot").bounding_box()
+        ranking_rows = page.locator("#benchmark-ranking-table tbody tr").count()
+        per_prompt_rows = page.locator("#benchmark-per-prompt-table tbody tr").count()
+        assertions["plotly_chart_visible_and_sized"] = bool(
+            plotly_box and plotly_box["width"] >= 400 and plotly_box["height"] >= 260
+        )
+        assertions["ranking_rows_count"] = ranking_rows
+        assertions["per_prompt_rows_count"] = per_prompt_rows
+        assertions["has_export_links"] = (
+            page.locator("#benchmark-csv-link").count() == 1
+            and page.locator("#benchmark-json-link").count() == 1
+        )
+
+        # Scroll down to capture Per-Prompt Breakdown with thumbnails
+        page.locator("#benchmark-per-prompt-table").scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        capture(page, "bench_03_per_prompt_table.png")
+
+        # Click first generated thumbnail to confirm Lightbox zoom works
+        page.locator(".benchmark-thumb-btn").first.click()
+        page.wait_for_selector("#lightbox-modal:not([hidden])", state="visible", timeout=10_000)
+        capture(page, "bench_04_thumbnail_lightbox.png")
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#lightbox-modal[hidden]", state="attached", timeout=10_000)
+
+        # Inspect saved Benchmark Run in Runs Gallery
+        page.locator("#benchmark-inspect-saved-btn").scroll_into_view_if_needed()
+        page.click("#benchmark-inspect-saved-btn")
+        page.wait_for_selector("#run-inspector:not([hidden])", state="visible", timeout=15_000)
+        page.wait_for_selector(
+            "#run-benchmark-section:not([hidden])", state="visible", timeout=15_000
+        )
+        page.wait_for_timeout(200)
+        capture(page, "bench_05_saved_in_gallery.png")
+
+        browser.close()
+
+    # Verify disk artifacts for the persisted Benchmark Run
+    bench_manifests = sorted(
+        (
+            p
+            for p in runs_dir.glob("*/manifest.json")
+            if p.parent.name != "showcase"
+            and json.loads(p.read_text(encoding="utf-8")).get("kind") == "benchmark"
+            and "style-tradeoff-suite" in p.parent.name
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    assertions["saved_benchmark_run_found"] = len(bench_manifests) >= 1
+    if bench_manifests:
+        run_dir = bench_manifests[0].parent
+        assertions["saved_run_id"] = run_dir.name
+        assertions["scores_csv_exists"] = (run_dir / "benchmark" / "scores.csv").is_file()
+        assertions["scores_json_exists"] = (run_dir / "benchmark" / "scores.json").is_file()
+        bench_pngs = list((run_dir / "benchmark" / "images").glob("*.png"))
+        assertions["saved_benchmark_png_count"] = len(bench_pngs)
+    else:
+        assertions["scores_csv_exists"] = False
+        assertions["scores_json_exists"] = False
+        assertions["saved_benchmark_png_count"] = 0
+
+    passed = (
+        not console_errors
+        and not page_errors
+        and bool(assertions["suite_options_loaded"])
+        and bool(assertions["slot_toggles_rendered"])
+        and bool(assertions["subset_slot_toggle_updates_header"])
+        and bool(assertions["select_all_slots_restores_full_suite"])
+        and bool(assertions["plotly_chart_visible_and_sized"])
+        and int(assertions["ranking_rows_count"]) >= 2
+        and int(assertions["per_prompt_rows_count"]) >= 4
+        and bool(assertions["has_export_links"])
+        and bool(assertions["saved_benchmark_run_found"])
+        and bool(assertions["scores_csv_exists"])
+        and bool(assertions["scores_json_exists"])
+        and int(assertions["saved_benchmark_png_count"]) >= 4
+    )
+
+    report = {
+        "passed": passed,
+        "url": url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "benchmark_report.json"
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if passed else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Verify Daedalus Studio UI and Run persistence.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_launch = sub.add_parser("launch", help="Seed isolated runs and launch Daedalus Studio.")
+    p_launch.add_argument("--state-dir", required=True)
+    p_launch.add_argument("--mode", choices=("local", "mock", "remote", "gpu"), default="local")
+    p_launch.add_argument("--host", default="127.0.0.1")
+    p_launch.add_argument("--port", type=int, default=0, help="0 chooses an ephemeral free port.")
+    p_launch.add_argument("--registry", default="configs/registry.yaml")
+    p_launch.add_argument(
+        "--checkpoints-dir",
+        action="append",
+        default=None,
+        help="Optional directory to scan for local Stage 1 Scratch Checkpoints (.pt).",
+    )
+    p_launch.add_argument("--seed", action="store_true")
+    p_launch.add_argument("--timeout", type=float, default=30.0)
+    p_launch.set_defaults(func=cmd_launch)
+
+    p_doctor = sub.add_parser("doctor", help="Read-only health check on a Studio instance.")
+    p_doctor.add_argument("--state-dir", required=True)
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_drive = sub.add_parser("drive-gallery", help="Drive Runs Gallery & Shell via Playwright.")
+    p_drive.add_argument("--state-dir", required=True)
+    p_drive.add_argument("--proof-dir", default=None)
+    p_drive.set_defaults(func=cmd_drive_gallery)
+
+    p_ddpm = sub.add_parser(
+        "drive-ddpm",
+        help="Drive live Scratch DDPM CPU workflow via Playwright.",
+    )
+    p_ddpm.add_argument("--state-dir", required=True)
+    p_ddpm.add_argument("--proof-dir", default=None)
+    p_ddpm.add_argument("--steps", type=int, default=16)
+    p_ddpm.add_argument("--seed", type=int, default=42)
+    p_ddpm.set_defaults(func=cmd_drive_ddpm)
+
+    p_drive_cmp = sub.add_parser(
+        "drive-compare",
+        help="Drive live Compare workspace (3-Slot blend, strips, Blind Mode) via Playwright.",
+    )
+    p_drive_cmp.add_argument("--state-dir", required=True)
+    p_drive_cmp.add_argument("--proof-dir", default=None)
+    p_drive_cmp.set_defaults(func=cmd_drive_compare)
+
+    p_drive_wrk = sub.add_parser(
+        "drive-worker",
+        help="Launch two real local Workers and drive Pool registration + disconnect failover.",
+    )
+    p_drive_wrk.add_argument("--state-dir", required=True)
+    p_drive_wrk.add_argument("--proof-dir", default=None)
+    p_drive_wrk.set_defaults(func=cmd_drive_worker)
+
+    p_drive_bench = sub.add_parser(
+        "drive-benchmark",
+        help="Drive live CLIP Benchmark workspace (Plotly chart, tables, disk artifacts).",
+    )
+    p_drive_bench.add_argument("--state-dir", required=True)
+    p_drive_bench.add_argument("--proof-dir", default=None)
+    p_drive_bench.set_defaults(func=cmd_drive_benchmark)
+
+    p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
+    p_clean.add_argument("--state-dir", required=True)
+    p_clean.set_defaults(func=cmd_cleanup)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

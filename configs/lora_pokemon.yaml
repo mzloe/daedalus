@@ -1,0 +1,21 @@
+# Stage 2 SDXL 1.0 Style Adapter LoRA recipe tuned for free Colab T4 (16 GB VRAM).
+name: sdxl-pokemon-style-lora
+adapter_id: pokemon-sdxl-lora
+base_model_id: sdxl-base-1.0
+dataset_kind: huggingface
+dataset_source: lambdalabs/pokemon-blip-captions
+trigger_word: pokemon style illustration
+resolution: 768
+rank: 16
+alpha: 16
+train_steps: 1200
+batch_size: 1
+gradient_accumulation_steps: 4
+learning_rate: 0.0001
+mixed_precision: fp16
+use_8bit_adam: true
+gradient_checkpointing: true
+unet_only: true
+centroid_sample_count: 24
+seed: 42
+output_dir: checkpoints/adapters/pokemon_sdxl_lora

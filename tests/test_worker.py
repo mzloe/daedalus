@@ -1,0 +1,519 @@
+"""Seam #3 tests for the authenticated FastAPI Worker, SDXL adapter, CLI, and Colab notebook."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fastapi import APIRouter
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from daedalus.cli import main as cli_main
+from daedalus.inference import (
+    SdxlAdapterConfig,
+    SdxlCudaAdapter,
+    SlotGenerationRequest,
+    WorkerConfig,
+    create_worker_app,
+    decode_image_base64_png,
+    plan_adapter_swap,
+    resolve_lora_load_args,
+    select_strip_step_indices,
+)
+from daedalus.inference.records import ResolvedAdapter, ResolvedSlot
+from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
+
+
+def _sample_registry(tmp_path: Path | None = None) -> Registry:
+    poke_loc = (
+        str(tmp_path / "pokemon_sdxl_lora.safetensors")
+        if tmp_path is not None
+        else "checkpoints/pokemon.safetensors"
+    )
+    lol_loc = (
+        str(tmp_path / "lol_splash_sdxl_lora.safetensors")
+        if tmp_path is not None
+        else "checkpoints/lol.safetensors"
+    )
+    if tmp_path is not None:
+        Path(poke_loc).write_bytes(b"fake-safetensors-poke")
+        Path(lol_loc).write_bytes(b"fake-safetensors-lol")
+
+    return Registry(
+        base_models=(
+            BaseModel(
+                id="sdxl-base-1.0",
+                name="Stable Diffusion XL 1.0 Base",
+                architecture="sdxl",
+                default_resolution=1024,
+                source=ArtifactSource(
+                    kind="huggingface",
+                    location="stabilityai/stable-diffusion-xl-base-1.0",
+                ),
+                vae_source=ArtifactSource(
+                    kind="huggingface",
+                    location="madebyollin/sdxl-vae-fp16-fix",
+                ),
+            ),
+        ),
+        style_adapters=(
+            StyleAdapter(
+                id="pokemon-sdxl-lora",
+                name="Pokemon Illustration Style",
+                base_model_id="sdxl-base-1.0",
+                trigger_word="pokemon style illustration",
+                default_strength=0.8,
+                source=ArtifactSource(kind="local", location=poke_loc),
+            ),
+            StyleAdapter(
+                id="lol-splash-sdxl-lora",
+                name="League Champion Splash Style",
+                base_model_id="sdxl-base-1.0",
+                trigger_word="league champion splash art",
+                default_strength=0.8,
+                source=ArtifactSource(kind="local", location=lol_loc),
+            ),
+            StyleAdapter(
+                id="anime-sdxl-lora",
+                name="Anime Cel Style",
+                base_model_id="sdxl-base-1.0",
+                trigger_word="anime cel shading",
+                default_strength=0.75,
+                source=ArtifactSource(
+                    kind="huggingface",
+                    location="daedalus-project/anime-sdxl-lora",
+                    weight_name="pytorch_lora_weights.safetensors",
+                ),
+            ),
+        ),
+        scratch_checkpoints=(),
+    )
+
+
+def _valid_generate_payload(
+    *,
+    adapters: list[dict[str, object]] | None = None,
+    capture_strip: bool = False,
+    resolution: int = 768,
+) -> dict[str, object]:
+    return {
+        "slot_index": 0,
+        "label": "Test Slot",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": adapters or [],
+        "prompt": "a flame-tailed fox on a mossy cliff at twilight",
+        "negative_prompt": "blurry, watermark",
+        "seed": 2026,
+        "steps": 20,
+        "guidance_scale": 7.5,
+        "resolution": resolution,
+        "capture_strip": capture_strip,
+    }
+
+
+def test_worker_rejects_missing_malformed_and_invalid_bearer_tokens() -> None:
+    token = "secret-session-token-12345"
+    app = create_worker_app(registry=_sample_registry(), token=token, mock=True)
+    client = TestClient(app)
+
+    bad_headers: list[dict[str, str]] = [
+        {},
+        {"Authorization": ""},
+        {"Authorization": "Basic dXNlcjpwYXNz"},
+        {"Authorization": "Bearer "},
+        {"Authorization": "Bearer wrong-token"},
+        {"Authorization": f"Token {token}"},
+    ]
+    for headers in bad_headers:
+        health_resp = client.get("/health", headers=headers)
+        assert health_resp.status_code == 401
+        assert health_resp.headers.get("www-authenticate") == "Bearer"
+
+        gen_resp = client.post("/v1/generate", json=_valid_generate_payload(), headers=headers)
+        assert gen_resp.status_code == 401
+        assert gen_resp.headers.get("www-authenticate") == "Bearer"
+
+
+def test_worker_health_and_generate_roundtrip_with_blend_and_strip() -> None:
+    token = "valid-worker-token-999"
+    app = create_worker_app(
+        registry=_sample_registry(),
+        token=token,
+        mock=True,
+        worker_label="colab-mock-1",
+    )
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    health_resp = client.get("/health", headers=auth)
+    assert health_resp.status_code == 200
+    health = health_resp.json()
+    assert health["status"] == "ok"
+    assert health["service"] == "daedalus-worker"
+    assert health["mode"] == "mock"
+    assert health["worker_label"] == "colab-mock-1"
+    assert health["loaded_base_model"] == "sdxl-base-1.0"
+    assert "generate" in health["capabilities"]
+    assert health["adapters_registered"] == 3
+
+    base_resp = client.post(
+        "/v1/generate",
+        json=_valid_generate_payload(capture_strip=True, resolution=768),
+        headers=auth,
+    )
+    assert base_resp.status_code == 200
+    base_data = base_resp.json()
+    assert base_data["width"] == 768
+    assert base_data["height"] == 768
+    assert base_data["worker_label"] == "colab-mock-1"
+    assert base_data["elapsed_seconds"] >= 0.0
+    assert base_data["metadata"]["base_model_id"] == "sdxl-base-1.0"
+    assert base_data["metadata"]["capture_strip"] is True
+    assert base_data["metadata"]["mode"] == "mock"
+
+    base_img = decode_image_base64_png(base_data["image_png_base64"])
+    assert base_img.size == (768, 768)
+    strip_img = decode_image_base64_png(base_data["strip_png_base64"])
+    assert strip_img.width > strip_img.height * 3
+
+    blend_resp = client.post(
+        "/v1/generate",
+        json=_valid_generate_payload(
+            adapters=[
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.6},
+                {"adapter_id": "lol-splash-sdxl-lora", "strength": 0.5},
+            ],
+            capture_strip=False,
+        ),
+        headers=auth,
+    )
+    assert blend_resp.status_code == 200
+    blend_data = blend_resp.json()
+    assert blend_data["strip_png_base64"] is None
+    assert len(blend_data["metadata"]["adapters"]) == 2
+    blend_img = decode_image_base64_png(blend_data["image_png_base64"])
+    assert blend_img.size == (768, 768)
+    # Blended LoRA Slot must produce visually distinct pixels from bare Base Model
+    assert not np.array_equal(np.asarray(base_img), np.asarray(blend_img))
+
+
+def test_worker_rejects_invalid_generate_payloads_with_400() -> None:
+    token = "tok-validation"
+    app = create_worker_app(registry=_sample_registry(), token=token, mock=True)
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    invalid_payloads: list[dict[str, object]] = [
+        {**_valid_generate_payload(), "prompt": "   "},
+        {**_valid_generate_payload(), "base_model_id": "nonexistent-base"},
+        {**_valid_generate_payload(), "resolution": 512},
+        {
+            **_valid_generate_payload(),
+            "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
+        },
+        {
+            **_valid_generate_payload(),
+            "adapters": [
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.5},
+                {"adapter_id": "lol-splash-sdxl-lora", "strength": 0.5},
+                {"adapter_id": "anime-sdxl-lora", "strength": 0.5},
+            ],
+        },
+    ]
+    for bad in invalid_payloads:
+        resp = client.post("/v1/generate", json=bad, headers=auth)
+        assert resp.status_code == 400
+
+
+def test_worker_supports_authenticated_extension_router_for_ticket_8() -> None:
+    token = "tok-ext-score"
+    score_router = APIRouter()
+
+    @score_router.post("/score")
+    def fake_score() -> dict[str, object]:
+        return {"clip_text_score": 0.3125}
+
+    app = create_worker_app(
+        registry=_sample_registry(),
+        token=token,
+        mock=True,
+        extra_routers={"/v1": score_router},
+        extra_capabilities=("score",),
+    )
+    client = TestClient(app)
+
+    assert client.post("/v1/score").status_code == 401
+    auth = {"Authorization": f"Bearer {token}"}
+    health = client.get("/health", headers=auth).json()
+    assert health["capabilities"] == ["generate", "score"]
+
+    scored = client.post("/v1/score", headers=auth)
+    assert scored.status_code == 200
+    assert scored.json()["clip_text_score"] == pytest.approx(0.3125)
+
+
+class _FakeSdxlOutput:
+    def __init__(self, image: Image.Image) -> None:
+        self.images = [image]
+
+
+class _FakeSdxlPipeline:
+    """Deterministic fake diffusers SDXL pipeline verifying single load & LoRA hot-swaps."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[object, ...]] = []
+        self.active_adapters: list[str] = []
+        self.active_weights: list[float] = []
+        self.lora_enabled = False
+
+    def load_lora_weights(
+        self,
+        pretrained_model_name_or_path: str,
+        *,
+        adapter_name: str,
+        weight_name: str | None = None,
+    ) -> None:
+        self.events.append(("load", pretrained_model_name_or_path, adapter_name, weight_name))
+
+    def enable_lora(self) -> None:
+        self.lora_enabled = True
+        self.events.append(("enable",))
+
+    def disable_lora(self) -> None:
+        self.lora_enabled = False
+        self.active_adapters = []
+        self.active_weights = []
+        self.events.append(("disable",))
+
+    def set_adapters(self, adapter_names: list[str], adapter_weights: list[float]) -> None:
+        self.active_adapters = list(adapter_names)
+        self.active_weights = list(adapter_weights)
+        self.events.append(("set", tuple(adapter_names), tuple(adapter_weights)))
+
+    def unload_lora_weights(self) -> None:
+        self.lora_enabled = False
+        self.active_adapters = []
+        self.active_weights = []
+        self.events.append(("unload",))
+
+    def __call__(self, **kwargs: Any) -> _FakeSdxlOutput:
+        steps = int(kwargs["num_inference_steps"])
+        width = int(kwargs["width"])
+        height = int(kwargs["height"])
+        cb = kwargs.get("callback_on_step_end")
+        if cb is not None:
+            for step_i in range(steps):
+                timestep = max(1, round(1000 * (1.0 - step_i / max(steps, 1))))
+                latents = np.full((1, 4, 16, 16), float(step_i + 1) / steps, dtype=np.float32)
+                cb(self, step_i, timestep, {"latents": latents})
+
+        # Distinct color based on active adapters so test can verify swap took effect
+        color = (
+            (40, 80, 140)
+            if not self.lora_enabled
+            else (220, 120, 60)
+            if len(self.active_adapters) == 1
+            else (120, 200, 160)
+        )
+        return _FakeSdxlOutput(Image.new("RGB", (width, height), color))
+
+
+def test_sdxl_adapter_lazy_gpu_imports_single_load_lora_hotswap_and_strip(
+    tmp_path: Path,
+) -> None:
+    # Importing daedalus.inference.sdxl in CPU environment must NEVER pull diffusers/peft
+    assert "diffusers" not in sys.modules
+    assert "peft" not in sys.modules
+
+    registry = _sample_registry(tmp_path)
+    base = registry.base_models[0]
+    poke = registry.style_adapters[0]
+    lol = registry.style_adapters[1]
+    anime = registry.style_adapters[2]
+
+    # Pure helper assertions
+    hf_path, hf_kwargs = resolve_lora_load_args(anime)
+    assert hf_path == "daedalus-project/anime-sdxl-lora"
+    assert hf_kwargs == {"weight_name": "pytorch_lora_weights.safetensors"}
+
+    local_dir, local_kwargs = resolve_lora_load_args(poke)
+    assert local_dir == str(tmp_path)
+    assert local_kwargs == {"weight_name": "pokemon_sdxl_lora.safetensors"}
+
+    assert len(select_strip_step_indices(20, frame_count=5)) == 4
+
+    zero_slot = ResolvedSlot(
+        slot_index=0,
+        label="Zero",
+        base_model=base,
+        adapters=(ResolvedAdapter(adapter=poke, strength=0.0),),
+    )
+    assert plan_adapter_swap(zero_slot).use_lora is False
+
+    # Seam test: single VRAM load + single/blend LoRA hot-swap + denoising strip callback
+    factory_calls: list[SdxlAdapterConfig] = []
+    fake_pipe = _FakeSdxlPipeline()
+
+    def _factory(cfg: SdxlAdapterConfig) -> _FakeSdxlPipeline:
+        factory_calls.append(cfg)
+        return fake_pipe
+
+    adapter = SdxlCudaAdapter(base_model=base, worker_label="t4-test", pipeline_factory=_factory)
+    assert adapter.is_loaded is False
+
+    # Slot 0: bare Base Model with denoising strip enabled
+    res0 = adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(slot_index=0, label="Base", base_model=base, adapters=()),
+            prompt="a lantern forge",
+            negative_prompt="blurry",
+            seed=42,
+            steps=20,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=True,
+        )
+    )
+    assert adapter.is_loaded is True
+    assert len(factory_calls) == 1
+    assert factory_calls[0].vae_location == "madebyollin/sdxl-vae-fp16-fix"
+    assert res0.image.size == (768, 768)
+    assert res0.strip_image is not None
+    assert res0.strip_image.size == (160 * 5, 160)
+
+    # Slot 1: single Style Adapter
+    res1 = adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(
+                slot_index=1,
+                label="Pokemon",
+                base_model=base,
+                adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+            ),
+            prompt="a lantern forge",
+            negative_prompt="blurry",
+            seed=42,
+            steps=20,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    assert res1.strip_image is None
+    assert len(factory_calls) == 1  # Base Model loaded ONCE!
+
+    # Slot 2: 2-Style-Adapter blend (reuses already-loaded Pokemon + loads LoL once)
+    adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(
+                slot_index=2,
+                label="Blend",
+                base_model=base,
+                adapters=(
+                    ResolvedAdapter(adapter=poke, strength=0.6),
+                    ResolvedAdapter(adapter=lol, strength=0.5),
+                ),
+            ),
+            prompt="a lantern forge",
+            negative_prompt="blurry",
+            seed=42,
+            steps=20,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    assert len(factory_calls) == 1
+    load_events = [e for e in fake_pipe.events if e[0] == "load"]
+    assert len(load_events) == 2  # pokemon loaded once, lol loaded once
+    assert ("set", ("pokemon_sdxl_lora", "lol_splash_sdxl_lora"), (0.6, 0.5)) in fake_pipe.events
+
+    # Slot 3: back to bare Base Model -> disables LoRA cleanly
+    adapter.generate_slot(
+        SlotGenerationRequest(
+            slot=ResolvedSlot(slot_index=3, label="Base Again", base_model=base, adapters=()),
+            prompt="a lantern forge",
+            negative_prompt="blurry",
+            seed=42,
+            steps=20,
+            guidance_scale=7.5,
+            resolution=768,
+            capture_strip=False,
+        )
+    )
+    assert ("disable",) in fake_pipe.events
+
+    adapter.unload_adapters()
+    assert ("unload",) in fake_pipe.events
+    assert adapter.loaded_adapter_names == ()
+
+
+def test_cli_worker_dispatch_and_boundary_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bad_port = cli_main(["worker", "--port", "99999"])
+    err_port = capsys.readouterr().err
+    assert bad_port == 1
+    assert "invalid --port" in err_port.lower()
+
+    missing_reg = tmp_path / "missing_registry.yaml"
+    bad_reg = cli_main(["worker", "--registry", str(missing_reg), "--mock"])
+    err_reg = capsys.readouterr().err
+    assert bad_reg == 1
+    assert "cannot read file" in err_reg.lower()
+
+    captured_configs: list[WorkerConfig] = []
+
+    def _fake_launch(cfg: WorkerConfig) -> None:
+        captured_configs.append(cfg)
+
+    monkeypatch.setattr("daedalus.inference.worker.launch_worker", _fake_launch)
+    ok_code = cli_main(
+        [
+            "worker",
+            "--mock",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8123",
+            "--label",
+            "worker-alpha",
+        ]
+    )
+    assert ok_code == 0
+    assert len(captured_configs) == 1
+    cfg = captured_configs[0]
+    assert cfg.mock is True
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 8123
+    assert cfg.worker_label == "worker-alpha"
+    assert len(cfg.token) >= 24
+
+
+def test_colab_worker_notebook_is_valid_nbformat_4() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    nb_path = repo_root / "notebooks" / "colab_worker_tunnel.ipynb"
+    assert nb_path.is_file()
+
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert isinstance(nb["cells"], list)
+    assert len(nb["cells"]) >= 5
+
+    joined_source = "\n".join(
+        "".join(cell.get("source", [])) for cell in nb["cells"]
+    )
+    assert "daedalus worker" in joined_source
+    assert "cloudflared" in joined_source
+    assert '"tunnel"' in joined_source and '"--url"' in joined_source
+    assert "trycloudflare.com" in joined_source
+    assert ".[gpu]" in joined_source
+    assert "threading.Thread" in joined_source
+    assert "daemon=True" in joined_source

@@ -1,0 +1,33 @@
+# Worker Pool & Remote GPU Worker
+
+Daedalus executes live SDXL Comparisons via one or more remote HTTP **Workers** (`daedalus worker`, launched on Colab behind free Cloudflare Quick Tunnels or locally with `--mock`) managed interactively inside the local Studio UI's **Worker Pool** modal (`#worker-modal`) without restarting the app (ADR-0003).
+
+## Sub-features
+
+- `worker-http-auth` starts an authenticated FastAPI Worker (`daedalus worker --mock` or CUDA SDXL) exposing discrete short-lived HTTP endpoints (`GET /health`, `POST /v1/generate`, no SSE) that reject missing or invalid bearer tokens with HTTP `401`.
+- `worker-pool-modal` lets users add `(url, token, label)` Workers (`#worker-url-input`, `#worker-token-input`, `#worker-label-input`, `#worker-add-btn`), probe live health & latency (`[data-worker-test]`), switch primary Worker in one click (`[data-worker-activate]`), and remove Workers (`[data-worker-remove]`) via `/api/workers` without echoing raw bearer tokens back to the browser.
+- `worker-status-pill` updates `#worker-status-btn` (`#worker-status-label` + `#worker-status-dot`) live between `Local CPU` (blue), `Mock` (amber), `Connected (N)` (green), and `Workers Offline` (red).
+- `worker-auto-failover` dispatches one HTTP POST per Slot through `RemoteWorkerAdapter` and automatically fails over to the next healthy Worker on timeout, connection drop, or `5xx` — preserving already-completed Slots, emitting a `worker_failover` notice banner (`#compare-notice-banner`), and persisting the completed (or partial, if all Workers exhaust) Run on disk with per-Slot `worker_label`.
+- `colab-launcher-notebook` (`notebooks/colab_worker_tunnel.ipynb`) clones the repo, installs `.[gpu]`, downloads `cloudflared`, launches `daedalus worker`, and prints the ephemeral `https://*.trycloudflare.com` URL and session bearer token.
+
+## How to get to it (user POV)
+
+- Start Studio in Local CPU mode (`daedalus ui --mode local`) and click the pinned `Worker Pool` button (`#worker-status-btn`) at the bottom of the left sidebar.
+- Start one or more Workers (`daedalus worker --mock --port 8001 --label "Worker 1"` or `notebooks/colab_worker_tunnel.ipynb`), paste each URL and bearer token into `#worker-modal`, and run Comparisons normally.
+
+## Driving it with verify_daedalus.py
+
+Preconditions:
+
+- Launch Studio in Local CPU mode (`--mode local --seed`) and confirm `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` reports `healthy: true`.
+
+- **Verify two-Worker registration, live HTTP Compare, and real disconnect failover.** Run:
+  ```bash
+  uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-worker \
+    --state-dir "$VERIFY_DIR"
+  ```
+  `drive-worker` launches two real local `daedalus worker --mock` processes on ephemeral ports, confirms unauthenticated `GET /health` returns HTTP `401`, adds and tests both Workers in `#worker-modal` (`worker_01_modal_two_connected.png`), executes a live 3-Slot Comparison over real HTTP to Worker 1 (`worker_02_live_comparison_worker1.png`), terminates Worker 1's process to trigger real failover during a second 3-Slot Comparison to Worker 2 (`worker_03_failover_to_worker2.png`), inspects the updated Offline/Primary modal state (`worker_04_modal_after_failover.png`), verifies both remote Runs on disk, and cleanly stops both Worker PIDs while preserving `$VERIFY_DIR/proof/`.
+
+## Gotchas
+
+- Real CUDA SDXL 1.0 inference requires a CUDA GPU and `[gpu]` extras (`pip install -e '.[gpu]'`); local verification uses `--mock` Workers over real HTTP sockets to exercise the full auth, serialization, pool, UI, and failover paths without GPU hardware.

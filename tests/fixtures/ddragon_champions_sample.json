@@ -1,0 +1,51 @@
+{
+  "type": "champion",
+  "format": "full",
+  "version": "14.23.1",
+  "data": {
+    "Ahri": {
+      "id": "Ahri",
+      "key": "103",
+      "name": "Ahri",
+      "title": "the Nine-Tailed Fox",
+      "tags": ["Mage", "Assassin"],
+      "skins": [
+        {"id": "103000", "num": 0, "name": "default", "chromas": false},
+        {"id": "103001", "num": 1, "name": "Dynasty Ahri", "chromas": false},
+        {"id": "103015", "num": 15, "name": "Spirit Blossom Ahri", "chromas": true}
+      ]
+    },
+    "Jinx": {
+      "id": "Jinx",
+      "key": "222",
+      "name": "Jinx",
+      "title": "the Loose Cannon",
+      "tags": ["Marksman"],
+      "skins": [
+        {"id": "222000", "num": 0, "name": "default", "chromas": false},
+        {"id": "222004", "num": 4, "name": "Star Guardian Jinx", "chromas": false}
+      ]
+    },
+    "Yasuo": {
+      "id": "Yasuo",
+      "key": "157",
+      "name": "Yasuo",
+      "title": "the Unforgiven",
+      "tags": ["Fighter", "Assassin"],
+      "skins": [
+        {"id": "157000", "num": 0, "name": "default", "chromas": false},
+        {"id": "157002", "num": 2, "name": "PROJECT: Yasuo", "chromas": false}
+      ]
+    },
+    "Thresh": {
+      "id": "Thresh",
+      "key": "412",
+      "name": "Thresh",
+      "title": "the Chain Warden",
+      "tags": ["Support", "Tank"],
+      "skins": [
+        {"id": "412000", "num": 0, "name": "default", "chromas": false}
+      ]
+    }
+  }
+}

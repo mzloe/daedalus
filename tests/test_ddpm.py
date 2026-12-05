@@ -1,0 +1,631 @@
+"""Seam #2 tests for Stage 1 from-scratch DDPM math, U-Net, trainer, DDIM sampler, and API."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from daedalus.ddpm import (
+    DdpmError,
+    DdpmUNet,
+    build_ddim_timesteps,
+    build_noise_schedule,
+    count_parameters,
+    ddim_reverse_step,
+    q_sample,
+)
+
+
+def test_noise_schedules_linear_and_cosine_monotonic_bounds() -> None:
+    for kind in ("linear", "cosine"):
+        schedule = build_noise_schedule(kind, timesteps=1000)
+        assert schedule.kind == kind
+        assert schedule.timesteps == 1000
+        assert len(schedule.betas) == 1000
+        assert len(schedule.alphas) == 1000
+        assert len(schedule.alpha_bars) == 1000
+
+        # Betas strictly in (0, 1) and alphas = 1 - betas
+        assert all(0.0 < b < 1.0 for b in schedule.betas)
+        assert all(
+            pytest.approx(1.0 - b) == a
+            for b, a in zip(schedule.betas, schedule.alphas, strict=True)
+        )
+
+        # Alpha-bars strictly monotonically decreasing in (0, 1)
+        assert schedule.alpha_bars[0] < 1.0
+        assert schedule.alpha_bars[-1] > 0.0
+        assert all(
+            schedule.alpha_bars[i] > schedule.alpha_bars[i + 1]
+            for i in range(schedule.timesteps - 1)
+        )
+        # Late timesteps carry almost pure noise
+        assert schedule.alpha_bars[-1] < 0.01
+
+    with pytest.raises(DdpmError):
+        build_noise_schedule("linear", timesteps=1)
+    with pytest.raises(DdpmError):
+        build_noise_schedule("unknown", timesteps=100)  # type: ignore[arg-type]
+
+
+def test_forward_q_sample_matches_expected_signal_and_noise_stats() -> None:
+    schedule = build_noise_schedule("cosine", timesteps=1000)
+    x0 = torch.ones((64, 3, 16, 16), dtype=torch.float32)
+
+    gen_early = torch.Generator().manual_seed(123)
+    t_early = torch.zeros((64,), dtype=torch.long)
+    x_early, _ = q_sample(schedule, x0, t_early, noise=torch.randn(x0.shape, generator=gen_early))
+    # At t=0, signal dominates: mean close to +1.0, small variance
+    assert abs(float(x_early.mean()) - 1.0) < 0.05
+    assert float(x_early.std()) < 0.15
+
+    gen_late = torch.Generator().manual_seed(456)
+    t_late = torch.full((64,), 999, dtype=torch.long)
+    x_late, _ = q_sample(schedule, x0, t_late, noise=torch.randn(x0.shape, generator=gen_late))
+    # At t=999, noise dominates: mean near 0.0, std near 1.0
+    assert abs(float(x_late.mean())) < 0.1
+    assert abs(float(x_late.std()) - 1.0) < 0.1
+
+
+def test_ddim_timesteps_and_deterministic_reverse_step() -> None:
+    steps = build_ddim_timesteps(1000, 50)
+    assert len(steps) == 50
+    assert steps[0] == 999
+    assert steps[-1] == 0
+    assert all(steps[i] > steps[i + 1] for i in range(len(steps) - 1))
+
+    schedule = build_noise_schedule("cosine", timesteps=1000)
+    x_t = torch.randn((2, 3, 16, 16), generator=torch.Generator().manual_seed(7))
+    eps = torch.randn((2, 3, 16, 16), generator=torch.Generator().manual_seed(8))
+    prev_a = ddim_reverse_step(schedule, x_t, eps, t_cur=500, t_prev=480, eta=0.0)
+    prev_b = ddim_reverse_step(schedule, x_t, eps, t_cur=500, t_prev=480, eta=0.0)
+    assert torch.equal(prev_a, prev_b)
+    assert torch.isfinite(prev_a).all()
+
+    with pytest.raises(DdpmError):
+        build_ddim_timesteps(100, 0)
+    with pytest.raises(DdpmError):
+        build_ddim_timesteps(100, 101)
+
+
+def test_unet_parameter_budget_and_channel_shapes() -> None:
+    model_1ch = DdpmUNet(in_channels=1, base_channels=64)
+    model_3ch = DdpmUNet(in_channels=3, base_channels=64)
+
+    params_1ch = count_parameters(model_1ch)
+    params_3ch = count_parameters(model_3ch)
+    # Spec requires readable ~2-4M parameter U-Net at default channel width
+    assert 2_000_000 <= params_1ch <= 4_000_000
+    assert 2_000_000 <= params_3ch <= 4_000_000
+
+    x1 = torch.randn((2, 1, 32, 32))
+    t = torch.tensor([0, 500], dtype=torch.long)
+    out1 = model_1ch(x1, t)
+    assert out1.shape == (2, 1, 32, 32)
+    assert torch.isfinite(out1).all()
+
+    x3 = torch.randn((2, 3, 32, 32))
+    out3 = model_3ch(x3, t)
+    assert out3.shape == (2, 3, 32, 32)
+    assert torch.isfinite(out3).all()
+
+    # Tiny base_channels works cleanly for fast offline smoke tests
+    tiny = DdpmUNet(in_channels=3, base_channels=16)
+    out_tiny = tiny(x3, t)
+    assert out_tiny.shape == (2, 3, 32, 32)
+    assert count_parameters(tiny) < 400_000
+
+
+def test_checkpoint_save_load_roundtrip_and_discovery(tmp_path: Path) -> None:
+    from daedalus.ddpm import (
+        ScratchCheckpointMeta,
+        discover_checkpoints,
+        load_scratch_checkpoint,
+        save_scratch_checkpoint,
+    )
+    from daedalus.registry import ArtifactSource, Registry, ScratchCheckpoint
+
+    model = DdpmUNet(in_channels=3, base_channels=16)
+    meta = ScratchCheckpointMeta(
+        in_channels=3,
+        image_size=32,
+        base_channels=16,
+        noise_schedule="cosine",
+        timesteps=1000,
+        epoch=5,
+        dataset="pixel_sprites",
+        loss=0.1425,
+        name="Pixel Sprites Smoke E5",
+    )
+    ckpt_path = tmp_path / "checkpoints" / "epoch_005.pt"
+    saved_path = save_scratch_checkpoint(ckpt_path, model, meta)
+    assert saved_path == ckpt_path
+    assert ckpt_path.is_file()
+
+    loaded_model, loaded_meta = load_scratch_checkpoint(ckpt_path, device="cpu")
+    assert loaded_meta == meta
+
+    x = torch.randn((2, 3, 32, 32), generator=torch.Generator().manual_seed(99))
+    t = torch.tensor([10, 400], dtype=torch.long)
+    model.eval()
+    with torch.no_grad():
+        assert torch.allclose(model(x, t), loaded_model(x, t))
+
+    registry = Registry(
+        base_models=(),
+        style_adapters=(),
+        scratch_checkpoints=(
+            ScratchCheckpoint(
+                id="missing-remote",
+                name="Missing Remote Checkpoint",
+                dataset="pixel_sprites",
+                epoch=50,
+                in_channels=3,
+                image_size=32,
+                noise_schedule="cosine",
+                timesteps=1000,
+                source=ArtifactSource(kind="gdrive", location="/content/drive/missing.pt"),
+            ),
+        ),
+    )
+    discovered = discover_checkpoints(registry, checkpoints_dirs=[tmp_path / "checkpoints"])
+    assert len(discovered) == 2
+    by_avail = {c.available: c for c in discovered}
+    assert by_avail[True].epoch == 5
+    assert by_avail[True].resolved_path == ckpt_path.resolve()
+    assert by_avail[False].id == "missing-remote"
+
+    with pytest.raises(DdpmError):
+        load_scratch_checkpoint(tmp_path / "nonexistent.pt")
+
+
+def test_training_step_finite_loss_and_milestone_training(tmp_path: Path) -> None:
+    from daedalus.ddpm import (
+        load_scratch_checkpoint,
+        make_synthetic_dataset,
+        train_ddpm,
+        train_ddpm_step,
+    )
+    from daedalus.registry import DdpmConfig
+
+    ds = make_synthetic_dataset(in_channels=1, image_size=32, num_samples=16, seed=42)
+    batch = torch.stack([ds[i] for i in range(4)], dim=0)
+    assert batch.shape == (4, 1, 32, 32)
+    assert float(batch.min()) >= -1.0 and float(batch.max()) <= 1.0
+
+    schedule = build_noise_schedule("linear", timesteps=1000)
+    model = DdpmUNet(in_channels=1, base_channels=16)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    loss = train_ddpm_step(
+        model,
+        opt,
+        schedule,
+        batch,
+        device=torch.device("cpu"),
+        generator=torch.Generator().manual_seed(42),
+    )
+    assert loss > 0.0 and torch.isfinite(torch.tensor(loss))
+
+    cfg = DdpmConfig(
+        name="smoke-fashion",
+        dataset="fashion_mnist",
+        in_channels=1,
+        image_size=32,
+        noise_schedule="cosine",
+        timesteps=1000,
+        ddim_steps=10,
+        epochs=2,
+        batch_size=8,
+        learning_rate=2e-4,
+        milestone_epochs=(1, 2),
+        output_dir=str(tmp_path / "out_ckpts"),
+        base_channels=16,
+        seed=42,
+    )
+    summary = train_ddpm(
+        cfg,
+        device="cpu",
+        synthetic=True,
+        synthetic_samples=16,
+        max_batches_per_epoch=2,
+    )
+    assert summary.epochs_completed == 2
+    assert len(summary.milestone_paths) == 2
+    assert all(p.is_file() for p in summary.milestone_paths)
+    assert summary.final_loss > 0.0
+
+    _, meta1 = load_scratch_checkpoint(summary.milestone_paths[0])
+    _, meta2 = load_scratch_checkpoint(summary.milestone_paths[1])
+    assert (meta1.epoch, meta2.epoch) == (1, 2)
+    assert meta1.noise_schedule == "cosine"
+
+
+def test_ddim_fixed_seed_determinism_and_denoising_strip_capture(tmp_path: Path) -> None:
+    from daedalus.ddpm import (
+        ScratchCheckpointMeta,
+        sample_checkpoint,
+        save_scratch_checkpoint,
+    )
+
+    model = DdpmUNet(in_channels=3, base_channels=16)
+    meta = ScratchCheckpointMeta(
+        in_channels=3,
+        image_size=32,
+        base_channels=16,
+        noise_schedule="cosine",
+        timesteps=1000,
+        epoch=10,
+        dataset="pixel_sprites",
+        loss=0.2,
+    )
+    ckpt_path = save_scratch_checkpoint(tmp_path / "epoch_010.pt", model, meta)
+
+    res_a = sample_checkpoint(
+        ckpt_path,
+        ddim_steps=12,
+        seed=1234,
+        grid_rows=2,
+        grid_cols=2,
+        capture_strip=True,
+        strip_frames=7,
+    )
+    res_b = sample_checkpoint(
+        ckpt_path,
+        ddim_steps=12,
+        seed=1234,
+        grid_rows=2,
+        grid_cols=2,
+        capture_strip=True,
+        strip_frames=7,
+    )
+    res_diff = sample_checkpoint(
+        ckpt_path,
+        ddim_steps=12,
+        seed=9999,
+        grid_rows=2,
+        grid_cols=2,
+        capture_strip=False,
+    )
+
+    # Identical seeds produce byte-identical grid and strip images
+    assert res_a.grid_image.tobytes() == res_b.grid_image.tobytes()
+    assert res_a.strip_image is not None and res_b.strip_image is not None
+    assert res_a.strip_image.tobytes() == res_b.strip_image.tobytes()
+    assert res_a.grid_image.tobytes() != res_diff.grid_image.tobytes()
+
+    # Strip is wide (horizontal multi-panel progression from noisy t to clean t=0)
+    assert res_a.strip_image.width > res_a.strip_image.height * 3
+    assert len(res_a.strip_timesteps) == 7
+    assert res_a.strip_timesteps[0] == 999
+    assert res_a.strip_timesteps[-1] == 0
+    assert res_diff.strip_image is None
+
+
+def test_image_folder_dataset_loads_rgb_sprites(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from daedalus.ddpm import ImageFolderDataset
+
+    sprites_dir = tmp_path / "sprites"
+    sprites_dir.mkdir()
+    for idx, rgb in enumerate(((255, 0, 0), (0, 255, 0), (0, 0, 255))):
+        Image.new("RGB", (16, 16), rgb).save(sprites_dir / f"sprite_{idx}.png")
+
+    ds = ImageFolderDataset(sprites_dir, in_channels=3, image_size=32)
+    assert len(ds) == 3
+    sample = ds[0]
+    assert sample.shape == (3, 32, 32)
+    assert float(sample[0].mean()) == pytest.approx(1.0, abs=1e-4)
+    assert float(sample[1].mean()) == pytest.approx(-1.0, abs=1e-4)
+
+
+def test_cli_ddpm_train_and_sample_end_to_end(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from daedalus.cli import main
+    from daedalus.runs import list_runs, resolve_run_asset
+
+    cfg_path = tmp_path / "ddpm_smoke.yaml"
+    ckpt_dir = tmp_path / "ckpts"
+    cfg_path.write_text(
+        f"""
+name: cli-smoke-sprites
+dataset: pixel_sprites
+in_channels: 3
+image_size: 32
+noise_schedule: cosine
+timesteps: 1000
+ddim_steps: 8
+epochs: 2
+batch_size: 8
+learning_rate: 0.0002
+milestone_epochs: [1, 2]
+base_channels: 16
+seed: 42
+output_dir: {ckpt_dir}
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    train_rc = main(
+        [
+            "ddpm",
+            "train",
+            "--config",
+            str(cfg_path),
+            "--device",
+            "cpu",
+            "--synthetic",
+            "--synthetic-samples",
+            "16",
+            "--max-batches",
+            "2",
+        ]
+    )
+    train_out = capsys.readouterr()
+    assert train_rc == 0
+    assert "OK ddpm train" in train_out.out
+    e1 = ckpt_dir / "epoch_001.pt"
+    e2 = ckpt_dir / "epoch_002.pt"
+    assert e1.is_file() and e2.is_file()
+
+    # Sample single checkpoint to explicit PNG + strip
+    out_png = tmp_path / "out" / "sample.png"
+    sample_rc = main(
+        [
+            "ddpm",
+            "sample",
+            "--checkpoint",
+            str(e2),
+            "--steps",
+            "8",
+            "--seed",
+            "7",
+            "--grid",
+            "2x2",
+            "--output",
+            str(out_png),
+        ]
+    )
+    sample_out = capsys.readouterr()
+    assert sample_rc == 0
+    assert "OK ddpm sample" in sample_out.out
+    assert out_png.is_file()
+    assert (tmp_path / "out" / "sample_strip.png").is_file()
+
+    # Sample two checkpoints and persist canonical DDPM Run
+    runs_dir = tmp_path / "runs"
+    run_rc = main(
+        [
+            "ddpm",
+            "sample",
+            "--checkpoint",
+            str(e1),
+            "--checkpoint",
+            str(e2),
+            "--steps",
+            "8",
+            "--seed",
+            "42",
+            "--grid",
+            "2x2",
+            "--runs-dir",
+            str(runs_dir),
+        ]
+    )
+    run_out = capsys.readouterr()
+    assert run_rc == 0
+    assert "saved Run" in run_out.out
+    saved_runs = list_runs(runs_dir=runs_dir)
+    assert len(saved_runs) == 1
+    rec = saved_runs[0]
+    assert rec.manifest.kind == "ddpm"
+    assert len(rec.manifest.slots) == 2
+    for slot_out in rec.manifest.slots:
+        assert resolve_run_asset(rec, slot_out.image_relpath).is_file()
+        assert slot_out.strip_relpath is not None
+        assert resolve_run_asset(rec, slot_out.strip_relpath).is_file()
+
+
+def test_api_ddpm_checkpoints_and_compare_persists_run(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from daedalus.ddpm import ScratchCheckpointMeta, save_scratch_checkpoint
+    from daedalus.runs import list_runs
+    from daedalus.ui import StudioConfig, create_studio_app
+
+    ckpt_dir = tmp_path / "checkpoints"
+    for epoch in (1, 3):
+        model = DdpmUNet(in_channels=3, base_channels=16)
+        meta = ScratchCheckpointMeta(
+            in_channels=3,
+            image_size=32,
+            base_channels=16,
+            noise_schedule="cosine",
+            timesteps=1000,
+            epoch=epoch,
+            dataset="pixel_sprites",
+            loss=0.5 / epoch,
+            name=f"Pixel Sprites Smoke (Epoch {epoch})",
+        )
+        save_scratch_checkpoint(ckpt_dir / f"epoch_{epoch:03d}.pt", model, meta)
+
+    reg_path = tmp_path / "registry.yaml"
+    reg_path.write_text(
+        """
+base_models:
+  - id: sdxl-base-1.0
+    name: SDXL Base
+    source:
+      kind: huggingface
+      location: stabilityai/stable-diffusion-xl-base-1.0
+style_adapters: []
+scratch_checkpoints:
+  - id: remote-only-e50
+    name: Remote Colab Checkpoint (Epoch 50)
+    dataset: pixel_sprites
+    epoch: 50
+    in_channels: 3
+    image_size: 32
+    noise_schedule: cosine
+    timesteps: 1000
+    source:
+      kind: gdrive
+      location: /content/drive/missing.pt
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    runs_dir = tmp_path / "runs"
+    showcase_dir = runs_dir / "showcase"
+    config = StudioConfig(
+        mode="local",
+        registry_path=reg_path,
+        runs_dir=runs_dir,
+        showcase_dir=showcase_dir,
+        checkpoints_dirs=(ckpt_dir,),
+    )
+    app = create_studio_app(config)
+    client = TestClient(app)
+
+    # 1. GET /api/ddpm/checkpoints discovers both local .pt files plus registry entry
+    list_resp = client.get("/api/ddpm/checkpoints")
+    assert list_resp.status_code == 200
+    listing = list_resp.json()
+    assert listing["available_count"] == 2
+    assert listing["total_count"] == 3
+    ready_ids = [c["id"] for c in listing["checkpoints"] if c["available"]]
+    assert len(ready_ids) == 2
+
+    # 2. Boundary checks reject <2 checkpoints, duplicates, and unavailable checkpoints
+    assert (
+        client.post("/api/ddpm/compare", json={"checkpoint_ids": [ready_ids[0]]}).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/ddpm/compare",
+            json={"checkpoint_ids": [ready_ids[0], ready_ids[0]]},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/ddpm/compare",
+            json={"checkpoint_ids": [ready_ids[0], "remote-only-e50"]},
+        ).status_code
+        == 400
+    )
+
+    # 3. Valid 2-checkpoint comparison executes on CPU, persists Run, and serves PNGs + strips
+    cmp_resp = client.post(
+        "/api/ddpm/compare",
+        json={
+            "checkpoint_ids": ready_ids,
+            "seed": 42,
+            "ddim_steps": 8,
+            "grid_size": "2x2",
+            "capture_strip": True,
+        },
+    )
+    assert cmp_resp.status_code == 200
+    detail = cmp_resp.json()
+    assert detail["kind"] == "ddpm"
+    assert len(detail["slots"]) == 2
+    assert len(detail["strips"]) == 2
+    assert detail["parameters"]["seed"] == 42
+    assert detail["parameters"]["steps"] == 8
+
+    for slot in detail["slots"]:
+        img_resp = client.get(slot["image_url"])
+        assert img_resp.status_code == 200
+        assert img_resp.headers["content-type"].startswith("image/png")
+
+    for strip in detail["strips"]:
+        strip_resp = client.get(strip["strip_url"])
+        assert strip_resp.status_code == 200
+        assert strip_resp.headers["content-type"].startswith("image/png")
+
+    # Persisted on disk and immediately visible in /api/runs
+    on_disk = list_runs(runs_dir=runs_dir, showcase_dir=showcase_dir)
+    assert len(on_disk) == 1
+    assert on_disk[0].manifest.run_id == detail["run_id"]
+    runs_api = client.get("/api/runs", params={"kind": "ddpm"}).json()
+    assert runs_api["filtered_count"] == 1
+
+
+def test_stage1_colab_notebook_is_valid_nbformat4() -> None:
+    import json
+
+    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "stage1_ddpm_training.ipynb"
+    assert nb_path.is_file()
+    data = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert data["nbformat"] == 4
+    assert len(data["cells"]) >= 5
+    joined_sources = "\n".join("".join(cell.get("source", [])) for cell in data["cells"])
+    assert "daedalus ddpm train" in joined_sources
+    assert "ddpm_{DATASET}.yaml" in joined_sources
+    assert "CHECKPOINT_DIR" in joined_sources
+    assert 'Path("checkpoints/ddpm_pixel_sprites")' not in joined_sources
+
+
+def test_cross_dataset_ddpm_comparison_title_lists_all_datasets(tmp_path: Path) -> None:
+    from daedalus.ddpm import (
+        ScratchCheckpointMeta,
+        compare_checkpoints_and_save_run,
+        save_scratch_checkpoint,
+    )
+
+    fashion_ckpt = tmp_path / "fashion_e1.pt"
+    sprites_ckpt = tmp_path / "sprites_e1.pt"
+
+    m1 = DdpmUNet(in_channels=1, base_channels=8)
+    save_scratch_checkpoint(
+        fashion_ckpt,
+        model=m1,
+        meta=ScratchCheckpointMeta(
+            name="Fashion E1",
+            dataset="fashion_mnist",
+            epoch=1,
+            in_channels=1,
+            image_size=16,
+            noise_schedule="cosine",
+            timesteps=20,
+            base_channels=8,
+            loss=0.1,
+        ),
+    )
+    m2 = DdpmUNet(in_channels=3, base_channels=8)
+    save_scratch_checkpoint(
+        sprites_ckpt,
+        model=m2,
+        meta=ScratchCheckpointMeta(
+            name="Sprites E1",
+            dataset="pixel_sprites",
+            epoch=1,
+            in_channels=3,
+            image_size=16,
+            noise_schedule="cosine",
+            timesteps=20,
+            base_channels=8,
+            loss=0.1,
+        ),
+    )
+
+    record, _ = compare_checkpoints_and_save_run(
+        [
+            ("fashion-e1", "Fashion E1", fashion_ckpt),
+            ("sprites-e1", "Sprites E1", sprites_ckpt),
+        ],
+        runs_dir=tmp_path / "runs",
+        ddim_steps=4,
+        seed=7,
+        grid_size="1x1",
+        capture_strip=False,
+    )
+    assert record.manifest.title == "Scratch DDPM Fashion-MNIST + Pixel Sprites (E1 vs E1)"

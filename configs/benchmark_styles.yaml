@@ -1,0 +1,50 @@
+# Fixed prompt-suite Benchmark comparing Base Model, single Style Adapters, and a blend.
+name: style-tradeoff-suite-v1
+seed: 2026
+steps: 25
+guidance_scale: 7.5
+resolution: 1024
+
+prompts:
+  - id: flame-fox
+    prompt: a mystical flame-tailed fox crouching on a mossy cliff at twilight
+    negative_prompt: blurry, watermark, low contrast, deformed
+    category: creature
+  - id: storm-knight
+    prompt: an armored storm knight wielding a glowing spear in driving rain
+    negative_prompt: blurry, watermark, low contrast, deformed
+    category: character
+  - id: sky-citadel
+    prompt: a floating crystal citadel above golden clouds at sunrise
+    negative_prompt: blurry, watermark, low contrast, deformed
+    category: environment
+  - id: alchemist-owl
+    prompt: a wise mechanical owl perched beside glowing potion vials
+    negative_prompt: blurry, watermark, low contrast, deformed
+    category: creature
+  - id: harbor-duel
+    prompt: two cloaked duelists facing off on a lantern-lit wooden pier
+    negative_prompt: blurry, watermark, low contrast, deformed
+    category: scene
+
+slots:
+  - label: SDXL Base
+    base_model_id: sdxl-base-1.0
+    adapters: []
+  - label: Pokemon (0.8)
+    base_model_id: sdxl-base-1.0
+    adapters:
+      - adapter_id: pokemon-sdxl-lora
+        strength: 0.8
+  - label: LoL Splash (0.8)
+    base_model_id: sdxl-base-1.0
+    adapters:
+      - adapter_id: lol-splash-sdxl-lora
+        strength: 0.8
+  - label: Pokemon + LoL Blend (0.5 / 0.5)
+    base_model_id: sdxl-base-1.0
+    adapters:
+      - adapter_id: pokemon-sdxl-lora
+        strength: 0.5
+      - adapter_id: lol-splash-sdxl-lora
+        strength: 0.5

@@ -1,0 +1,16 @@
+# Stage 1 from-scratch DDPM RGB Colab T4 configuration (3-channel 32x32 Pixel Sprites).
+name: ddpm-pixel-sprites-cosine
+dataset: pixel_sprites
+in_channels: 3
+image_size: 32
+noise_schedule: cosine
+timesteps: 1000
+ddim_steps: 50
+epochs: 50
+batch_size: 64
+learning_rate: 0.0002
+milestone_epochs: [5, 15, 30, 50]
+base_channels: 64
+max_batches_per_epoch: null
+seed: 42
+output_dir: checkpoints/ddpm_pixel_sprites
