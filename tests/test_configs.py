@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from daedalus.registry import (
     load_benchmark_config,
     load_ddpm_config,
     load_lora_config,
+    load_registry,
     parse_benchmark_config,
     parse_ddpm_config,
     parse_lora_config,
@@ -25,6 +27,9 @@ from daedalus.registry import (
     validate_benchmark_against_registry,
     validate_lora_against_registry,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIGS_DIR = REPO_ROOT / "configs"
 
 
 def test_load_ddpm_config_parses_valid_yaml(tmp_path: Path) -> None:
@@ -404,4 +409,83 @@ def test_validate_benchmark_against_registry_rejects_mismatched_adapter_base_mod
         issue.path == "slots[0].adapters[0].adapter_id"
         and "targets Base Model 'sdxl-base-1.0'" in issue.message
         for issue in exc_info.value.issues
+    )
+
+
+def test_real_registry_yaml_loads_and_style_adapter_centroids_exist_on_disk() -> None:
+    registry = load_registry(CONFIGS_DIR / "registry.yaml")
+    assert registry.base_models
+    assert registry.style_adapters
+    assert registry.scratch_checkpoints
+
+    for adapter in registry.style_adapters:
+        assert adapter.centroid_path, (
+            f"Style Adapter '{adapter.id}' in configs/registry.yaml is missing centroid_path"
+        )
+        centroid_file = REPO_ROOT / adapter.centroid_path
+        assert centroid_file.is_file(), (
+            f"Style Adapter '{adapter.id}' centroid_path does not exist on disk: {centroid_file}"
+        )
+        payload = json.loads(centroid_file.read_text(encoding="utf-8"))
+        assert isinstance(payload, dict) and payload, (
+            f"Centroid JSON for '{adapter.id}' must be a non-empty JSON object: {centroid_file}"
+        )
+
+
+def test_all_real_ddpm_yaml_configs_load_cleanly() -> None:
+    ddpm_paths = sorted(CONFIGS_DIR.glob("ddpm_*.yaml"))
+    assert ddpm_paths, f"Expected ddpm_*.yaml configs under {CONFIGS_DIR}"
+    for cfg_path in ddpm_paths:
+        cfg = load_ddpm_config(cfg_path)
+        assert cfg.name
+        assert cfg.epochs >= 1
+
+
+def test_all_real_lora_yaml_configs_load_and_match_registry_entries() -> None:
+    registry = load_registry(CONFIGS_DIR / "registry.yaml")
+    adapters_by_id = {adapter.id: adapter for adapter in registry.style_adapters}
+
+    lora_paths = sorted(CONFIGS_DIR.glob("lora_*.yaml"))
+    assert lora_paths, f"Expected lora_*.yaml configs under {CONFIGS_DIR}"
+
+    for cfg_path in lora_paths:
+        cfg = load_lora_config(cfg_path)
+        validate_lora_against_registry(cfg, registry)
+
+        assert cfg.adapter_id in adapters_by_id, (
+            f"{cfg_path.name} adapter_id='{cfg.adapter_id}' is missing from configs/registry.yaml"
+        )
+        adapter = adapters_by_id[cfg.adapter_id]
+        assert cfg.base_model_id == adapter.base_model_id, (
+            f"{cfg_path.name} base_model_id='{cfg.base_model_id}' does not match "
+            f"registry.yaml StyleAdapter '{adapter.id}' base_model_id='{adapter.base_model_id}'"
+        )
+        assert cfg.trigger_word == adapter.trigger_word, (
+            f"{cfg_path.name} trigger_word={cfg.trigger_word!r} does not match "
+            f"registry.yaml StyleAdapter '{adapter.id}' trigger_word={adapter.trigger_word!r}"
+        )
+
+
+def test_real_benchmark_styles_yaml_loads_and_cross_validates_against_registry() -> None:
+    registry = load_registry(CONFIGS_DIR / "registry.yaml")
+    benchmark_paths = sorted(CONFIGS_DIR.glob("benchmark_*.yaml"))
+    assert benchmark_paths, f"Expected benchmark_*.yaml configs under {CONFIGS_DIR}"
+
+    for cfg_path in benchmark_paths:
+        cfg = load_benchmark_config(cfg_path)
+        validate_benchmark_against_registry(cfg, registry)
+        assert cfg.prompts
+        assert cfg.slots
+
+
+def test_every_yaml_file_in_configs_directory_is_validated() -> None:
+    all_yaml_names = {p.name for p in CONFIGS_DIR.glob("*.yaml")}
+    covered = (
+        {"registry.yaml"}
+        | {p.name for p in CONFIGS_DIR.glob("ddpm_*.yaml")}
+        | {p.name for p in CONFIGS_DIR.glob("lora_*.yaml")}
+        | {p.name for p in CONFIGS_DIR.glob("benchmark_*.yaml")}
+    )
+    assert all_yaml_names == covered, (
+        f"Uncovered YAML files in configs/: {sorted(all_yaml_names - covered)}"
     )
