@@ -13,11 +13,8 @@ Follows ADR-0001 and ADR-0003:
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hmac
 import inspect
-import io
 import math
 import secrets
 import time
@@ -46,6 +43,7 @@ from daedalus.inference.records import (
 )
 from daedalus.inference.sdxl import SdxlCudaAdapter
 from daedalus.registry import BaseModel, Registry, StyleAdapter, load_registry
+from daedalus.workers.codec import decode_image_base64_png, encode_image_base64_png
 
 if TYPE_CHECKING:
     from daedalus.evaluation.records import ClipScorer
@@ -112,28 +110,6 @@ def make_bearer_auth_dependency(expected_token: str) -> Callable[..., None]:
             )
 
     return _require_bearer_auth
-
-
-def encode_image_base64_png(image: Image.Image) -> str:
-    """Encode a PIL Image as a base64 PNG string for JSON transport."""
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
-
-
-def decode_image_base64_png(encoded: str) -> Image.Image:
-    """Decode a base64 PNG string back into an RGB PIL Image."""
-    if not isinstance(encoded, str) or not encoded.strip():
-        raise InferenceError("Worker response image payload must be a non-empty base64 string.")
-    try:
-        raw_bytes = base64.b64decode(encoded.encode("ascii"), validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise InferenceError(f"Invalid base64 PNG image payload from Worker: {exc}") from exc
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            return img.convert("RGB")
-    except Exception as exc:
-        raise InferenceError(f"Failed to decode PNG image from Worker: {exc}") from exc
 
 
 def serialize_slot_request(request: SlotGenerationRequest) -> dict[str, object]:
@@ -357,14 +333,20 @@ def parse_slot_result_payload(
     image_b64 = payload.get("image_png_base64")
     if not isinstance(image_b64, str):
         raise InferenceError("Worker response missing 'image_png_base64'.")
-    image = decode_image_base64_png(image_b64)
+    try:
+        image = decode_image_base64_png(image_b64)
+    except ValueError as exc:
+        raise InferenceError(str(exc)) from exc
 
     strip_b64 = payload.get("strip_png_base64")
     strip_image: Image.Image | None = None
     if strip_b64 is not None:
         if not isinstance(strip_b64, str):
             raise InferenceError("Worker response 'strip_png_base64' must be a string or null.")
-        strip_image = decode_image_base64_png(strip_b64)
+        try:
+            strip_image = decode_image_base64_png(strip_b64)
+        except ValueError as exc:
+            raise InferenceError(str(exc)) from exc
 
     elapsed_raw = payload.get("elapsed_seconds", 0.0)
     elapsed_seconds = (

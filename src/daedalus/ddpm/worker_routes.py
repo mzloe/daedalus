@@ -25,7 +25,6 @@ from daedalus.ddpm.records import (
 )
 from daedalus.ddpm.sampler import parse_grid_spec, sample_checkpoint
 from daedalus.ddpm.worker_io import resolve_worker_checkpoint_path, sample_checkpoint_mock
-from daedalus.inference.worker import decode_image_base64_png, encode_image_base64_png
 from daedalus.registry import (
     ChannelCount,
     NoiseScheduleKind,
@@ -33,6 +32,7 @@ from daedalus.registry import (
     ScratchCheckpoint,
     find_scratch_checkpoint,
 )
+from daedalus.workers.codec import decode_image_base64_png, encode_image_base64_png
 
 _VALID_SCHEDULES: frozenset[str] = frozenset({"linear", "cosine"})
 
@@ -148,7 +148,10 @@ def parse_ddpm_sample_result(
     grid_b64 = payload.get("grid_png_b64")
     if not isinstance(grid_b64, str) or not grid_b64.strip():
         raise DdpmError("Worker DDPM response missing grid_png_b64.")
-    grid_image = decode_image_base64_png(grid_b64)
+    try:
+        grid_image = decode_image_base64_png(grid_b64)
+    except ValueError as exc:
+        raise DdpmError(str(exc)) from exc
 
     strip_b64 = payload.get("strip_png_b64")
     strip_image: Image.Image | None = None
@@ -156,7 +159,10 @@ def parse_ddpm_sample_result(
         if not isinstance(strip_b64, str):
             raise DdpmError("Worker DDPM response 'strip_png_b64' must be a string or null.")
         if strip_b64.strip():
-            strip_image = decode_image_base64_png(strip_b64)
+            try:
+                strip_image = decode_image_base64_png(strip_b64)
+            except ValueError as exc:
+                raise DdpmError(str(exc)) from exc
 
     raw_meta = payload.get("metadata")
     if not isinstance(raw_meta, Mapping):

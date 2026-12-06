@@ -26,7 +26,6 @@ from daedalus.evaluation.records import (
     ClipScoreRequest,
     ClipScoreResult,
     EvaluationError,
-    ScoreWorkerPoolExhaustedError,
 )
 from daedalus.evaluation.scorers import (
     DEFAULT_SCORE_TIMEOUT_SECONDS,
@@ -56,7 +55,6 @@ __all__ = [
     "MockClipScorer",
     "OpenClipScorer",
     "RemoteWorkerClipScorer",
-    "ScoreWorkerPoolExhaustedError",
     "aggregate_benchmark_scores",
     "benchmark_outcome_to_manifest",
     "combine_weighted_centroids",

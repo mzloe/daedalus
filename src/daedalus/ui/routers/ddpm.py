@@ -20,11 +20,10 @@ from daedalus.ddpm import (
     resolve_ddpm_execution_target,
 )
 from daedalus.evaluation import resolve_centroid_base_dir
-from daedalus.inference import healthy_worker_count
 from daedalus.registry import Registry
 from daedalus.ui.presenter import serialize_run_detail
 from daedalus.ui.records import StudioConfig
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import WorkerPoolStore, healthy_worker_count
 
 
 class DdpmCompareRequest(PydanticModel):
@@ -148,14 +147,12 @@ def create_ddpm_router(
 
         if decision.use_remote and worker_pool is not None:
             try:
-                record, _, updated_state = compare_remote_checkpoints_and_save_run(
+                record, _, _ = compare_remote_checkpoints_and_save_run(
                     [e.id for e in entries],
-                    pool_state=worker_pool.state,
+                    pool_state=worker_pool,
                     runs_dir=config.runs_dir,
                     options=options,
-                    client_factory=worker_pool.client_factory,
                 )
-                worker_pool.set_state(updated_state)
             except DdpmError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
             return serialize_run_detail(record)

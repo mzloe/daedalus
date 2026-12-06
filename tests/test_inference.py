@@ -701,7 +701,7 @@ def test_multi_base_model_gpu_cache_selects_requested_base_model(
         SlotGenerationResult,
     )
     from daedalus.registry import ArtifactSource, BaseModel, Registry
-    from daedalus.ui.routers.common import GpuBackendCache
+    from daedalus.workers import GpuBackendCache
 
     base_a = BaseModel(
         id="sdxl-base-a",

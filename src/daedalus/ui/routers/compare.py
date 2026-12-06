@@ -23,12 +23,10 @@ from daedalus.inference import (
     SlotGenerationResult,
     SlotGenerator,
     SlotSpec,
-    WorkerFailoverEvent,
     persist_blind_decision,
     plan_comparison,
     run_comparison_stream,
     save_comparison_outcome,
-    utc_now_iso,
 )
 from daedalus.registry import Registry
 from daedalus.runs import (
@@ -43,13 +41,18 @@ from daedalus.ui.presenter import (
 )
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
-    GpuBackendCache,
-    image_to_png_data_url,
     ndjson_line,
     resolve_compare_adapter,
     serialize_failover_event,
 )
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import (
+    GpuBackendCache,
+    WorkerFailoverEvent,
+    WorkerPoolExhaustedError,
+    WorkerPoolStore,
+    image_to_png_data_url,
+    utc_now_iso,
+)
 
 
 def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
@@ -362,7 +365,7 @@ def create_compare_router(
                     execution_mode=effective_mode,
                     created_at=utc_now_iso(),
                 )
-            except InferenceError as exc:
+            except (InferenceError, WorkerPoolExhaustedError) as exc:
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1

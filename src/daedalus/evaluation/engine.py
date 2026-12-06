@@ -53,6 +53,7 @@ from daedalus.runs import (
     resolve_run_asset,
     save_run,
 )
+from daedalus.workers import WorkerPoolExhaustedError
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -156,7 +157,7 @@ def _invoke_generator(
         if isinstance(adapter, InferenceAdapter):
             return adapter.generate_slot(request)
         return adapter(request)
-    except InferenceError:
+    except (InferenceError, EvaluationError, WorkerPoolExhaustedError):
         raise
     except Exception as exc:
         raise EvaluationError(

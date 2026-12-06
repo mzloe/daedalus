@@ -29,8 +29,6 @@ from daedalus.inference import (
     InferenceAdapter,
     InferenceError,
     SlotGenerator,
-    WorkerFailoverEvent,
-    utc_now_iso,
 )
 from daedalus.registry import (
     BenchmarkConfig,
@@ -43,13 +41,18 @@ from daedalus.runs import RunPersistenceError
 from daedalus.ui.presenter import serialize_run_detail, serialize_run_summary
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
-    GpuBackendCache,
-    image_to_png_data_url,
     ndjson_line,
     resolve_benchmark_backends,
     serialize_failover_event,
 )
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import (
+    GpuBackendCache,
+    WorkerFailoverEvent,
+    WorkerPoolExhaustedError,
+    WorkerPoolStore,
+    image_to_png_data_url,
+    utc_now_iso,
+)
 
 
 def _benchmark_config_dirs(config: StudioConfig) -> tuple[Path, ...]:
@@ -390,7 +393,7 @@ def create_benchmark_router(
                     created_at=utc_now_iso(),
                     missing_centroid_adapters=missing_centroids,
                 )
-            except (EvaluationError, InferenceError) as exc:
+            except (EvaluationError, InferenceError, WorkerPoolExhaustedError) as exc:
                 while emitted_failovers < len(failover_events):
                     fo = failover_events[emitted_failovers]
                     emitted_failovers += 1

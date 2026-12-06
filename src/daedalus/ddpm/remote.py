@@ -20,17 +20,18 @@ from daedalus.ddpm.worker_routes import (
     parse_ddpm_sample_result,
     serialize_ddpm_sample_request,
 )
-from daedalus.inference.remote import (
+from daedalus.runs import RunRecord
+from daedalus.workers import (
     WorkerFailoverEvent,
     WorkerPoolExhaustedError,
     WorkerPoolState,
+    WorkerPoolStore,
     post_worker_json_with_failover,
 )
-from daedalus.runs import RunRecord
 
 
 def sample_checkpoint_remote(
-    pool_state: WorkerPoolState,
+    pool_state: WorkerPoolStore | WorkerPoolState,
     *,
     checkpoint_id: str,
     options: DdpmSampleOptions | None = None,
@@ -40,7 +41,6 @@ def sample_checkpoint_remote(
     capture_strip: bool = True,
     timeout_seconds: float = DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
     client: httpx.Client | None = None,
-    client_factory: Callable[[float], httpx.Client] | None = None,
     on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
 ) -> tuple[DdpmWorkerSampleResult, WorkerPoolState]:
     """Sample one registered Scratch Checkpoint on the remote Worker Pool with failover."""
@@ -60,16 +60,32 @@ def sample_checkpoint_remote(
     )
     payload = serialize_ddpm_sample_request(req)
 
+    store = pool_state if isinstance(pool_state, WorkerPoolStore) else None
+    current_state = store.state if store is not None else pool_state
+    assert isinstance(current_state, WorkerPoolState)
+    resolved_client = (
+        client if client is not None else (store.client if store is not None else None)
+    )
+
+    def _handle_failover(event: WorkerFailoverEvent) -> None:
+        if store is not None:
+            store.record_failover(event)
+        if on_failover is not None:
+            on_failover(event)
+
     try:
         resp = post_worker_json_with_failover(
-            pool_state,
+            current_state,
             path="/v1/ddpm/sample",
             payload=payload,
             timeout_seconds=opts.timeout_seconds,
             operation_label="DDPM sampling",
-            client=client,
-            client_factory=client_factory,
-            on_failover=on_failover,
+            client=resolved_client,
+            on_failover=_handle_failover,
+            on_state_change=(store.set_state if store is not None else None),
+            non_retriable_error=lambda ep, status, detail: DdpmError(
+                f"Worker '{ep.label}' rejected DDPM sampling (HTTP {status}): {detail}"
+            ),
         )
     except WorkerPoolExhaustedError as exc:
         raise DdpmError(str(exc)) from exc
@@ -84,7 +100,7 @@ def sample_checkpoint_remote(
 def compare_remote_checkpoints_and_save_run(
     checkpoint_ids: Sequence[str],
     *,
-    pool_state: WorkerPoolState,
+    pool_state: WorkerPoolStore | WorkerPoolState,
     runs_dir: Path | str,
     options: DdpmSampleOptions | None = None,
     ddim_steps: int = 50,
@@ -94,7 +110,6 @@ def compare_remote_checkpoints_and_save_run(
     title: str | None = None,
     timeout_seconds: float = DEFAULT_DDPM_WORKER_TIMEOUT_SECONDS,
     client: httpx.Client | None = None,
-    client_factory: Callable[[float], httpx.Client] | None = None,
     on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
 ) -> tuple[RunRecord, tuple[DdpmWorkerSampleResult, ...], WorkerPoolState]:
     """Sample 1+ registered Scratch Checkpoints via the Worker Pool and persist a DDPM Run."""
@@ -118,17 +133,18 @@ def compare_remote_checkpoints_and_save_run(
         timeout_seconds=opts.timeout_seconds,
     )
 
-    current_state = pool_state
+    store = pool_state if isinstance(pool_state, WorkerPoolStore) else None
+    current_state = store.state if store is not None else pool_state
+    assert isinstance(current_state, WorkerPoolState)
     results: list[DdpmWorkerSampleResult] = []
     slot_inputs: list[DdpmSlotRunInput] = []
 
     for ckpt_id in checkpoint_ids:
         res, current_state = sample_checkpoint_remote(
-            current_state,
+            store if store is not None else current_state,
             checkpoint_id=ckpt_id,
             options=normalized_opts,
             client=client,
-            client_factory=client_factory,
             on_failover=on_failover,
         )
         results.append(res)

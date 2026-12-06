@@ -36,6 +36,7 @@ from daedalus.runs import (
     save_run,
     update_run_blind_state,
 )
+from daedalus.workers import WorkerPoolExhaustedError
 
 SlotGenerator = Callable[[SlotGenerationRequest], SlotGenerationResult]
 
@@ -48,7 +49,7 @@ def _invoke_adapter(
         if isinstance(adapter, InferenceAdapter):
             return adapter.generate_slot(request)
         return adapter(request)
-    except InferenceError:
+    except (InferenceError, WorkerPoolExhaustedError):
         raise
     except Exception as exc:
         raise InferenceError(

@@ -2,38 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from PIL import Image
 
 from daedalus.inference.records import ResolvedSlot
-from daedalus.inference.remote import WorkerFailure
 from daedalus.registry import BenchmarkConfig
 
 
 class EvaluationError(RuntimeError):
     """Raised when CLIP scoring, cosine math, or Benchmark execution fails validation or IO."""
-
-
-class ScoreWorkerPoolExhaustedError(EvaluationError):
-    """Raised when every configured remote Worker fails to execute a CLIP `/v1/score` request."""
-
-    def __init__(self, failures: Sequence[WorkerFailure]) -> None:
-        self.failures: tuple[WorkerFailure, ...] = tuple(failures)
-        if not self.failures:
-            message = "No remote GPU Workers are configured in the Worker Pool for CLIP scoring."
-        else:
-            lines = [
-                f"  - {f.worker_label} ({f.url}): {f.reason}"
-                for f in self.failures
-            ]
-            message = (
-                f"All {len(self.failures)} configured Worker(s) failed CLIP scoring:\n"
-                + "\n".join(lines)
-            )
-        super().__init__(message)
 
 
 @dataclass(frozen=True)

@@ -17,17 +17,16 @@ from daedalus.evaluation.records import (
     ClipScoreRequest,
     ClipScoreResult,
     EvaluationError,
-    ScoreWorkerPoolExhaustedError,
 )
-from daedalus.inference.remote import (
+from daedalus.lora.centroid import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
+from daedalus.workers import (
     WorkerEndpoint,
     WorkerFailoverEvent,
     WorkerPoolState,
-    coerce_worker_pool_state,
+    WorkerPoolStore,
     post_worker_json_with_failover,
     validate_worker_timeout,
 )
-from daedalus.lora.centroid import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 
 DEFAULT_SCORE_TIMEOUT_SECONDS = 60.0
 
@@ -207,6 +206,24 @@ class OpenClipScorer:
     def model_name(self) -> str:
         return f"{self._clip_model_name}/{self._pretrained}"
 
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def unload(self) -> None:
+        """Release the loaded OpenCLIP model from GPU VRAM."""
+        self._model = None
+        self._preprocess = None
+        self._tokenizer = None
+        self._device = None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
@@ -274,42 +291,42 @@ class OpenClipScorer:
 
 
 class RemoteWorkerClipScorer:
-    """ClipScorer sending one authenticated HTTP POST /v1/score per image across a Worker pool."""
+    """ClipScorer sending one authenticated HTTP POST /v1/score per image via WorkerPoolStore."""
 
     def __init__(
         self,
-        pool: WorkerPoolState | Sequence[WorkerEndpoint],
+        pool: WorkerPoolStore | WorkerPoolState | Sequence[WorkerEndpoint],
         *,
         timeout_seconds: float = DEFAULT_SCORE_TIMEOUT_SECONDS,
         client: httpx.Client | None = None,
-        client_factory: Callable[[float], httpx.Client] | None = None,
         on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
-        on_state_change: Callable[[WorkerPoolState], None] | None = None,
     ) -> None:
         self._timeout_seconds = validate_worker_timeout(timeout_seconds)
-        self._pool_state = coerce_worker_pool_state(pool)
+        self._pool_store = (
+            pool if isinstance(pool, WorkerPoolStore) else WorkerPoolStore(pool, client=client)
+        )
         self._client = client
-        self._client_factory = client_factory
         self._on_failover = on_failover
-        self._on_state_change = on_state_change
         self._last_scorer_model = "remote-worker-clip"
 
     @property
-    def pool_state(self) -> WorkerPoolState:
-        return self._pool_state
+    def pool_store(self) -> WorkerPoolStore:
+        """Return the shared WorkerPoolStore backing this scorer."""
+        return self._pool_store
 
-    def set_pool_state(self, new_state: WorkerPoolState) -> None:
-        """Synchronize the scorer's pool snapshot from a shared coordinator or peer adapter."""
-        self._pool_state = new_state
+    @property
+    def pool_state(self) -> WorkerPoolState:
+        """Return the current immutable WorkerPoolState snapshot from the shared store."""
+        return self._pool_store.state
 
     @property
     def model_name(self) -> str:
         return self._last_scorer_model
 
-    def _update_state(self, new_state: WorkerPoolState) -> None:
-        self._pool_state = new_state
-        if self._on_state_change is not None:
-            self._on_state_change(new_state)
+    def _handle_failover(self, event: WorkerFailoverEvent) -> None:
+        self._pool_store.record_failover(event)
+        if self._on_failover is not None:
+            self._on_failover(event)
 
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Dispatch one short authenticated `POST /v1/score` with automatic Worker failover."""
@@ -319,21 +336,20 @@ class RemoteWorkerClipScorer:
         )
 
         payload = serialize_score_request(request)
+        resolved_client = self._client if self._client is not None else self._pool_store.client
         resp = post_worker_json_with_failover(
-            self._pool_state,
+            self._pool_store.state,
             path="/v1/score",
             payload=payload,
             timeout_seconds=self._timeout_seconds,
-            client=self._client,
-            client_factory=self._client_factory,
-            on_failover=self._on_failover,
-            on_state_change=self._update_state,
+            client=resolved_client,
+            on_failover=self._handle_failover,
+            on_state_change=self._pool_store.set_state,
             slot_index=None,
             operation_label="CLIP score request",
             non_retriable_error=lambda ep, status, detail: EvaluationError(
                 f"Worker '{ep.label}' rejected CLIP score request (HTTP {status}): {detail}"
             ),
-            exhausted_error=ScoreWorkerPoolExhaustedError,
         )
         result = parse_score_result_payload(resp.data, fallback_worker_label=resp.endpoint.label)
         self._last_scorer_model = result.scorer_model
