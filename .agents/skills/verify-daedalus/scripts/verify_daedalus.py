@@ -10,15 +10,19 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +52,15 @@ def _pick_ephemeral_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return int(sock.getsockname()[1])
+
+
+def _daedalus_base_cmd() -> list[str]:
+    daedalus_bin = Path(sys.executable).parent / "daedalus"
+    return (
+        [str(daedalus_bin)]
+        if daedalus_bin.is_file()
+        else [sys.executable, "-m", "daedalus.cli"]
+    )
 
 
 def _make_sample_image(
@@ -424,14 +437,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{port}"
     log_path = state_dir / "server.log"
 
-    daedalus_bin = Path(sys.executable).parent / "daedalus"
-    base_cmd = (
-        [str(daedalus_bin)]
-        if daedalus_bin.is_file()
-        else [sys.executable, "-m", "daedalus.cli"]
-    )
     cmd = [
-        *base_cmd,
+        *_daedalus_base_cmd(),
         "ui",
         "--mode",
         args.mode,
@@ -1798,14 +1805,8 @@ def _launch_local_mock_worker(
     port = _pick_ephemeral_port(host)
     url = f"http://{host}:{port}"
     log_path = state_dir / f"{slug}.log"
-    daedalus_bin = Path(sys.executable).parent / "daedalus"
-    base_cmd = (
-        [str(daedalus_bin)]
-        if daedalus_bin.is_file()
-        else [sys.executable, "-m", "daedalus.cli"]
-    )
     cmd = [
-        *base_cmd,
+        *_daedalus_base_cmd(),
         "worker",
         "--mock",
         "--host",
@@ -2359,6 +2360,642 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
     return 0 if passed else 1
 
 
+def _generate_synthetic_ddpm_checkpoints(
+    checkpoints_dir: Path,
+    *,
+    config_path: Path,
+) -> list[Path]:
+    """Train tiny deterministic synthetic Stage 1 Scratch Checkpoints inside a disposable dir."""
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        *_daedalus_base_cmd(),
+        "ddpm",
+        "train",
+        "--config",
+        str(config_path),
+        "--device",
+        "cpu",
+        "--synthetic",
+        "--epochs",
+        "3",
+        "--base-channels",
+        "16",
+        "--max-batches",
+        "2",
+        "--output-dir",
+        str(checkpoints_dir),
+    ]
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        tail = (result.stdout + "\n" + result.stderr)[-1200:]
+        raise RuntimeError(
+            f"Synthetic DDPM checkpoint generation failed (exit {result.returncode}):\n{tail}"
+        )
+    ckpts = sorted(checkpoints_dir.rglob("*.pt"))
+    if len(ckpts) < 2:
+        raise RuntimeError(
+            f"Expected >= 2 synthetic .pt checkpoints in {checkpoints_dir}, found {len(ckpts)}."
+        )
+    return ckpts
+
+
+def _clear_worker_pool(studio_url: str) -> None:
+    """Remove any Workers registered in a running Studio server so subsequent drives start clean."""
+    with urllib.request.urlopen(f"{studio_url}/api/workers", timeout=5.0) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    for worker in payload.get("workers", []):
+        worker_id = worker.get("worker_id")
+        if not worker_id:
+            continue
+        req = urllib.request.Request(
+            f"{studio_url}/api/workers/{worker_id}",
+            method="DELETE",
+        )
+        with contextlib.suppress(urllib.error.URLError, OSError):
+            urllib.request.urlopen(req, timeout=5.0).close()
+
+
+def _start_flaky_worker_proxy(
+    *,
+    target_url: str,
+    token: str,
+    label: str = "Flaky Worker",
+    fail_after: int = 1,
+) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+    """Start an ephemeral local HTTP proxy that succeeds for `fail_after` generations, then 503s."""
+    lock = threading.Lock()
+    state = {"generate_calls": 0}
+    expected_auth = f"Bearer {token}"
+
+    class _FlakyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _write_json(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if self.headers.get("Authorization") != expected_auth:
+                self._write_json(401, {"detail": "Unauthorized"})
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            if self.path != "/health":
+                self._write_json(404, {"detail": "Not found"})
+                return
+            req = urllib.request.Request(
+                f"{target_url}/health",
+                headers={"Authorization": expected_auth, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as upstream:
+                data = json.loads(upstream.read().decode("utf-8"))
+                data["worker_label"] = label
+                self._write_json(upstream.status, data)
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            content_len = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+            if self.path == "/v1/generate":
+                with lock:
+                    state["generate_calls"] += 1
+                    call_num = state["generate_calls"]
+                if call_num > fail_after:
+                    self._write_json(
+                        503,
+                        {"detail": "Simulated mid-comparison Worker disconnect (flaky proxy)."},
+                    )
+                    return
+            req = urllib.request.Request(
+                f"{target_url}{self.path}",
+                data=raw_body,
+                headers={
+                    "Authorization": expected_auth,
+                    "Content-Type": self.headers.get("Content-Type", "application/json"),
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as upstream:
+                    resp_bytes = upstream.read()
+                    try:
+                        parsed = json.loads(resp_bytes.decode("utf-8"))
+                        if isinstance(parsed, dict) and "worker_label" in parsed:
+                            parsed["worker_label"] = label
+                        self._write_json(upstream.status, parsed)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self.send_response(upstream.status)
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+            except urllib.error.HTTPError as exc:
+                self._write_json(exc.code, {"detail": str(exc)})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, f"http://127.0.0.1:{port}"
+
+
+def _drive_flaky_worker(args: argparse.Namespace) -> int:
+    """Drive flaky-Worker partial Comparison persistence + recovery clearing stale banners."""
+    from playwright.sync_api import sync_playwright
+
+    state_dir = Path(args.state_dir).resolve()
+    state = _load_state(state_dir)
+    studio_url = str(state["url"])
+    registry_path = Path(state["registry_path"])
+    runs_dir = Path(state["runs_dir"])
+    proof_dir = Path(args.proof_dir).resolve() if args.proof_dir else Path(state["proof_dir"])
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    flaky_tok = "verify-flaky-worker-token-01"
+    healthy_tok = "verify-recovery-worker-token-02"
+    backing_proc: subprocess.Popen[bytes] | None = None
+    healthy_proc: subprocess.Popen[bytes] | None = None
+    flaky_server: ThreadingHTTPServer | None = None
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    screenshots: list[str] = []
+    assertions: dict[str, Any] = {}
+
+    try:
+        backing_proc, backing_url, _, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host="127.0.0.1",
+            label="Flaky Backing Worker",
+            token=flaky_tok,
+            slug="flaky_backing_worker",
+        )
+        healthy_proc, healthy_url, _, _ = _launch_local_mock_worker(
+            state_dir=state_dir,
+            registry_path=registry_path,
+            host="127.0.0.1",
+            label="Recovery Worker",
+            token=healthy_tok,
+            slug="recovery_worker",
+        )
+        flaky_server, _, flaky_url = _start_flaky_worker_proxy(
+            target_url=backing_url,
+            token=flaky_tok,
+            label="Flaky Worker",
+            fail_after=1,
+        )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                executable_path=CHROMIUM_PATH,
+                headless=True,
+                args=["--no-sandbox", "--disable-gpu"],
+            )
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                color_scheme="dark",
+            )
+            page = context.new_page()
+            page.on(
+                "console",
+                lambda msg: console_errors.append(str(msg.text))
+                if msg.type == "error"
+                else None,
+            )
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1. Attach Flaky Worker (succeeds on Slot 0, HTTP 503 on Slot 1)
+            page.goto(studio_url, wait_until="networkidle", timeout=30000)
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.locator("#worker-url-input").fill(flaky_url)
+            page.locator("#worker-token-input").fill(flaky_tok)
+            page.locator("#worker-label-input").fill("Flaky Worker")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").first.wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(200)
+            page.locator("#worker-modal-close").click()
+            page.wait_for_timeout(150)
+
+            # 2. Run 3-Slot Comparison -> Slot 0 completes, Slot 1 fails, Partial Run saved
+            page.locator("#nav-compare").click()
+            page.locator("#composer-prompt").wait_for(state="visible", timeout=10000)
+            page.locator("#composer-prompt").fill(
+                "a glowing clockwork lighthouse in stormy northern seas"
+            )
+            page.locator("#composer-submit").click()
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").first.wait_for(
+                state="visible", timeout=30000
+            )
+            page.locator("#compare-notice-banner").wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(400)
+
+            partial_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            notice_text = page.locator("#compare-notice-banner").inner_text()
+            assertions["partial_run_id"] = partial_run_id
+            assertions["partial_banner_visible"] = page.locator(
+                "#compare-notice-banner"
+            ).is_visible()
+            assertions["partial_banner_mentions_saved"] = (
+                "partial" in notice_text.lower() or "1/3" in notice_text
+            )
+            assertions["partial_done_slots_count"] = page.locator(
+                "#compare-arena-grid .arena-pane[data-slot-status='done']"
+            ).count()
+
+            shot_1 = proof_dir / "flaky_01_partial_completion.png"
+            page.screenshot(path=str(shot_1))
+            screenshots.append(str(shot_1))
+
+            # 3. Swap Flaky Worker for healthy Recovery Worker and re-run cleanly
+            page.locator("#worker-status-btn").click()
+            page.locator("#worker-modal").wait_for(state="visible", timeout=10000)
+            page.locator("#worker-endpoints-list [data-worker-remove]").first.click()
+            page.wait_for_timeout(250)
+            page.locator("#worker-url-input").fill(healthy_url)
+            page.locator("#worker-token-input").fill(healthy_tok)
+            page.locator("#worker-label-input").fill("Recovery Worker")
+            page.locator("#worker-add-btn").click()
+            page.locator("#worker-endpoints-list [data-worker-id]").first.wait_for(
+                state="visible", timeout=10000
+            )
+            page.wait_for_timeout(200)
+            page.locator("#worker-modal-close").click()
+            page.wait_for_timeout(150)
+
+            page.locator("#arena-reset-btn").click()
+            page.locator("#compare-hero").wait_for(state="visible", timeout=10000)
+            page.locator("#composer-prompt").fill(
+                "a sunlit glass greenhouse filled with bioluminescent orchids"
+            )
+            page.locator("#composer-submit").click()
+            page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").nth(
+                2
+            ).wait_for(state="visible", timeout=30000)
+            page.wait_for_timeout(400)
+
+            recovered_run_id = page.locator("#compare-feed [data-reloaded-run-id]").get_attribute(
+                "data-reloaded-run-id"
+            )
+            assertions["recovered_run_id"] = recovered_run_id
+            assertions["recovery_all_3_slots_done"] = (
+                page.locator("#compare-arena-grid .arena-pane[data-slot-status='done']").count()
+                == 3
+            )
+            assertions["stale_banner_cleared_on_recovery"] = not page.locator(
+                "#compare-notice-banner"
+            ).is_visible()
+
+            shot_2 = proof_dir / "flaky_02_recovered_clean_banner.png"
+            page.screenshot(path=str(shot_2))
+            screenshots.append(str(shot_2))
+
+            browser.close()
+    finally:
+        if flaky_server is not None:
+            flaky_server.shutdown()
+            flaky_server.server_close()
+        if backing_proc is not None:
+            _stop_pid_group(backing_proc.pid, proc=backing_proc)
+        if healthy_proc is not None:
+            _stop_pid_group(healthy_proc.pid, proc=healthy_proc)
+        _clear_worker_pool(studio_url)
+
+    partial_manifest_ok = False
+    partial_slots_count = 0
+    if assertions.get("partial_run_id"):
+        p_manifest_path = runs_dir / str(assertions["partial_run_id"]) / "manifest.json"
+        if p_manifest_path.is_file():
+            p_manifest = json.loads(p_manifest_path.read_text(encoding="utf-8"))
+            partial_slots_count = len(p_manifest.get("slots", []))
+            partial_manifest_ok = partial_slots_count == 1
+
+    recovered_manifest_ok = False
+    if assertions.get("recovered_run_id"):
+        r_manifest_path = runs_dir / str(assertions["recovered_run_id"]) / "manifest.json"
+        if r_manifest_path.is_file():
+            r_manifest = json.loads(r_manifest_path.read_text(encoding="utf-8"))
+            recovered_manifest_ok = len(r_manifest.get("slots", [])) == 3
+
+    disk_checks = {
+        "partial_manifest_has_1_slot": partial_manifest_ok,
+        "partial_slots_count": partial_slots_count,
+        "recovered_manifest_has_3_slots": recovered_manifest_ok,
+    }
+    passed = (
+        len(console_errors) == 0
+        and len(page_errors) == 0
+        and bool(assertions.get("partial_banner_visible"))
+        and bool(assertions.get("partial_banner_mentions_saved"))
+        and assertions.get("partial_done_slots_count") == 1
+        and bool(assertions.get("recovery_all_3_slots_done"))
+        and bool(assertions.get("stale_banner_cleared_on_recovery"))
+        and disk_checks["partial_manifest_has_1_slot"]
+        and disk_checks["recovered_manifest_has_3_slots"]
+    )
+    report = {
+        "passed": passed,
+        "url": studio_url,
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "assertions": assertions,
+        "disk_checks": disk_checks,
+        "screenshots": screenshots,
+    }
+    report_path = proof_dir / "flaky_worker_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0 if passed else 1
+
+
+def _run_quiet_cmd(
+    fn: Callable[[argparse.Namespace], int],
+    ns: argparse.Namespace,
+) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = int(fn(ns))
+    return rc, buf.getvalue()
+
+
+def cmd_drive_all(args: argparse.Namespace) -> int:
+    """Launch isolated local + mock Studio servers, run all drives, tear down PIDs cleanly."""
+    t_start = time.monotonic()
+    root_dir = Path(args.state_dir).resolve()
+    local_dir = root_dir / "local"
+    mock_dir = root_dir / "mock"
+    checkpoints_dir = root_dir / "checkpoints"
+    proof_dir = root_dir / "proof"
+    proof_dir.mkdir(parents=True, exist_ok=True)
+
+    registry_path = Path(args.registry).resolve()
+    ddpm_config_path = Path(args.ddpm_config).resolve()
+
+    launched_dirs: list[Path] = []
+    servers_summary: dict[str, dict[str, Any]] = {}
+    drives_summary: dict[str, dict[str, Any]] = {}
+    synthetic_ckpts: list[str] = []
+    stopped_pids: list[int] = []
+    setup_error: str | None = None
+
+    def _execute_drive(
+        *,
+        name: str,
+        server_key: str,
+        fn: Callable[[argparse.Namespace], int],
+        ns: argparse.Namespace,
+        report_path: Path,
+    ) -> None:
+        print(f"[drive-all] Running {name} ({server_key})...", file=sys.stderr, flush=True)
+        d_start = time.monotonic()
+        error_msg: str | None = None
+        try:
+            rc, _ = _run_quiet_cmd(fn, ns)
+        except Exception as exc:
+            rc = 1
+            error_msg = f"{type(exc).__name__}: {exc}"
+
+        report_data: dict[str, Any] = {}
+        if report_path.is_file():
+            with contextlib.suppress(json.JSONDecodeError, OSError):
+                report_data = json.loads(report_path.read_text(encoding="utf-8"))
+
+        c_errors = list(report_data.get("console_errors", []))
+        p_errors = list(report_data.get("page_errors", []))
+        shots = list(report_data.get("screenshots", []))
+        passed = (
+            rc == 0
+            and error_msg is None
+            and bool(report_data.get("passed", False))
+            and len(c_errors) == 0
+            and len(p_errors) == 0
+        )
+        entry: dict[str, Any] = {
+            "server": server_key,
+            "passed": passed,
+            "exit_code": rc,
+            "console_errors": c_errors,
+            "page_errors": p_errors,
+            "screenshot_count": len(shots),
+            "report_path": str(report_path),
+            "duration_seconds": round(time.monotonic() - d_start, 2),
+        }
+        if error_msg is not None:
+            entry["error"] = error_msg
+        drives_summary[name] = entry
+
+    try:
+        # 1. Generate synthetic Stage 1 Scratch Checkpoints inside disposable state dir
+        print(
+            f"[drive-all] Generating synthetic DDPM checkpoints in {checkpoints_dir}...",
+            file=sys.stderr,
+            flush=True,
+        )
+        ckpt_paths = _generate_synthetic_ddpm_checkpoints(
+            checkpoints_dir,
+            config_path=ddpm_config_path,
+        )
+        synthetic_ckpts = [str(p) for p in ckpt_paths]
+
+        # 2. Launch isolated local + mock Studio servers on ephemeral ports
+        for server_key, server_dir, mode in (
+            ("local", local_dir, "local"),
+            ("mock", mock_dir, "mock"),
+        ):
+            print(
+                f"[drive-all] Launching isolated {mode} Studio in {server_dir}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            launch_ns = argparse.Namespace(
+                state_dir=str(server_dir),
+                mode=mode,
+                host=args.host,
+                port=0,
+                registry=str(registry_path),
+                checkpoints_dir=[str(checkpoints_dir)],
+                seed=True,
+                timeout=args.timeout,
+            )
+            rc, out = _run_quiet_cmd(cmd_launch, launch_ns)
+            launched_dirs.append(server_dir)
+            launch_info = json.loads(out) if out.strip() else {}
+            doc_rc, doc_out = _run_quiet_cmd(
+                cmd_doctor, argparse.Namespace(state_dir=str(server_dir))
+            )
+            doc_info = json.loads(doc_out) if doc_out.strip() else {}
+            servers_summary[server_key] = {
+                "mode": mode,
+                "state_dir": str(server_dir),
+                "url": launch_info.get("url"),
+                "pid": launch_info.get("pid"),
+                "launch_exit_code": rc,
+                "doctor_passed": bool(doc_rc == 0 and doc_info.get("healthy")),
+            }
+
+        # 3. Run local-mode drives (gallery -> ddpm -> worker [+ optional flaky-worker])
+        if servers_summary.get("local", {}).get("doctor_passed"):
+            local_url = str(servers_summary["local"]["url"])
+
+            gallery_proof = proof_dir / "gallery"
+            _execute_drive(
+                name="drive-gallery",
+                server_key="local",
+                fn=cmd_drive_gallery,
+                ns=argparse.Namespace(state_dir=str(local_dir), proof_dir=str(gallery_proof)),
+                report_path=gallery_proof / "report.json",
+            )
+
+            ddpm_proof = proof_dir / "ddpm"
+            _execute_drive(
+                name="drive-ddpm",
+                server_key="local",
+                fn=cmd_drive_ddpm,
+                ns=argparse.Namespace(
+                    state_dir=str(local_dir),
+                    proof_dir=str(ddpm_proof),
+                    steps=args.ddpm_steps,
+                    seed=args.ddpm_seed,
+                ),
+                report_path=ddpm_proof / "ddpm_report.json",
+            )
+            _clear_worker_pool(local_url)
+
+            worker_proof = proof_dir / "worker"
+            _execute_drive(
+                name="drive-worker",
+                server_key="local",
+                fn=cmd_drive_worker,
+                ns=argparse.Namespace(state_dir=str(local_dir), proof_dir=str(worker_proof)),
+                report_path=worker_proof / "worker_report.json",
+            )
+            _clear_worker_pool(local_url)
+
+            if args.include_flaky_worker:
+                flaky_proof = proof_dir / "flaky-worker"
+                _execute_drive(
+                    name="drive-flaky-worker",
+                    server_key="local",
+                    fn=_drive_flaky_worker,
+                    ns=argparse.Namespace(state_dir=str(local_dir), proof_dir=str(flaky_proof)),
+                    report_path=flaky_proof / "flaky_worker_report.json",
+                )
+
+        # 4. Run mock-mode drives (generate -> compare -> benchmark)
+        if servers_summary.get("mock", {}).get("doctor_passed"):
+            gen_proof = proof_dir / "generate"
+            _execute_drive(
+                name="drive-generate",
+                server_key="mock",
+                fn=cmd_drive_generate,
+                ns=argparse.Namespace(state_dir=str(mock_dir), proof_dir=str(gen_proof)),
+                report_path=gen_proof / "generate_report.json",
+            )
+
+            cmp_proof = proof_dir / "compare"
+            _execute_drive(
+                name="drive-compare",
+                server_key="mock",
+                fn=cmd_drive_compare,
+                ns=argparse.Namespace(state_dir=str(mock_dir), proof_dir=str(cmp_proof)),
+                report_path=cmp_proof / "compare_report.json",
+            )
+
+            bench_proof = proof_dir / "benchmark"
+            _execute_drive(
+                name="drive-benchmark",
+                server_key="mock",
+                fn=cmd_drive_benchmark,
+                ns=argparse.Namespace(state_dir=str(mock_dir), proof_dir=str(bench_proof)),
+                report_path=bench_proof / "benchmark_report.json",
+            )
+    except Exception as exc:
+        setup_error = f"{type(exc).__name__}: {exc}"
+    finally:
+        # Always tear down ONLY the PIDs launched by this drive-all invocation; preserve proof/
+        for sdir in reversed(launched_dirs):
+            with contextlib.suppress(Exception):
+                _, clean_out = _run_quiet_cmd(
+                    cmd_cleanup, argparse.Namespace(state_dir=str(sdir))
+                )
+                if clean_out.strip():
+                    clean_info = json.loads(clean_out)
+                    pid = clean_info.get("stopped_pid")
+                    if isinstance(pid, int):
+                        stopped_pids.append(pid)
+                    for wpid in clean_info.get("stopped_worker_pids", []):
+                        if isinstance(wpid, int):
+                            stopped_pids.append(wpid)
+
+    expected_drives = 7 if args.include_flaky_worker else 6
+    total_console_errors = sum(len(d["console_errors"]) for d in drives_summary.values())
+    total_page_errors = sum(len(d["page_errors"]) for d in drives_summary.values())
+    total_screenshots = sum(int(d["screenshot_count"]) for d in drives_summary.values())
+    passed_drives = sum(1 for d in drives_summary.values() if d["passed"])
+    all_doctors_ok = (
+        len(servers_summary) == 2
+        and all(bool(s.get("doctor_passed")) for s in servers_summary.values())
+    )
+    overall_passed = (
+        setup_error is None
+        and all_doctors_ok
+        and len(drives_summary) == expected_drives
+        and passed_drives == expected_drives
+        and total_console_errors == 0
+        and total_page_errors == 0
+    )
+
+    summary: dict[str, Any] = {
+        "passed": overall_passed,
+        "state_dir": str(root_dir),
+        "proof_dir": str(proof_dir),
+        "checkpoints_dir": str(checkpoints_dir),
+        "synthetic_checkpoints": synthetic_ckpts,
+        "include_flaky_worker": bool(args.include_flaky_worker),
+        "duration_seconds": round(time.monotonic() - t_start, 2),
+        "servers": servers_summary,
+        "drives": drives_summary,
+        "totals": {
+            "drives_expected": expected_drives,
+            "drives_executed": len(drives_summary),
+            "drives_passed": passed_drives,
+            "console_errors": total_console_errors,
+            "page_errors": total_page_errors,
+            "screenshots": total_screenshots,
+        },
+        "cleanup": {
+            "stopped_pids": stopped_pids,
+            "proof_preserved": proof_dir.is_dir(),
+        },
+    }
+    if setup_error is not None:
+        summary["setup_error"] = setup_error
+
+    summary_path = proof_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0 if overall_passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Verify Daedalus Studio UI and Run persistence.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2429,6 +3066,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_drive_bench.add_argument("--state-dir", required=True)
     p_drive_bench.add_argument("--proof-dir", default=None)
     p_drive_bench.set_defaults(func=cmd_drive_benchmark)
+
+    p_drive_all = sub.add_parser(
+        "drive-all",
+        help=(
+            "Launch isolated local + mock Studio servers with synthetic DDPM checkpoints, "
+            "run doctor + all 6 drives, write proof/summary.json, and tear down cleanly."
+        ),
+    )
+    p_drive_all.add_argument("--state-dir", required=True)
+    p_drive_all.add_argument(
+        "--include-flaky-worker",
+        action="store_true",
+        help="Also run flaky-Worker partial-completion + recovery banner clearing drive.",
+    )
+    p_drive_all.add_argument("--host", default="127.0.0.1")
+    p_drive_all.add_argument("--registry", default="configs/registry.yaml")
+    p_drive_all.add_argument(
+        "--ddpm-config",
+        default="configs/ddpm_fashion_mnist.yaml",
+        help="DDPM config used to train disposable synthetic checkpoints inside --state-dir.",
+    )
+    p_drive_all.add_argument("--ddpm-steps", type=int, default=16)
+    p_drive_all.add_argument("--ddpm-seed", type=int, default=42)
+    p_drive_all.add_argument("--timeout", type=float, default=30.0)
+    p_drive_all.set_defaults(func=cmd_drive_all)
 
     p_clean = sub.add_parser("cleanup", help="Stop only the launched PID; preserve proof files.")
     p_clean.add_argument("--state-dir", required=True)

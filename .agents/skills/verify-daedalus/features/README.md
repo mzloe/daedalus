@@ -4,9 +4,8 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- Launch Daedalus Studio on an ephemeral `127.0.0.1` port with a disposable `--state-dir` outside the repository (for example `/tmp/daedalus-verify-<run_id>`).
-- Pass `--seed` to populate isolated local `runs/` and `runs/showcase/` directories with representative Comparison, Benchmark, and Scratch DDPM Runs.
-- Run `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` and require `healthy: true`, `api_status: "ok"`, `app_title: "Daedalus Studio"`, and `/usr/bin/chromium` present.
+- **Fast full-suite pass (`drive-all`):** Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-all --state-dir "$VERIFY_DIR"` (add `--include-flaky-worker` to include partial-completion & banner-recovery testing). It generates disposable synthetic Stage 1 Scratch Checkpoints inside `$VERIFY_DIR/checkpoints`, launches isolated `local` and `mock` Studio servers on ephemeral ports, runs `doctor` + all 6 drives, writes a combined `$VERIFY_DIR/proof/summary.json`, and tears down only its own PIDs while preserving `$VERIFY_DIR/proof/`.
+- **Targeted single-feature pass:** Launch Daedalus Studio on an ephemeral `127.0.0.1` port with a disposable `--state-dir` outside the repository (for example `/tmp/daedalus-verify-<run_id>`), pass `--seed`, and run `verify_daedalus.py doctor --state-dir "$VERIFY_DIR"` requiring `healthy: true`, `api_status: "ok"`, `app_title: "Daedalus Studio"`, and `/usr/bin/chromium` present.
 - Never drive an instance that was not started by the current verification run.
 
 ## Driving conventions
@@ -34,3 +33,4 @@ This directory is the maintained source for verifying the user-facing behavior o
 - [Scratch DDPM](./scratch-ddpm.md) covers Stage 1 `daedalus ddpm train` / `daedalus ddpm sample`, `/api/ddpm` checkpoint discovery (with unavailable local-only checkpoints collapsed), live Local CPU & Remote Worker DDIM sampling (`#ddpm-compute-target`), wide denoising progression strips, Lightbox zoom, and automatic Run persistence into Runs Gallery.
 - [Runs Gallery](./runs-gallery.md) covers offline visual grid browsing across local and showcase Runs, origin/kind/search filtering, Run Inspector (Slot images, Lightbox zoom, wide denoising strips, CLIP Benchmark tables, collapsed Manifest JSON), Reload into Compare, and live disk refresh.
 - [CLI Config Validation](./cli-validate.md) covers `daedalus validate` on valid and invalid YAML registries and configs.
+- [Exploratory UI QA Checklist](./exploratory-qa.md) covers the dual-viewport (`1440×900` + `1024×768`), cross-workspace round-trip, negative/error/recovery (including `--include-flaky-worker` partial completion & stale-banner clearing, Blind Mode vote/Tie/reveal/reset persistence), and visual-inspection QA pass.
