@@ -4,25 +4,29 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import Any
 
 from daedalus.inference.records import (
     ALLOWED_RESOLUTIONS,
     MAX_ADAPTERS_PER_SLOT,
-    BlindAssignment,
+    AdapterWeight,
     ComparisonPlan,
     ComparisonRequest,
     ComparisonValidationError,
+    GenerationParameters,
     ResolvedAdapter,
     ResolvedSlot,
     SlotGenerationRequest,
+    SlotSpec,
 )
 from daedalus.registry import BaseModel, Registry, StyleAdapter
-from daedalus.runs import RunBlindState
+from daedalus.runs.records import RunBlindState
 
-_MIN_STEPS = 1
-_MAX_STEPS = 150
-_MAX_GUIDANCE_SCALE = 30.0
+MIN_STEPS = 1
+MAX_STEPS = 150
+MAX_GUIDANCE_SCALE = 30.0
 
 
 def make_anonymous_label(display_index: int) -> str:
@@ -39,15 +43,15 @@ def create_blind_assignment(
     *,
     enabled: bool,
     blind_seed: int | None = None,
-) -> BlindAssignment:
-    """Create an immutable BlindAssignment with optional seeded or fresh shuffle."""
+) -> RunBlindState:
+    """Create an immutable RunBlindState with optional seeded or fresh shuffle."""
     if slot_count < 1:
         raise ComparisonValidationError("At least 1 Slot is required.")
     if enabled and slot_count < 2:
         raise ComparisonValidationError("Blind Mode requires at least 2 Slots.")
 
     if not enabled:
-        return BlindAssignment(
+        return RunBlindState(
             enabled=False,
             display_order=tuple(range(slot_count)),
             anonymous_labels=(),
@@ -62,7 +66,7 @@ def create_blind_assignment(
     )
     rng.shuffle(order)
     labels = tuple(make_anonymous_label(i) for i in range(slot_count))
-    return BlindAssignment(
+    return RunBlindState(
         enabled=True,
         display_order=tuple(order),
         anonymous_labels=labels,
@@ -73,12 +77,12 @@ def create_blind_assignment(
 
 
 def record_blind_vote(
-    blind: BlindAssignment,
+    blind: RunBlindState,
     *,
     anonymous_label: str | None = None,
     slot_index: int | None = None,
     tie: bool = False,
-) -> BlindAssignment:
+) -> RunBlindState:
     """Record an optional blind winner pick (or clear it on tie) without mutating reveal status."""
     if not blind.enabled:
         raise ComparisonValidationError("Cannot record a Blind Mode vote when Blind Mode is off.")
@@ -128,35 +132,9 @@ def record_blind_vote(
     )
 
 
-def reveal_blind_assignment(blind: BlindAssignment) -> BlindAssignment:
+def reveal_blind_assignment(blind: RunBlindState) -> RunBlindState:
     """Reveal the true Slot identities for a Blind Mode Comparison."""
     return replace(blind, revealed=True)
-
-
-def blind_assignment_to_run_state(blind: BlindAssignment) -> RunBlindState:
-    """Convert an inference BlindAssignment into a runs.RunBlindState for persistence."""
-    return RunBlindState(
-        enabled=blind.enabled,
-        display_order=blind.display_order,
-        anonymous_labels=blind.anonymous_labels,
-        winner_anonymous_label=blind.winner_anonymous_label,
-        winner_slot_index=blind.winner_slot_index,
-        tie=blind.tie,
-        revealed=blind.revealed,
-    )
-
-
-def blind_assignment_from_run_state(state: RunBlindState) -> BlindAssignment:
-    """Convert a persisted runs.RunBlindState back into an inference BlindAssignment."""
-    return BlindAssignment(
-        enabled=state.enabled,
-        display_order=state.display_order,
-        anonymous_labels=state.anonymous_labels,
-        winner_anonymous_label=state.winner_anonymous_label,
-        winner_slot_index=state.winner_slot_index,
-        tie=state.tie,
-        revealed=state.revealed,
-    )
 
 
 def _format_strength(strength: float) -> str:
@@ -199,140 +177,462 @@ def derive_comparison_title(prompt: str, slots: tuple[ResolvedSlot, ...]) -> str
     return f"{clipped}…" if clipped else f"{collapsed[:55]}…"
 
 
+def _validate_generation_parameters_into(
+    *,
+    prompt: object,
+    negative_prompt: object,
+    seed: object,
+    steps: object,
+    guidance_scale: object,
+    resolution: object,
+    capture_strip: object,
+    issues: list[str],
+) -> GenerationParameters | None:
+    start_count = len(issues)
+
+    clean_prompt = ""
+    if not isinstance(prompt, str) or not prompt.strip():
+        issues.append("prompt must be a non-empty string.")
+    else:
+        clean_prompt = prompt.strip()
+
+    clean_negative = ""
+    if not isinstance(negative_prompt, str):
+        issues.append("negative_prompt must be a string.")
+    else:
+        clean_negative = negative_prompt.strip()
+
+    clean_seed = 0
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        issues.append("seed must be an integer >= 0.")
+    else:
+        clean_seed = seed
+
+    clean_steps = MIN_STEPS
+    if (
+        isinstance(steps, bool)
+        or not isinstance(steps, int)
+        or not (MIN_STEPS <= steps <= MAX_STEPS)
+    ):
+        issues.append(f"steps must be an integer between {MIN_STEPS} and {MAX_STEPS}.")
+    else:
+        clean_steps = steps
+
+    clean_guidance = 0.0
+    if (
+        isinstance(guidance_scale, bool)
+        or not isinstance(guidance_scale, (int, float))
+        or not math.isfinite(float(guidance_scale))
+        or not (0.0 <= float(guidance_scale) <= MAX_GUIDANCE_SCALE)
+    ):
+        issues.append(
+            f"guidance_scale must be a finite number between 0.0 and {MAX_GUIDANCE_SCALE}."
+        )
+    else:
+        clean_guidance = float(guidance_scale)
+
+    clean_resolution = ALLOWED_RESOLUTIONS[0]
+    if (
+        isinstance(resolution, bool)
+        or not isinstance(resolution, int)
+        or resolution not in ALLOWED_RESOLUTIONS
+    ):
+        issues.append("resolution must be 768 or 1024 (Fast 768px or HD 1024px preset).")
+    else:
+        clean_resolution = resolution
+
+    clean_capture_strip = False
+    if not isinstance(capture_strip, bool):
+        issues.append("capture_strip must be a boolean.")
+    else:
+        clean_capture_strip = capture_strip
+
+    if len(issues) > start_count:
+        return None
+    return GenerationParameters(
+        prompt=clean_prompt,
+        negative_prompt=clean_negative,
+        seed=clean_seed,
+        steps=clean_steps,
+        guidance_scale=clean_guidance,
+        resolution=clean_resolution,
+        capture_strip=clean_capture_strip,
+    )
+
+
+def validate_generation_parameters(
+    *,
+    prompt: object,
+    negative_prompt: object = "",
+    seed: object = 42,
+    steps: object = 25,
+    guidance_scale: object = 7.5,
+    resolution: object = 768,
+    capture_strip: object = False,
+) -> GenerationParameters:
+    """Validate shared generation parameters for Comparison and Worker Slot requests."""
+    issues: list[str] = []
+    params = _validate_generation_parameters_into(
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        seed=seed,
+        steps=steps,
+        guidance_scale=guidance_scale,
+        resolution=resolution,
+        capture_strip=capture_strip,
+        issues=issues,
+    )
+    if issues or params is None:
+        raise ComparisonValidationError(tuple(issues))
+    return params
+
+
+def _validate_adapter_strength(
+    strength: object,
+    *,
+    prefix: str,
+    issues: list[str],
+) -> float | None:
+    if (
+        isinstance(strength, bool)
+        or not isinstance(strength, (int, float))
+        or not math.isfinite(float(strength))
+        or not (0.0 <= float(strength) <= 1.0)
+    ):
+        issues.append(f"{prefix}: strength {strength!r} must be within [0.0, 1.0].")
+        return None
+    return round(float(strength), 4)
+
+
+def _parse_slot_spec_into(
+    raw: object,
+    *,
+    prefix: str,
+    issues: list[str],
+) -> SlotSpec | None:
+    dot_prefix = f"{prefix}." if prefix else ""
+    colon_prefix = f"{prefix}: " if prefix else ""
+
+    if not isinstance(raw, Mapping):
+        target = prefix if prefix else "Slot specification"
+        issues.append(f"{target} must be an object.")
+        return None
+
+    start_count = len(issues)
+
+    base_model_id_raw = raw.get("base_model_id")
+    base_model_id = ""
+    if not isinstance(base_model_id_raw, str) or not base_model_id_raw.strip():
+        issues.append(f"{dot_prefix}base_model_id must be a non-empty string.")
+    else:
+        base_model_id = base_model_id_raw.strip()
+
+    raw_adapters = raw.get("adapters", [])
+    if raw_adapters is None:
+        raw_adapters = []
+
+    adapters: list[AdapterWeight] = []
+    if not isinstance(raw_adapters, list):
+        issues.append(f"{dot_prefix}adapters must be a list of Style Adapter references.")
+    else:
+        if len(raw_adapters) > MAX_ADAPTERS_PER_SLOT:
+            issues.append(
+                f"{colon_prefix}supports at most {MAX_ADAPTERS_PER_SLOT} Style Adapters per Slot, "
+                f"got {len(raw_adapters)}."
+            )
+        seen_adapter_ids: set[str] = set()
+        for a_idx, raw_a in enumerate(raw_adapters):
+            a_prefix = f"{dot_prefix}adapters[{a_idx}]"
+            if not isinstance(raw_a, Mapping):
+                issues.append(f"{a_prefix} must be an object.")
+                continue
+            adapter_id_raw = raw_a.get("adapter_id")
+            if not isinstance(adapter_id_raw, str) or not adapter_id_raw.strip():
+                issues.append(f"{a_prefix}.adapter_id must be a non-empty string.")
+                continue
+            adapter_id = adapter_id_raw.strip()
+            if adapter_id in seen_adapter_ids:
+                issues.append(
+                    f"{a_prefix}: duplicate Style Adapter '{adapter_id}' within the same Slot."
+                )
+            seen_adapter_ids.add(adapter_id)
+
+            strength = _validate_adapter_strength(
+                raw_a.get("strength"),
+                prefix=a_prefix,
+                issues=issues,
+            )
+            if strength is None:
+                continue
+            adapters.append(AdapterWeight(adapter_id=adapter_id, strength=strength))
+
+    label_raw = raw.get("label")
+    label: str | None = None
+    if label_raw is not None and not isinstance(label_raw, str):
+        issues.append(f"{dot_prefix}label must be a string or null.")
+    elif isinstance(label_raw, str):
+        label = label_raw
+
+    if len(issues) > start_count:
+        return None
+    return SlotSpec(
+        base_model_id=base_model_id,
+        adapters=tuple(adapters),
+        label=label,
+    )
+
+
+def parse_slot_spec(raw: Mapping[str, Any], *, prefix: str = "") -> SlotSpec:
+    """Parse and validate a raw Slot payload into an immutable SlotSpec."""
+    issues: list[str] = []
+    spec = _parse_slot_spec_into(raw, prefix=prefix, issues=issues)
+    if issues or spec is None:
+        raise ComparisonValidationError(tuple(issues))
+    return spec
+
+
+def _resolve_slot_spec_into(
+    slot_spec: SlotSpec,
+    *,
+    base_models_by_id: Mapping[str, BaseModel],
+    adapters_by_id: Mapping[str, StyleAdapter],
+    slot_index: int,
+    prefix: str,
+    issues: list[str],
+) -> ResolvedSlot | None:
+    colon_prefix = f"{prefix}: " if prefix else ""
+    dot_prefix = f"{prefix}." if prefix else ""
+    start_count = len(issues)
+
+    base_model = base_models_by_id.get(slot_spec.base_model_id)
+    if base_model is None:
+        issues.append(f"{colon_prefix}Unknown Base Model '{slot_spec.base_model_id}'.")
+        return None
+
+    if len(slot_spec.adapters) > MAX_ADAPTERS_PER_SLOT:
+        issues.append(
+            f"{colon_prefix}supports at most {MAX_ADAPTERS_PER_SLOT} Style Adapters per Slot, "
+            f"got {len(slot_spec.adapters)}."
+        )
+
+    seen_adapter_ids: set[str] = set()
+    resolved_adapters: list[ResolvedAdapter] = []
+    for a_idx, ref in enumerate(slot_spec.adapters):
+        a_prefix = f"{dot_prefix}adapters[{a_idx}]"
+        adapter = adapters_by_id.get(ref.adapter_id)
+        if adapter is None:
+            issues.append(f"{a_prefix}: Unknown Style Adapter '{ref.adapter_id}'.")
+            continue
+        if adapter.base_model_id != base_model.id:
+            issues.append(
+                f"{a_prefix}: Style Adapter '{adapter.id}' belongs to Base Model "
+                f"'{adapter.base_model_id}', not '{base_model.id}'."
+            )
+        if adapter.id in seen_adapter_ids:
+            issues.append(
+                f"{a_prefix}: duplicate Style Adapter '{adapter.id}' within the same Slot."
+            )
+        seen_adapter_ids.add(adapter.id)
+
+        strength = _validate_adapter_strength(
+            ref.strength,
+            prefix=a_prefix,
+            issues=issues,
+        )
+        if strength is None:
+            continue
+        resolved_adapters.append(ResolvedAdapter(adapter=adapter, strength=strength))
+
+    if len(issues) > start_count:
+        return None
+
+    adapter_tuple = tuple(resolved_adapters)
+    custom_label = slot_spec.label.strip() if isinstance(slot_spec.label, str) else ""
+    label = custom_label or format_slot_label(base_model, adapter_tuple)
+    return ResolvedSlot(
+        slot_index=slot_index,
+        label=label,
+        base_model=base_model,
+        adapters=adapter_tuple,
+    )
+
+
+def resolve_slot_spec(
+    slot_spec: SlotSpec,
+    registry: Registry,
+    *,
+    slot_index: int = 0,
+    prefix: str = "",
+) -> ResolvedSlot:
+    """Resolve and validate a SlotSpec against the Registry into a ResolvedSlot."""
+    issues: list[str] = []
+    base_models_by_id: dict[str, BaseModel] = {bm.id: bm for bm in registry.base_models}
+    adapters_by_id: dict[str, StyleAdapter] = {sa.id: sa for sa in registry.style_adapters}
+    resolved = _resolve_slot_spec_into(
+        slot_spec,
+        base_models_by_id=base_models_by_id,
+        adapters_by_id=adapters_by_id,
+        slot_index=slot_index,
+        prefix=prefix,
+        issues=issues,
+    )
+    if issues or resolved is None:
+        raise ComparisonValidationError(tuple(issues or ("Invalid Slot specification.",)))
+    return resolved
+
+
+def _validate_comparison_controls_into(
+    *,
+    slot_count: int | None,
+    blind_mode: object,
+    blind_seed: object,
+    title: object,
+    issues: list[str],
+) -> tuple[bool, int | None, str | None]:
+    clean_blind_mode = False
+    if not isinstance(blind_mode, bool):
+        issues.append("blind_mode must be a boolean.")
+    else:
+        clean_blind_mode = blind_mode
+
+    clean_blind_seed: int | None = None
+    if blind_seed is not None:
+        if isinstance(blind_seed, bool) or not isinstance(blind_seed, int):
+            issues.append("blind_seed must be an integer or null.")
+        else:
+            clean_blind_seed = blind_seed
+
+    clean_title: str | None = None
+    if title is not None:
+        if not isinstance(title, str):
+            issues.append("title must be a string or null.")
+        else:
+            clean_title = title
+
+    if slot_count is not None:
+        if slot_count < 1:
+            issues.append(f"Generation requires at least 1 Slot, got {slot_count}.")
+        if clean_blind_mode and slot_count < 2:
+            issues.append(f"Blind Mode requires at least 2 Slots, got {slot_count}.")
+
+    return clean_blind_mode, clean_blind_seed, clean_title
+
+
+def parse_comparison_request(raw: Mapping[str, Any]) -> ComparisonRequest:
+    """Parse and validate a raw Comparison JSON payload into an immutable ComparisonRequest."""
+    if not isinstance(raw, Mapping):
+        raise ComparisonValidationError("Request body must be a JSON object.")
+
+    issues: list[str] = []
+
+    raw_slots = raw.get("slots")
+    parsed_slots: list[SlotSpec] = []
+    slot_count: int | None = None
+    if not isinstance(raw_slots, list):
+        issues.append("slots must be a JSON list of Slot objects.")
+    else:
+        slot_count = len(raw_slots)
+        for idx, item in enumerate(raw_slots):
+            parsed = _parse_slot_spec_into(item, prefix=f"slots[{idx}]", issues=issues)
+            if parsed is not None:
+                parsed_slots.append(parsed)
+
+    params = _validate_generation_parameters_into(
+        prompt=raw.get("prompt", ""),
+        negative_prompt=raw.get("negative_prompt", ""),
+        seed=raw.get("seed", 42),
+        steps=raw.get("steps", 25),
+        guidance_scale=raw.get("guidance_scale", 7.5),
+        resolution=raw.get("resolution", 768),
+        capture_strip=raw.get("capture_strip", False),
+        issues=issues,
+    )
+
+    blind_mode, blind_seed, title = _validate_comparison_controls_into(
+        slot_count=slot_count,
+        blind_mode=raw.get("blind_mode", False),
+        blind_seed=raw.get("blind_seed"),
+        title=raw.get("title"),
+        issues=issues,
+    )
+
+    if issues or params is None:
+        raise ComparisonValidationError(tuple(issues))
+
+    return ComparisonRequest(
+        prompt=params.prompt,
+        negative_prompt=params.negative_prompt,
+        seed=params.seed,
+        steps=params.steps,
+        guidance_scale=params.guidance_scale,
+        resolution=params.resolution,
+        capture_strip=params.capture_strip,
+        blind_mode=blind_mode,
+        blind_seed=blind_seed,
+        title=title,
+        slots=tuple(parsed_slots),
+    )
+
+
 def plan_comparison(request: ComparisonRequest, registry: Registry) -> ComparisonPlan:
     """Validate an N-way ComparisonRequest against the Registry into an immutable ComparisonPlan."""
     issues: list[str] = []
 
-    prompt = request.prompt.strip() if isinstance(request.prompt, str) else ""
-    if not prompt:
-        issues.append("prompt must be a non-empty string.")
-
-    negative_prompt = (
-        request.negative_prompt.strip() if isinstance(request.negative_prompt, str) else ""
+    params = _validate_generation_parameters_into(
+        prompt=request.prompt,
+        negative_prompt=request.negative_prompt,
+        seed=request.seed,
+        steps=request.steps,
+        guidance_scale=request.guidance_scale,
+        resolution=request.resolution,
+        capture_strip=request.capture_strip,
+        issues=issues,
     )
 
-    if isinstance(request.seed, bool) or not isinstance(request.seed, int) or request.seed < 0:
-        issues.append("seed must be an integer >= 0.")
-
-    if (
-        isinstance(request.steps, bool)
-        or not isinstance(request.steps, int)
-        or not (_MIN_STEPS <= request.steps <= _MAX_STEPS)
-    ):
-        issues.append(f"steps must be an integer between {_MIN_STEPS} and {_MAX_STEPS}.")
-
-    if (
-        isinstance(request.guidance_scale, bool)
-        or not isinstance(request.guidance_scale, (int, float))
-        or not math.isfinite(float(request.guidance_scale))
-        or not (0.0 <= float(request.guidance_scale) <= _MAX_GUIDANCE_SCALE)
-    ):
-        issues.append(
-            f"guidance_scale must be a finite number between 0.0 and {_MAX_GUIDANCE_SCALE}."
-        )
-
-    if (
-        isinstance(request.resolution, bool)
-        or not isinstance(request.resolution, int)
-        or request.resolution not in ALLOWED_RESOLUTIONS
-    ):
-        issues.append("resolution must be 768 or 1024 (Fast 768px or HD 1024px preset).")
-
-    if request.blind_seed is not None and (
-        isinstance(request.blind_seed, bool) or not isinstance(request.blind_seed, int)
-    ):
-        issues.append("blind_seed must be an integer or null.")
-
-    if len(request.slots) < 1:
-        issues.append(f"Generation requires at least 1 Slot, got {len(request.slots)}.")
-    if request.blind_mode and len(request.slots) < 2:
-        issues.append(f"Blind Mode requires at least 2 Slots, got {len(request.slots)}.")
+    blind_mode, blind_seed, title_raw = _validate_comparison_controls_into(
+        slot_count=len(request.slots),
+        blind_mode=request.blind_mode,
+        blind_seed=request.blind_seed,
+        title=request.title,
+        issues=issues,
+    )
 
     base_models_by_id: dict[str, BaseModel] = {bm.id: bm for bm in registry.base_models}
     adapters_by_id: dict[str, StyleAdapter] = {sa.id: sa for sa in registry.style_adapters}
 
     resolved_slots: list[ResolvedSlot] = []
     for idx, slot_spec in enumerate(request.slots):
-        prefix = f"slots[{idx}]"
-        base_model = base_models_by_id.get(slot_spec.base_model_id)
-        if base_model is None:
-            issues.append(
-                f"{prefix}: Unknown Base Model '{slot_spec.base_model_id}'."
-            )
-            continue
-
-        if len(slot_spec.adapters) > MAX_ADAPTERS_PER_SLOT:
-            issues.append(
-                f"{prefix}: supports at most {MAX_ADAPTERS_PER_SLOT} Style Adapters per Slot, "
-                f"got {len(slot_spec.adapters)}."
-            )
-
-        seen_adapter_ids: set[str] = set()
-        resolved_adapters: list[ResolvedAdapter] = []
-        for a_idx, ref in enumerate(slot_spec.adapters):
-            a_prefix = f"{prefix}.adapters[{a_idx}]"
-            adapter = adapters_by_id.get(ref.adapter_id)
-            if adapter is None:
-                issues.append(f"{a_prefix}: Unknown Style Adapter '{ref.adapter_id}'.")
-                continue
-            if adapter.base_model_id != base_model.id:
-                issues.append(
-                    f"{a_prefix}: Style Adapter '{adapter.id}' belongs to Base Model "
-                    f"'{adapter.base_model_id}', not '{base_model.id}'."
-                )
-            if adapter.id in seen_adapter_ids:
-                issues.append(
-                    f"{a_prefix}: duplicate Style Adapter '{adapter.id}' within the same Slot."
-                )
-            seen_adapter_ids.add(adapter.id)
-
-            if (
-                isinstance(ref.strength, bool)
-                or not isinstance(ref.strength, (int, float))
-                or not math.isfinite(float(ref.strength))
-                or not (0.0 <= float(ref.strength) <= 1.0)
-            ):
-                issues.append(
-                    f"{a_prefix}: strength {ref.strength!r} must be within [0.0, 1.0]."
-                )
-                continue
-
-            resolved_adapters.append(
-                ResolvedAdapter(adapter=adapter, strength=round(float(ref.strength), 4))
-            )
-
-        adapter_tuple = tuple(resolved_adapters)
-        custom_label = slot_spec.label.strip() if isinstance(slot_spec.label, str) else ""
-        label = custom_label or format_slot_label(base_model, adapter_tuple)
-        resolved_slots.append(
-            ResolvedSlot(
-                slot_index=idx,
-                label=label,
-                base_model=base_model,
-                adapters=adapter_tuple,
-            )
+        resolved = _resolve_slot_spec_into(
+            slot_spec,
+            base_models_by_id=base_models_by_id,
+            adapters_by_id=adapters_by_id,
+            slot_index=idx,
+            prefix=f"slots[{idx}]",
+            issues=issues,
         )
+        if resolved is not None:
+            resolved_slots.append(resolved)
 
-    if issues:
+    if issues or params is None:
         raise ComparisonValidationError(tuple(issues))
 
     slots_tuple = tuple(resolved_slots)
     blind = create_blind_assignment(
         len(slots_tuple),
-        enabled=bool(request.blind_mode),
-        blind_seed=request.blind_seed,
+        enabled=blind_mode,
+        blind_seed=blind_seed,
     )
-    custom_title = request.title.strip() if isinstance(request.title, str) else ""
-    title = custom_title or derive_comparison_title(prompt, slots_tuple)
+    custom_title = title_raw.strip() if title_raw is not None else ""
+    title = custom_title or derive_comparison_title(params.prompt, slots_tuple)
 
     return ComparisonPlan(
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        seed=request.seed,
-        steps=request.steps,
-        guidance_scale=float(request.guidance_scale),
-        resolution=request.resolution,
-        capture_strip=bool(request.capture_strip),
+        prompt=params.prompt,
+        negative_prompt=params.negative_prompt,
+        seed=params.seed,
+        steps=params.steps,
+        guidance_scale=params.guidance_scale,
+        resolution=params.resolution,
+        capture_strip=params.capture_strip,
         slots=slots_tuple,
         blind=blind,
         title=title,

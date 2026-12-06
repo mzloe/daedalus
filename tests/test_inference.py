@@ -18,18 +18,20 @@ from daedalus.inference import (
     SlotGenerationRequest,
     SlotGenerationResult,
     SlotSpec,
-    blind_assignment_from_run_state,
-    blind_assignment_to_run_state,
+    parse_comparison_request,
+    parse_slot_spec,
     persist_blind_decision,
     plan_comparison,
     record_blind_vote,
+    resolve_slot_spec,
     reveal_blind_assignment,
     run_comparison,
     run_comparison_stream,
     save_comparison_outcome,
+    validate_generation_parameters,
 )
 from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
-from daedalus.runs import load_run, load_run_image, resolve_run_asset
+from daedalus.runs import RunBlindState, load_run, load_run_image, resolve_run_asset
 from daedalus.ui import StudioConfig, create_studio_app
 
 
@@ -300,6 +302,7 @@ def test_blind_mode_deterministic_shuffle_vote_tie_reveal_and_run_state_roundtri
     plan_a = plan_comparison(req, registry)
     plan_b = plan_comparison(req, registry)
 
+    assert isinstance(plan_a.blind, RunBlindState)
     assert plan_a.blind == plan_b.blind
     assert plan_a.blind.enabled is True
     assert plan_a.blind.revealed is False
@@ -310,27 +313,27 @@ def test_blind_mode_deterministic_shuffle_vote_tie_reveal_and_run_state_roundtri
 
     # Vote by anonymous label stays masked until Reveal
     voted = record_blind_vote(plan_a.blind, anonymous_label="Model B")
+    assert isinstance(voted, RunBlindState)
     assert voted.revealed is False
     assert voted.winner_anonymous_label == "Model B"
     assert voted.winner_slot_index == plan_a.blind.display_order[1]
 
     # Marking Tie clears winner
     tied = record_blind_vote(voted, tie=True)
+    assert isinstance(tied, RunBlindState)
     assert tied.winner_anonymous_label is None
     assert tied.winner_slot_index is None
+    assert tied.tie is True
     assert tied.revealed is False
 
-    # Re-vote and Reveal
+    # Re-vote and Reveal directly on RunBlindState
     voted_again = record_blind_vote(tied, anonymous_label="Model A")
     revealed = reveal_blind_assignment(voted_again)
+    assert isinstance(revealed, RunBlindState)
     assert revealed.revealed is True
+    assert revealed.tie is False
     assert revealed.winner_anonymous_label == "Model A"
     assert revealed.winner_slot_index == plan_a.blind.display_order[0]
-
-    # Round-trip to RunBlindState
-    run_state = blind_assignment_to_run_state(revealed)
-    restored = blind_assignment_from_run_state(run_state)
-    assert restored == revealed
 
     # Reject unknown anonymous label
     with pytest.raises(ComparisonValidationError, match="Model Z"):
@@ -931,6 +934,170 @@ def test_apply_slot_trigger_words_deduplicates_skips_zero_strength_and_is_idempo
     blended = apply_slot_trigger_words("a flame fox", blend_slot)
     assert blended == "league champion splash art, pokemon style illustration, a flame fox"
     assert apply_slot_trigger_words(blended, blend_slot) == blended
+
+
+def test_parse_comparison_request_and_slot_spec_single_source_validation() -> None:
+    registry = _sample_registry()
+
+    raw_payload = {
+        "prompt": "  obsidian lantern forge at midnight  ",
+        "negative_prompt": "  blurry, watermark  ",
+        "seed": 123,
+        "steps": 30,
+        "guidance_scale": 6.5,
+        "resolution": 1024,
+        "capture_strip": True,
+        "blind_mode": True,
+        "blind_seed": 7,
+        "title": "  Forge Test  ",
+        "slots": [
+            {"base_model_id": " sdxl-base-1.0 ", "adapters": None},
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [
+                    {"adapter_id": " pokemon-sdxl-lora ", "strength": 0.75},
+                    {"adapter_id": "lol-splash-sdxl-lora", "strength": 0.5},
+                ],
+                "label": "Custom Blend",
+            },
+        ],
+    }
+
+    parsed_req = parse_comparison_request(raw_payload)
+    assert parsed_req.prompt == "obsidian lantern forge at midnight"
+    assert parsed_req.negative_prompt == "blurry, watermark"
+    assert parsed_req.seed == 123
+    assert parsed_req.steps == 30
+    assert parsed_req.guidance_scale == 6.5
+    assert parsed_req.resolution == 1024
+    assert parsed_req.capture_strip is True
+    assert parsed_req.blind_mode is True
+    assert parsed_req.blind_seed == 7
+    assert parsed_req.title == "  Forge Test  "
+    assert len(parsed_req.slots) == 2
+    assert parsed_req.slots[0] == SlotSpec(base_model_id="sdxl-base-1.0", adapters=(), label=None)
+    assert parsed_req.slots[1] == SlotSpec(
+        base_model_id="sdxl-base-1.0",
+        adapters=(
+            AdapterWeight(adapter_id="pokemon-sdxl-lora", strength=0.75),
+            AdapterWeight(adapter_id="lol-splash-sdxl-lora", strength=0.5),
+        ),
+        label="Custom Blend",
+    )
+
+    plan = plan_comparison(parsed_req, registry)
+    assert isinstance(plan.blind, RunBlindState)
+    assert plan.title == "Forge Test"
+    assert plan.slots[1].label == "Custom Blend"
+
+    # parse_slot_spec + resolve_slot_spec work standalone for single-Slot boundaries
+    slot_spec = parse_slot_spec(
+        {
+            "base_model_id": "sdxl-base-1.0",
+            "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+        }
+    )
+    resolved_slot = resolve_slot_spec(slot_spec, registry, slot_index=3)
+    assert resolved_slot.slot_index == 3
+    assert resolved_slot.label == "Pokemon · 0.8"
+
+    # validate_generation_parameters enforces identical bounds
+    params = validate_generation_parameters(
+        prompt="  a fox  ",
+        negative_prompt="  blurry  ",
+        seed=0,
+        steps=1,
+        guidance_scale=0.0,
+        resolution=768,
+        capture_strip=False,
+    )
+    assert params.prompt == "a fox"
+    assert params.negative_prompt == "blurry"
+    assert params.resolution == 768
+
+    # Exhaustive invalid raw payloads rejected with ComparisonValidationError
+    valid_slots = [
+        {"base_model_id": "sdxl-base-1.0", "adapters": []},
+        {"base_model_id": "sdxl-base-1.0", "adapters": []},
+    ]
+    bad_cases: list[tuple[dict[str, object], str]] = [
+        ({"prompt": "   ", "slots": valid_slots}, "prompt"),
+        ({"prompt": "ok", "negative_prompt": 123, "slots": valid_slots}, "negative_prompt"),
+        ({"prompt": "ok", "seed": True, "slots": valid_slots}, "seed"),
+        ({"prompt": "ok", "steps": 151, "slots": valid_slots}, "steps"),
+        ({"prompt": "ok", "guidance_scale": float("nan"), "slots": valid_slots}, "guidance_scale"),
+        ({"prompt": "ok", "resolution": 512, "slots": valid_slots}, "768 or 1024"),
+        ({"prompt": "ok", "capture_strip": "yes", "slots": valid_slots}, "capture_strip"),
+        ({"prompt": "ok", "blind_mode": "yes", "slots": valid_slots}, "blind_mode"),
+        ({"prompt": "ok", "blind_seed": True, "slots": valid_slots}, "blind_seed"),
+        ({"prompt": "ok", "title": 42, "slots": valid_slots}, "title"),
+        ({"prompt": "ok", "slots": "not-a-list"}, "slots"),
+        ({"prompt": "ok", "slots": []}, "at least 1"),
+        (
+            {"prompt": "ok", "blind_mode": True, "slots": [{"base_model_id": "sdxl-base-1.0"}]},
+            "at least 2",
+        ),
+        ({"prompt": "ok", "slots": [{"base_model_id": "  "}]}, "base_model_id"),
+        (
+            {
+                "prompt": "ok",
+                "slots": [
+                    {
+                        "base_model_id": "sdxl-base-1.0",
+                        "adapters": [
+                            {"adapter_id": "pokemon-sdxl-lora", "strength": 0.5},
+                            {"adapter_id": "pokemon-sdxl-lora", "strength": 0.8},
+                        ],
+                    }
+                ],
+            },
+            "duplicate",
+        ),
+        (
+            {
+                "prompt": "ok",
+                "slots": [
+                    {
+                        "base_model_id": "sdxl-base-1.0",
+                        "adapters": [
+                            {"adapter_id": "pokemon-sdxl-lora", "strength": 0.5},
+                            {"adapter_id": "lol-splash-sdxl-lora", "strength": 0.5},
+                            {"adapter_id": "anime-sdxl-lora", "strength": 0.5},
+                        ],
+                    }
+                ],
+            },
+            "at most 2",
+        ),
+        (
+            {
+                "prompt": "ok",
+                "slots": [
+                    {
+                        "base_model_id": "sdxl-base-1.0",
+                        "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.2}],
+                    }
+                ],
+            },
+            "[0.0, 1.0]",
+        ),
+        (
+            {
+                "prompt": "ok",
+                "slots": [{"base_model_id": "sdxl-base-1.0", "label": 99}],
+            },
+            "label",
+        ),
+    ]
+    for bad_payload, expected_fragment in bad_cases:
+        with pytest.raises(ComparisonValidationError) as exc_info:
+            parse_comparison_request(bad_payload)
+        assert expected_fragment.lower() in str(exc_info.value).lower()
+
+    with pytest.raises(ComparisonValidationError, match="object"):
+        parse_comparison_request("not-an-object")  # type: ignore[arg-type]
+    with pytest.raises(ComparisonValidationError, match="object"):
+        parse_slot_spec("not-an-object")  # type: ignore[arg-type]
 
 
 

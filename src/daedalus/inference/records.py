@@ -8,6 +8,7 @@ from typing import Literal, Protocol, runtime_checkable
 from PIL import Image
 
 from daedalus.registry import BaseModel, StyleAdapter
+from daedalus.runs.records import RunBlindState
 
 ResolutionPreset = Literal[768, 1024]
 ALLOWED_RESOLUTIONS: tuple[int, ...] = (768, 1024)
@@ -87,16 +88,16 @@ class ComparisonRequest:
 
 
 @dataclass(frozen=True)
-class BlindAssignment:
-    """Immutable Blind Mode mapping, optional winner pick, and reveal status (ADR-0004)."""
+class GenerationParameters:
+    """Validated shared generation parameters for Comparison and Worker Slot requests."""
 
-    enabled: bool
-    display_order: tuple[int, ...]
-    anonymous_labels: tuple[str, ...] = ()
-    winner_anonymous_label: str | None = None
-    winner_slot_index: int | None = None
-    tie: bool = False
-    revealed: bool = False
+    prompt: str
+    negative_prompt: str
+    seed: int
+    steps: int
+    guidance_scale: float
+    resolution: int
+    capture_strip: bool
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,7 @@ class ComparisonPlan:
     resolution: int
     capture_strip: bool
     slots: tuple[ResolvedSlot, ...]
-    blind: BlindAssignment
+    blind: RunBlindState
     title: str
 
 

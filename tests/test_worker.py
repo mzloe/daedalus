@@ -212,9 +212,21 @@ def test_worker_rejects_invalid_generate_payloads_with_400() -> None:
         {**_valid_generate_payload(), "prompt": "   "},
         {**_valid_generate_payload(), "base_model_id": "nonexistent-base"},
         {**_valid_generate_payload(), "resolution": 512},
+        {**_valid_generate_payload(), "steps": 0},
+        {**_valid_generate_payload(), "guidance_scale": 99.0},
+        {**_valid_generate_payload(), "seed": -1},
+        {**_valid_generate_payload(), "slot_index": -1},
+        {**_valid_generate_payload(), "capture_strip": "yes"},
         {
             **_valid_generate_payload(),
             "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
+        },
+        {
+            **_valid_generate_payload(),
+            "adapters": [
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.5},
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.8},
+            ],
         },
         {
             **_valid_generate_payload(),

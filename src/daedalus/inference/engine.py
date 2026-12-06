@@ -9,8 +9,6 @@ from pathlib import Path
 from PIL import Image
 
 from daedalus.inference.planner import (
-    blind_assignment_from_run_state,
-    blind_assignment_to_run_state,
     build_slot_requests,
     record_blind_vote,
     reveal_blind_assignment,
@@ -121,7 +119,7 @@ def comparison_outcome_to_manifest(
             )
         )
 
-    blind_state = blind_assignment_to_run_state(plan.blind) if plan.blind.enabled else None
+    blind_state = plan.blind if plan.blind.enabled else None
     preset_tag = "fast-768" if plan.resolution <= 768 else "hd-1024"
 
     return RunManifest(
@@ -203,17 +201,17 @@ def persist_blind_decision(
             f"Run '{record.manifest.run_id}' does not have Blind Mode enabled."
         )
 
-    assignment = blind_assignment_from_run_state(existing)
+    updated_blind = existing
 
     if tie or winner_anonymous_label is not None or winner_slot_index is not None:
-        assignment = record_blind_vote(
-            assignment,
+        updated_blind = record_blind_vote(
+            updated_blind,
             anonymous_label=winner_anonymous_label,
             slot_index=winner_slot_index,
             tie=tie,
         )
 
     if reveal is True:
-        assignment = reveal_blind_assignment(assignment)
+        updated_blind = reveal_blind_assignment(updated_blind)
 
-    return update_run_blind_state(record, blind_assignment_to_run_state(assignment))
+    return update_run_blind_state(record, updated_blind)

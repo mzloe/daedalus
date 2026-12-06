@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hmac
 import inspect
-import math
 import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -29,28 +28,25 @@ from PIL import Image
 
 from daedalus import __version__
 from daedalus.inference.mock import MockAdapter
-from daedalus.inference.planner import format_slot_label
+from daedalus.inference.planner import (
+    parse_slot_spec,
+    resolve_slot_spec,
+    validate_generation_parameters,
+)
 from daedalus.inference.records import (
-    ALLOWED_RESOLUTIONS,
-    MAX_ADAPTERS_PER_SLOT,
     ComparisonValidationError,
     InferenceAdapter,
     InferenceError,
-    ResolvedAdapter,
     ResolvedSlot,
     SlotGenerationRequest,
     SlotGenerationResult,
 )
 from daedalus.inference.sdxl import SdxlCudaAdapter
-from daedalus.registry import BaseModel, Registry, StyleAdapter, load_registry
+from daedalus.registry import BaseModel, Registry, load_registry
 from daedalus.workers.codec import decode_image_base64_png, encode_image_base64_png
 
 if TYPE_CHECKING:
     from daedalus.evaluation.records import ClipScorer
-
-_MIN_STEPS = 1
-_MAX_STEPS = 150
-_MAX_GUIDANCE_SCALE = 30.0
 
 
 @dataclass(frozen=True)
@@ -140,146 +136,31 @@ def parse_slot_request_payload(
     if not isinstance(raw, Mapping):
         raise ComparisonValidationError("Request body must be a JSON object.")
 
-    issues: list[str] = []
-
     slot_index = raw.get("slot_index", 0)
     if isinstance(slot_index, bool) or not isinstance(slot_index, int) or slot_index < 0:
-        issues.append("slot_index must be an integer >= 0.")
+        raise ComparisonValidationError("slot_index must be an integer >= 0.")
 
-    prompt_raw = raw.get("prompt", "")
-    prompt = prompt_raw.strip() if isinstance(prompt_raw, str) else ""
-    if not prompt:
-        issues.append("prompt must be a non-empty string.")
-
-    neg_raw = raw.get("negative_prompt", "")
-    if not isinstance(neg_raw, str):
-        issues.append("negative_prompt must be a string.")
-        negative_prompt = ""
-    else:
-        negative_prompt = neg_raw.strip()
-
-    seed = raw.get("seed", 42)
-    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
-        issues.append("seed must be an integer >= 0.")
-
-    steps = raw.get("steps", 25)
-    if (
-        isinstance(steps, bool)
-        or not isinstance(steps, int)
-        or not (_MIN_STEPS <= steps <= _MAX_STEPS)
-    ):
-        issues.append(f"steps must be an integer between {_MIN_STEPS} and {_MAX_STEPS}.")
-
-    guidance_scale = raw.get("guidance_scale", 7.5)
-    if (
-        isinstance(guidance_scale, bool)
-        or not isinstance(guidance_scale, (int, float))
-        or not math.isfinite(float(guidance_scale))
-        or not (0.0 <= float(guidance_scale) <= _MAX_GUIDANCE_SCALE)
-    ):
-        issues.append(
-            f"guidance_scale must be a finite number between 0.0 and {_MAX_GUIDANCE_SCALE}."
-        )
-
-    resolution = raw.get("resolution", 768)
-    if (
-        isinstance(resolution, bool)
-        or not isinstance(resolution, int)
-        or resolution not in ALLOWED_RESOLUTIONS
-    ):
-        issues.append("resolution must be 768 or 1024 (Fast 768px or HD 1024px preset).")
-
-    capture_strip = raw.get("capture_strip", False)
-    if not isinstance(capture_strip, bool):
-        issues.append("capture_strip must be a boolean.")
-
-    base_model_id_raw = raw.get("base_model_id")
-    base_models_by_id: dict[str, BaseModel] = {bm.id: bm for bm in registry.base_models}
-    adapters_by_id: dict[str, StyleAdapter] = {sa.id: sa for sa in registry.style_adapters}
-
-    base_model: BaseModel | None = None
-    if not isinstance(base_model_id_raw, str) or not base_model_id_raw.strip():
-        issues.append("base_model_id must be a non-empty string.")
-    else:
-        base_model = base_models_by_id.get(base_model_id_raw.strip())
-        if base_model is None:
-            issues.append(f"Unknown Base Model '{base_model_id_raw.strip()}'.")
-
-    raw_adapters = raw.get("adapters", [])
-    if raw_adapters is None:
-        raw_adapters = []
-    resolved_adapters: list[ResolvedAdapter] = []
-    if not isinstance(raw_adapters, list):
-        issues.append("adapters must be a list of Style Adapter references.")
-    else:
-        if len(raw_adapters) > MAX_ADAPTERS_PER_SLOT:
-            issues.append(
-                f"supports at most {MAX_ADAPTERS_PER_SLOT} Style Adapters per Slot, "
-                f"got {len(raw_adapters)}."
-            )
-        seen_ids: set[str] = set()
-        for idx, item in enumerate(raw_adapters):
-            prefix = f"adapters[{idx}]"
-            if not isinstance(item, Mapping):
-                issues.append(f"{prefix} must be an object.")
-                continue
-            adapter_id_raw = item.get("adapter_id")
-            strength_raw = item.get("strength")
-            if not isinstance(adapter_id_raw, str) or not adapter_id_raw.strip():
-                issues.append(f"{prefix}.adapter_id must be a non-empty string.")
-                continue
-            adapter_id = adapter_id_raw.strip()
-            adapter_obj = adapters_by_id.get(adapter_id)
-            if adapter_obj is None:
-                issues.append(f"{prefix}: Unknown Style Adapter '{adapter_id}'.")
-                continue
-            if base_model is not None and adapter_obj.base_model_id != base_model.id:
-                issues.append(
-                    f"{prefix}: Style Adapter '{adapter_id}' belongs to Base Model "
-                    f"'{adapter_obj.base_model_id}', not '{base_model.id}'."
-                )
-            if adapter_id in seen_ids:
-                issues.append(f"{prefix}: duplicate Style Adapter '{adapter_id}' in Slot.")
-            seen_ids.add(adapter_id)
-
-            if (
-                isinstance(strength_raw, bool)
-                or not isinstance(strength_raw, (int, float))
-                or not math.isfinite(float(strength_raw))
-                or not (0.0 <= float(strength_raw) <= 1.0)
-            ):
-                issues.append(f"{prefix}: strength {strength_raw!r} must be within [0.0, 1.0].")
-                continue
-            resolved_adapters.append(
-                ResolvedAdapter(adapter=adapter_obj, strength=round(float(strength_raw), 4))
-            )
-
-    label_raw = raw.get("label")
-    if label_raw is not None and not isinstance(label_raw, str):
-        issues.append("label must be a string or null.")
-
-    if issues or base_model is None:
-        raise ComparisonValidationError(tuple(issues or ("Invalid Slot generation payload.",)))
-
-    adapters_tuple = tuple(resolved_adapters)
-    custom_label = label_raw.strip() if isinstance(label_raw, str) else ""
-    slot_label = custom_label or format_slot_label(base_model, adapters_tuple)
-
-    resolved_slot = ResolvedSlot(
-        slot_index=int(slot_index),
-        label=slot_label,
-        base_model=base_model,
-        adapters=adapters_tuple,
+    params = validate_generation_parameters(
+        prompt=raw.get("prompt", ""),
+        negative_prompt=raw.get("negative_prompt", ""),
+        seed=raw.get("seed", 42),
+        steps=raw.get("steps", 25),
+        guidance_scale=raw.get("guidance_scale", 7.5),
+        resolution=raw.get("resolution", 768),
+        capture_strip=raw.get("capture_strip", False),
     )
+    slot_spec = parse_slot_spec(raw)
+    resolved_slot = resolve_slot_spec(slot_spec, registry, slot_index=slot_index)
+
     return SlotGenerationRequest(
         slot=resolved_slot,
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        seed=int(seed),
-        steps=int(steps),
-        guidance_scale=float(guidance_scale),
-        resolution=int(resolution),
-        capture_strip=bool(capture_strip),
+        prompt=params.prompt,
+        negative_prompt=params.negative_prompt,
+        seed=params.seed,
+        steps=params.steps,
+        guidance_scale=params.guidance_scale,
+        resolution=params.resolution,
+        capture_strip=params.capture_strip,
     )
 
 

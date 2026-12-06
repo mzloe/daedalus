@@ -2,32 +2,27 @@
 
 from __future__ import annotations
 
-import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
-from typing import Annotated, Any, cast
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 
 from daedalus.inference import (
-    ALLOWED_RESOLUTIONS,
-    AdapterWeight,
     ComparisonOutcome,
     ComparisonPlan,
-    ComparisonRequest,
     ComparisonValidationError,
     InferenceAdapter,
     InferenceError,
-    ResolutionPreset,
     SlotGenerationResult,
     SlotGenerator,
-    SlotSpec,
     persist_blind_decision,
     plan_comparison,
     run_comparison_stream,
     save_comparison_outcome,
 )
+from daedalus.inference.planner import parse_comparison_request
 from daedalus.registry import Registry
 from daedalus.runs import (
     RunPersistenceError,
@@ -53,123 +48,6 @@ from daedalus.workers import (
     image_to_png_data_url,
     utc_now_iso,
 )
-
-
-def _parse_compare_request(raw: Mapping[str, Any]) -> ComparisonRequest:
-    if not isinstance(raw, Mapping):
-        raise ComparisonValidationError("Request body must be a JSON object.")
-
-    raw_slots = raw.get("slots")
-    if not isinstance(raw_slots, list):
-        raise ComparisonValidationError("slots must be a JSON list of Slot objects.")
-
-    parsed_slots: list[SlotSpec] = []
-    for idx, item in enumerate(raw_slots):
-        if not isinstance(item, Mapping):
-            raise ComparisonValidationError(f"slots[{idx}] must be an object.")
-        base_model_id = item.get("base_model_id")
-        if not isinstance(base_model_id, str) or not base_model_id.strip():
-            raise ComparisonValidationError(
-                f"slots[{idx}].base_model_id must be a non-empty string."
-            )
-        raw_adapters = item.get("adapters", [])
-        if raw_adapters is None:
-            raw_adapters = []
-        if not isinstance(raw_adapters, list):
-            raise ComparisonValidationError(f"slots[{idx}].adapters must be a list.")
-
-        adapters: list[AdapterWeight] = []
-        for a_idx, raw_a in enumerate(raw_adapters):
-            if not isinstance(raw_a, Mapping):
-                raise ComparisonValidationError(
-                    f"slots[{idx}].adapters[{a_idx}] must be an object."
-                )
-            adapter_id = raw_a.get("adapter_id")
-            strength = raw_a.get("strength")
-            if not isinstance(adapter_id, str) or not adapter_id.strip():
-                raise ComparisonValidationError(
-                    f"slots[{idx}].adapters[{a_idx}].adapter_id must be a non-empty string."
-                )
-            if isinstance(strength, bool) or not isinstance(strength, (int, float)):
-                raise ComparisonValidationError(
-                    f"slots[{idx}].adapters[{a_idx}].strength must be a number."
-                )
-            adapters.append(AdapterWeight(adapter_id=adapter_id.strip(), strength=float(strength)))
-
-        label_raw = item.get("label")
-        if label_raw is not None and not isinstance(label_raw, str):
-            raise ComparisonValidationError(f"slots[{idx}].label must be a string or null.")
-
-        parsed_slots.append(
-            SlotSpec(
-                base_model_id=base_model_id.strip(),
-                adapters=tuple(adapters),
-                label=label_raw,
-            )
-        )
-
-    prompt = raw.get("prompt", "")
-    negative_prompt = raw.get("negative_prompt", "")
-    seed_raw = raw.get("seed", 42)
-    steps_raw = raw.get("steps", 25)
-    guidance_raw = raw.get("guidance_scale", 7.5)
-    resolution_raw = raw.get("resolution", 768)
-    capture_strip = raw.get("capture_strip", False)
-    blind_mode = raw.get("blind_mode", False)
-    blind_seed_raw = raw.get("blind_seed")
-    title = raw.get("title")
-
-    if not isinstance(capture_strip, bool):
-        raise ComparisonValidationError("capture_strip must be a boolean.")
-    if not isinstance(blind_mode, bool):
-        raise ComparisonValidationError("blind_mode must be a boolean.")
-    if title is not None and not isinstance(title, str):
-        raise ComparisonValidationError("title must be a string or null.")
-    if not isinstance(prompt, str):
-        raise ComparisonValidationError("prompt must be a string.")
-    if not isinstance(negative_prompt, str):
-        raise ComparisonValidationError("negative_prompt must be a string.")
-    if isinstance(seed_raw, bool) or not isinstance(seed_raw, int) or seed_raw < 0:
-        raise ComparisonValidationError("seed must be an integer >= 0.")
-    if isinstance(steps_raw, bool) or not isinstance(steps_raw, int) or not (1 <= steps_raw <= 150):
-        raise ComparisonValidationError("steps must be an integer between 1 and 150.")
-    if (
-        isinstance(guidance_raw, bool)
-        or not isinstance(guidance_raw, (int, float))
-        or not math.isfinite(float(guidance_raw))
-        or not (0.0 <= float(guidance_raw) <= 30.0)
-    ):
-        raise ComparisonValidationError(
-            "guidance_scale must be a finite number between 0.0 and 30.0."
-        )
-    if (
-        isinstance(resolution_raw, bool)
-        or not isinstance(resolution_raw, int)
-        or resolution_raw not in ALLOWED_RESOLUTIONS
-    ):
-        raise ComparisonValidationError(
-            "resolution must be 768 or 1024 (Fast 768px or HD 1024px preset)."
-        )
-    if blind_seed_raw is not None and (
-        isinstance(blind_seed_raw, bool) or not isinstance(blind_seed_raw, int)
-    ):
-        raise ComparisonValidationError("blind_seed must be an integer or null.")
-
-    resolution = cast(ResolutionPreset, resolution_raw)
-
-    return ComparisonRequest(
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        seed=seed_raw,
-        steps=steps_raw,
-        guidance_scale=float(guidance_raw),
-        resolution=resolution,
-        capture_strip=capture_strip,
-        blind_mode=blind_mode,
-        blind_seed=blind_seed_raw,
-        title=title,
-        slots=tuple(parsed_slots),
-    )
 
 
 def _serialize_plan(
@@ -260,9 +138,9 @@ def create_compare_router(
         payload: Annotated[dict[str, Any], Body()],
     ) -> dict[str, object]:
         try:
-            req = _parse_compare_request(payload)
+            req = parse_comparison_request(payload)
             plan = plan_comparison(req, registry)
-        except ComparisonValidationError as exc:
+        except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
@@ -285,9 +163,9 @@ def create_compare_router(
         payload: Annotated[dict[str, Any], Body()],
     ) -> StreamingResponse:
         try:
-            req = _parse_compare_request(payload)
+            req = parse_comparison_request(payload)
             plan = plan_comparison(req, registry)
-        except ComparisonValidationError as exc:
+        except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         failover_events: list[WorkerFailoverEvent] = []
