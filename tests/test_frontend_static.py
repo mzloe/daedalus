@@ -23,10 +23,17 @@ _HTML_ID_RE = re.compile(r"""\bid\s*=\s*["']([A-Za-z0-9_:-]+)["']""")
 _JS_GET_ELEMENT_BY_ID_RE = re.compile(
     r"""document\.getElementById\(\s*["']([^"']+)["']\s*\)"""
 )
+_JS_QUERY_SELECTOR_RE = re.compile(
+    r"""\.querySelector(?:All)?\(\s*["']([^"']+)["']\s*\)"""
+)
+_SELECTOR_ID_RE = re.compile(r"""#([A-Za-z][A-Za-z0-9_:-]*)""")
 _JS_SET_ID_ATTR_RE = re.compile(
     r"""setAttribute\(\s*["']id["']\s*,\s*["']([^"']+)["']\s*\)"""
 )
 _JS_ASSIGN_ID_RE = re.compile(r"""\.id\s*=\s*["']([A-Za-z0-9_:-]+)["']""")
+_HTML_ASSET_ATTR_RE = re.compile(r"""\b(?:src|href)\s*=\s*["']([^"']+)["']""")
+_CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+?)["']?\s*\)""")
+_JS_DEBUG_LOG_RE = re.compile(r"""\bconsole\.(?:log|debug)\s*\(""")
 
 
 def _discover_js_files() -> list[Path]:
@@ -53,7 +60,7 @@ def find_missing_static_dom_ids(
     html_text: str,
     js_sources: dict[str, str],
 ) -> dict[str, list[str]]:
-    """Return static `document.getElementById('...')` IDs missing from HTML and JS templates."""
+    """Return static `#id` targets from `getElementById` / `querySelector*` missing from HTML/JS."""
     known_ids: set[str] = set(_HTML_ID_RE.findall(html_text))
     for js_text in js_sources.values():
         known_ids.update(_HTML_ID_RE.findall(js_text))
@@ -62,11 +69,51 @@ def find_missing_static_dom_ids(
 
     missing: dict[str, list[str]] = {}
     for filename, js_text in sorted(js_sources.items()):
-        for match in _JS_GET_ELEMENT_BY_ID_RE.finditer(js_text):
-            element_id = match.group(1)
+        referenced_ids: list[str] = [
+            match.group(1) for match in _JS_GET_ELEMENT_BY_ID_RE.finditer(js_text)
+        ]
+        for selector_match in _JS_QUERY_SELECTOR_RE.finditer(js_text):
+            referenced_ids.extend(_SELECTOR_ID_RE.findall(selector_match.group(1)))
+
+        for element_id in referenced_ids:
             if element_id not in known_ids:
                 missing.setdefault(element_id, []).append(filename)
     return missing
+
+
+def find_broken_static_asset_refs(
+    html_text: str,
+    css_text: str,
+    static_dir: Path,
+) -> list[str]:
+    """Return local `/static/...` or relative asset refs in HTML/CSS that do not exist on disk."""
+    broken: list[str] = []
+    candidates = _HTML_ASSET_ATTR_RE.findall(html_text) + _CSS_URL_RE.findall(
+        _CSS_COMMENT_RE.sub("", css_text)
+    )
+    for raw_ref in candidates:
+        ref = raw_ref.strip().split("?", 1)[0].split("#", 1)[0]
+        if not ref or ref.startswith(("http://", "https://", "data:", "mailto:", "//")):
+            continue
+        if ref.startswith("/static/"):
+            target = static_dir / ref.removeprefix("/static/")
+        elif ref.startswith("/"):
+            continue
+        else:
+            target = static_dir / ref
+        if not target.is_file():
+            broken.append(raw_ref)
+    return broken
+
+
+def find_stray_debug_logs(js_sources: dict[str, str]) -> dict[str, int]:
+    """Return filenames with stray `console.log(...)` or `console.debug(...)` calls."""
+    findings: dict[str, int] = {}
+    for filename, js_text in sorted(js_sources.items()):
+        count = len(_JS_DEBUG_LOG_RE.findall(js_text))
+        if count:
+            findings[filename] = count
+    return findings
 
 
 JS_FILES = _discover_js_files()
@@ -102,22 +149,49 @@ def test_styles_css_has_no_undefined_css_variables() -> None:
     )
 
 
-def test_static_js_get_element_by_id_calls_resolve() -> None:
+def test_static_js_id_selectors_resolve() -> None:
     html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
     js_sources = {path.name: path.read_text(encoding="utf-8") for path in JS_FILES}
     missing = find_missing_static_dom_ids(html_text, js_sources)
     assert not missing, (
-        "Static document.getElementById(...) targets not found in index.html or JS templates: "
+        "Static getElementById / querySelector '#id' targets not found in index.html or JS: "
         f"{missing}"
     )
 
 
-def test_frontend_static_checkers_catch_undefined_tokens_and_missing_ids() -> None:
+def test_static_asset_references_exist_on_disk() -> None:
+    html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
+    css_text = STYLES_CSS_PATH.read_text(encoding="utf-8")
+    broken = find_broken_static_asset_refs(html_text, css_text, STATIC_DIR)
+    assert not broken, f"Broken static asset references in index.html/styles.css: {broken}"
+
+
+def test_ui_js_has_no_stray_debug_logs() -> None:
+    js_sources = {path.name: path.read_text(encoding="utf-8") for path in JS_FILES}
+    stray = find_stray_debug_logs(js_sources)
+    assert not stray, f"Stray console.log/console.debug calls found in UI JS: {stray}"
+
+
+def test_frontend_static_checkers_catch_broken_tokens_ids_assets_and_logs(tmp_path: Path) -> None:
     bad_css = ":root { --accent: #3366ff; }\n.badge { color: var(--status-green); }\n"
     assert find_undefined_css_variables(bad_css) == {"--status-green"}
 
     bad_missing = find_missing_static_dom_ids(
         '<div id="existing-id"></div>',
-        {"demo.js": 'document.getElementById("existing-id"); document.getElementById("ghost-id");'},
+        {
+            "demo.js": (
+                'document.getElementById("existing-id"); '
+                'document.getElementById("ghost-id"); '
+                'el.querySelector("#missing-btn");'
+            )
+        },
     )
-    assert bad_missing == {"ghost-id": ["demo.js"]}
+    assert bad_missing == {"ghost-id": ["demo.js"], "missing-btn": ["demo.js"]}
+
+    assert find_broken_static_asset_refs(
+        '<script src="/static/js/missing.js"></script>',
+        ".hero { background: url('/static/img/nope.png'); }",
+        tmp_path,
+    ) == ["/static/js/missing.js", "/static/img/nope.png"]
+
+    assert find_stray_debug_logs({"noisy.js": 'console.log("debug");'}) == {"noisy.js": 1}

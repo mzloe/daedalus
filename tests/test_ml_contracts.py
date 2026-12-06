@@ -1,4 +1,4 @@
-"""Offline cross-module ML contract tests preventing PR #17 and PR #18 regressions."""
+"""Offline cross-module ML contract tests for LoRA weight round-trips and trigger-word wiring."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def test_peft_lora_key_schema_round_trip_clean_and_legacy_prefixes() -> None:
     saved_clean_state = {f"unet.{k}": v for k, v in trainer_cleaned.items()}
     loaded_clean = normalize_lora_state_dict_for_diffusers(saved_clean_state)
 
-    # 3. Legacy pre-PR#17 checkpoints (`unet.base_model.model.*`) and raw `base_model.model.*` keys.
+    # 3. Legacy checkpoints (`unet.base_model.model.*`) and raw `base_model.model.*` keys.
     legacy_double_wrapped = {
         f"unet.base_model.model.{k}": v for k, v in canonical_unet_layers.items()
     }

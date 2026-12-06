@@ -2,39 +2,4 @@
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
-
-echo "[pre-commit] ruff check"
-uv run ruff check . .agents/skills/verify-daedalus/scripts/verify_daedalus.py
-
-echo "[pre-commit] mypy"
-uv run mypy src tests
-
-echo "[pre-commit] node --check (UI static JS)"
-shopt -s nullglob
-js_files=(src/daedalus/ui/static/js/*.js)
-if (( ${#js_files[@]} == 0 )); then
-  echo "ERROR: no JS files found under src/daedalus/ui/static/js/" >&2
-  exit 1
-fi
-for js_file in "${js_files[@]}"; do
-  node --check "$js_file"
-done
-
-echo "[pre-commit] fast contract tests"
-uv run pytest \
-  tests/test_notebooks.py \
-  tests/test_configs.py \
-  tests/test_frontend_static.py \
-  tests/test_ml_contracts.py
-
-echo "[pre-commit] daedalus validate"
-uv run daedalus validate \
-  --registry configs/registry.yaml \
-  --ddpm configs/ddpm_fashion_mnist.yaml \
-  --ddpm configs/ddpm_fashion_mnist_full.yaml \
-  --ddpm configs/ddpm_pixel_sprites.yaml \
-  --lora configs/lora_pokemon.yaml \
-  --lora configs/lora_lol.yaml \
-  --lora configs/lora_anime.yaml \
-  --benchmark configs/benchmark_styles.yaml
+exec "$REPO_ROOT/scripts/check.sh"

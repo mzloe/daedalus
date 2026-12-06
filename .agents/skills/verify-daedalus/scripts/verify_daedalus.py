@@ -2426,10 +2426,10 @@ def _start_flaky_worker_proxy(
     token: str,
     label: str = "Flaky Worker",
     fail_after: int = 1,
-) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+) -> tuple[ThreadingHTTPServer, str]:
     """Start an ephemeral local HTTP proxy that succeeds for `fail_after` generations, then 503s."""
     lock = threading.Lock()
-    state = {"generate_calls": 0}
+    generate_calls = 0
     expected_auth = f"Bearer {token}"
 
     class _FlakyHandler(BaseHTTPRequestHandler):
@@ -2471,9 +2471,10 @@ def _start_flaky_worker_proxy(
             content_len = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(content_len) if content_len > 0 else b""
             if self.path == "/v1/generate":
+                nonlocal generate_calls
                 with lock:
-                    state["generate_calls"] += 1
-                    call_num = state["generate_calls"]
+                    generate_calls += 1
+                    call_num = generate_calls
                 if call_num > fail_after:
                     self._write_json(
                         503,
@@ -2510,7 +2511,7 @@ def _start_flaky_worker_proxy(
     port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    return server, thread, f"http://127.0.0.1:{port}"
+    return server, f"http://127.0.0.1:{port}"
 
 
 def _drive_flaky_worker(args: argparse.Namespace) -> int:
@@ -2553,7 +2554,7 @@ def _drive_flaky_worker(args: argparse.Namespace) -> int:
             token=healthy_tok,
             slug="recovery_worker",
         )
-        flaky_server, _, flaky_url = _start_flaky_worker_proxy(
+        flaky_server, flaky_url = _start_flaky_worker_proxy(
             target_url=backing_url,
             token=flaky_tok,
             label="Flaky Worker",
@@ -2984,7 +2985,8 @@ def cmd_drive_all(args: argparse.Namespace) -> int:
         },
         "cleanup": {
             "stopped_pids": stopped_pids,
-            "proof_preserved": proof_dir.is_dir(),
+            "proof_png_count": len(list(proof_dir.rglob("*.png"))),
+            "proof_preserved": any(proof_dir.rglob("*.png")),
         },
     }
     if setup_error is not None:

@@ -31,14 +31,20 @@ echo "==> pytest (offline default)"
 uv run pytest
 
 echo "==> daedalus validate (all configs)"
-uv run daedalus validate \
-  --registry configs/registry.yaml \
-  --ddpm configs/ddpm_fashion_mnist.yaml \
-  --ddpm configs/ddpm_fashion_mnist_full.yaml \
-  --ddpm configs/ddpm_pixel_sprites.yaml \
-  --lora configs/lora_pokemon.yaml \
-  --lora configs/lora_lol.yaml \
-  --lora configs/lora_anime.yaml \
-  --benchmark configs/benchmark_styles.yaml
+validate_args=()
+for cfg in configs/*.yaml; do
+  base="$(basename "$cfg")"
+  case "$base" in
+    registry.yaml) validate_args+=(--registry "$cfg") ;;
+    ddpm_*.yaml) validate_args+=(--ddpm "$cfg") ;;
+    lora_*.yaml) validate_args+=(--lora "$cfg") ;;
+    benchmark_*.yaml) validate_args+=(--benchmark "$cfg") ;;
+    *)
+      echo "ERROR: unclassified config file $cfg — update scripts/check.sh" >&2
+      exit 1
+      ;;
+  esac
+done
+uv run daedalus validate "${validate_args[@]}"
 
 echo "All checks passed."

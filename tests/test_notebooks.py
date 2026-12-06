@@ -23,6 +23,9 @@ _COLAB_PARAM_CHOICES_RE = re.compile(
     r"""^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=.*?#@param\s+(\[[^\]]+\])""",
     re.MULTILINE,
 )
+_PLACEHOLDER_TOKEN_RE = re.compile(
+    r"\b(?:TODO|FIXME|PLACEHOLDER|CHANGE_ME|REPLACE_ME|YOUR_[A-Z0-9_]+)\b"
+)
 
 
 def _discover_notebooks() -> list[Path]:
@@ -104,10 +107,19 @@ def extract_referenced_config_paths(notebook_text: str) -> set[str]:
     for match in _TEMPLATE_CONFIG_YAML_RE.finditer(notebook_text):
         template = match.group(0)
         var_name = match.group(1)
-        for choice in param_choices.get(var_name, ()):
+        choices = param_choices.get(var_name)
+        if not choices:
+            paths.add(template)
+            continue
+        for choice in choices:
             paths.add(template.replace(f"{{{var_name}}}", choice))
 
     return paths
+
+
+def find_unresolved_placeholders(notebook_text: str) -> list[str]:
+    """Return unresolved placeholder markers left inside notebook cells."""
+    return sorted(set(_PLACEHOLDER_TOKEN_RE.findall(notebook_text)))
 
 
 NOTEBOOK_PATHS = _discover_notebooks()
@@ -173,6 +185,14 @@ def test_notebook_referenced_config_paths_exist_on_disk(notebook_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize("notebook_path", NOTEBOOK_PATHS, ids=lambda p: p.name)
+def test_notebook_has_no_unresolved_placeholders(notebook_path: Path) -> None:
+    data = json.loads(notebook_path.read_text(encoding="utf-8"))
+    all_source = "\n".join(_cell_source(cell) for cell in data["cells"])
+    found = find_unresolved_placeholders(all_source)
+    assert not found, f"{notebook_path.name} contains unresolved placeholders: {found}"
+
+
 def test_notebook_guardrail_helpers_catch_in_kernel_imports_and_multiline_magics() -> None:
     sample_magic = (
         'if True:\n'
@@ -186,3 +206,10 @@ def test_notebook_guardrail_helpers_catch_in_kernel_imports_and_multiline_magics
     assert not find_in_kernel_daedalus_imports(
         "!daedalus validate --registry configs/registry.yaml"
     )
+    assert extract_referenced_config_paths("configs/lora_{MISSING_VAR}.yaml") == {
+        "configs/lora_{MISSING_VAR}.yaml"
+    }
+    assert find_unresolved_placeholders("# TODO replace YOUR_TOKEN_HERE") == [
+        "TODO",
+        "YOUR_TOKEN_HERE",
+    ]
