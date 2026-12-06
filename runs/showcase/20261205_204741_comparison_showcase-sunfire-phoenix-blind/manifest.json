@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "run_id": "20261205_204741_comparison_showcase-sunfire-phoenix-blind",
+  "kind": "comparison",
+  "title": "A legendary sunfire phoenix wreathed in roaring golden\u2026",
+  "created_at": "2026-12-05T20:47:41.135833Z",
+  "parameters": {
+    "prompt": "A legendary sunfire phoenix wreathed in roaring golden flames with massive glowing feather wings soaring beside a young mage casting a luminous turquoise spell barrier, dramatic rim lighting, flying sparks, vibrant orange and teal color palette, dynamic wide angle",
+    "negative_prompt": "blurry, watermark, low contrast, deformed, low quality, worst quality, deformed, mutated, bad anatomy, extra limbs, blurry, watermark, text, signature, monochrome, grayscale",
+    "seed": 898842,
+    "steps": 32,
+    "guidance_scale": 7.0,
+    "resolution": 1024,
+    "capture_strip": true,
+    "execution_mode": "remote",
+    "extra": {
+      "preset": "hd-1024"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "SDXL Base",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_00.jpg",
+      "strip_relpath": "strips/slot_00_strip.jpg",
+      "elapsed_seconds": 37.38,
+      "worker_label": "test",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 1,
+        "label": "Pokemon \u00b7 0.85",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "pokemon-sdxl-lora",
+            "strength": 0.85
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_01.jpg",
+      "strip_relpath": "strips/slot_01_strip.jpg",
+      "elapsed_seconds": 44.226,
+      "worker_label": "test",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 2,
+        "label": "LoL Splash \u00b7 0.85",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.85
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_02.jpg",
+      "strip_relpath": "strips/slot_02_strip.jpg",
+      "elapsed_seconds": 44.836,
+      "worker_label": "test",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 3,
+        "label": "Anime \u00b7 0.85",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "anime-sdxl-lora",
+            "strength": 0.85
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_03.jpg",
+      "strip_relpath": "strips/slot_03_strip.jpg",
+      "elapsed_seconds": 44.809,
+      "worker_label": "test",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 4,
+        "label": "Pokemon \u00b7 0.6 + LoL Splash \u00b7 0.5",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "pokemon-sdxl-lora",
+            "strength": 0.6
+          },
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.5
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_04.jpg",
+      "strip_relpath": "strips/slot_04_strip.jpg",
+      "elapsed_seconds": 47.153,
+      "worker_label": "test",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 5,
+        "label": "LoL Splash \u00b7 0.6 + Anime \u00b7 0.5",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.6
+          },
+          {
+            "adapter_id": "anime-sdxl-lora",
+            "strength": 0.5
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_05.jpg",
+      "strip_relpath": "strips/slot_05_strip.jpg",
+      "elapsed_seconds": 47.3,
+      "worker_label": "test",
+      "error": null
+    }
+  ],
+  "blind_state": {
+    "enabled": true,
+    "display_order": [
+      1,
+      3,
+      0,
+      5,
+      4,
+      2
+    ],
+    "anonymous_labels": [
+      "Model A",
+      "Model B",
+      "Model C",
+      "Model D",
+      "Model E",
+      "Model F"
+    ],
+    "winner_anonymous_label": "Model C",
+    "winner_slot_index": 0,
+    "tie": false,
+    "revealed": true
+  },
+  "benchmark": null,
+  "notes": ""
+}

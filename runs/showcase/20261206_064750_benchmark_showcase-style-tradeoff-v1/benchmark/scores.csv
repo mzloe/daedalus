@@ -1,0 +1,21 @@
+prompt_id,prompt,slot_label,clip_text_score,clip_style_score,image_relpath
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,SDXL Base,0.339081,0.583986,benchmark/images/00_flame-fox_slot_00.jpg
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon (0.8),0.322851,0.700415,benchmark/images/00_flame-fox_slot_01.jpg
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,LoL Splash (0.8),0.354555,0.734755,benchmark/images/00_flame-fox_slot_02.jpg
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon + LoL Blend (0.5 / 0.5),0.353378,0.715216,benchmark/images/00_flame-fox_slot_03.jpg
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,SDXL Base,0.369487,0.538630,benchmark/images/01_storm-knight_slot_00.jpg
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon (0.8),0.376121,0.569527,benchmark/images/01_storm-knight_slot_01.jpg
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,LoL Splash (0.8),0.316840,0.862746,benchmark/images/01_storm-knight_slot_02.jpg
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon + LoL Blend (0.5 / 0.5),0.355000,0.726313,benchmark/images/01_storm-knight_slot_03.jpg
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,SDXL Base,0.393520,0.490813,benchmark/images/02_sky-citadel_slot_00.jpg
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon (0.8),0.421268,0.448914,benchmark/images/02_sky-citadel_slot_01.jpg
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,LoL Splash (0.8),0.333743,0.773063,benchmark/images/02_sky-citadel_slot_02.jpg
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon + LoL Blend (0.5 / 0.5),0.403102,0.629698,benchmark/images/02_sky-citadel_slot_03.jpg
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,SDXL Base,0.398987,0.576817,benchmark/images/03_alchemist-owl_slot_00.jpg
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon (0.8),0.346913,0.576993,benchmark/images/03_alchemist-owl_slot_01.jpg
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,LoL Splash (0.8),0.332887,0.764256,benchmark/images/03_alchemist-owl_slot_02.jpg
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon + LoL Blend (0.5 / 0.5),0.380044,0.703906,benchmark/images/03_alchemist-owl_slot_03.jpg
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,SDXL Base,0.430115,0.419318,benchmark/images/04_harbor-duel_slot_00.jpg
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon (0.8),0.467419,0.402635,benchmark/images/04_harbor-duel_slot_01.jpg
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,LoL Splash (0.8),0.328857,0.778967,benchmark/images/04_harbor-duel_slot_02.jpg
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon + LoL Blend (0.5 / 0.5),0.432707,0.542040,benchmark/images/04_harbor-duel_slot_03.jpg

@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "run_id": "20261206_062835_ddpm_showcase-fashion-mnist-and-sprites",
+  "kind": "ddpm",
+  "title": "Scratch DDPM Pixel Sprites + Fashion-MNIST (E15 vs E30 vs E50)",
+  "created_at": "2026-12-06T06:28:35Z",
+  "parameters": {
+    "prompt": "Unconditional 32x32 Pixel Sprites (3ch) + Fashion-MNIST (1ch) \u00b7 cosine DDIM (50 steps, 4x4)",
+    "negative_prompt": "",
+    "seed": 42,
+    "steps": 50,
+    "guidance_scale": 1.0,
+    "resolution": 32,
+    "capture_strip": true,
+    "execution_mode": "local",
+    "extra": {
+      "dataset": "pixel_sprites+fashion_mnist",
+      "noise_schedule": "cosine",
+      "grid_size": "4x4",
+      "in_channels": "mixed (3ch, 1ch)"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "Pixel Sprites Cosine (Epoch 15)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e15"
+      },
+      "image_relpath": "slots/slot_00.png",
+      "strip_relpath": "strips/slot_00_strip.png",
+      "elapsed_seconds": 10.568,
+      "worker_label": "local-cpu",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 1,
+        "label": "Fashion-MNIST Cosine (Epoch 30)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-fashion-e30"
+      },
+      "image_relpath": "slots/slot_01.png",
+      "strip_relpath": "strips/slot_01_strip.png",
+      "elapsed_seconds": 10.537,
+      "worker_label": "local-cpu",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 2,
+        "label": "Pixel Sprites Cosine (Epoch 50)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e50"
+      },
+      "image_relpath": "slots/slot_02.png",
+      "strip_relpath": "strips/slot_02_strip.png",
+      "elapsed_seconds": 9.842,
+      "worker_label": "local-cpu",
+      "error": null
+    }
+  ],
+  "blind_state": null,
+  "benchmark": null,
+  "notes": "Deterministic CPU DDIM comparison across 3 Scratch Checkpoint(s)."
+}

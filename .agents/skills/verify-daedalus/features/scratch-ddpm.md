@@ -39,7 +39,7 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
      --state-dir "$VERIFY_DIR"
    ```
    Confirms:
-   - `#ddpm-checkpoint-bar` shows discovered local `.pt` checkpoints and remotely hosted Hugging Face entries without broken `Not on Disk` placeholder cards (untrained local-only checkpoints like `ddpm-fashion-e30` are tucked inside collapsed `#ddpm-unavailable-details`).
+   - `#ddpm-checkpoint-bar` shows discovered local `.pt` checkpoints and remotely hosted Hugging Face entries (Pixel Sprites and Fashion-MNIST milestones) without broken `Not on Disk` placeholder cards (any unavailable local-only checkpoints are tucked inside collapsed `#ddpm-unavailable-details`).
    - Driving `#ddpm-seed`, `#ddpm-steps`, `#ddpm-grid-size`, `#ddpm-capture-strip`, and clicking `#ddpm-run-btn` executes real Local CPU DDIM sampling (`POST /api/ddpm/compare` with `execution_target="cpu"`).
    - Attaching a live local `daedalus worker --mock` via `#worker-modal`, switching `#ddpm-compute-target` to `Remote Worker`, and sampling Hugging Face–registered checkpoints executes live Remote Worker DDPM sampling (`POST /v1/ddpm/sample`) and saves a Run with `execution_mode="remote"`.
    - `#ddpm-results-grid` displays side-by-side PNG grids (`naturalWidth > 0`) and `#ddpm-strips` displays wide unclipped denoising progression strips (`width > height * 2`), clickable for Lightbox zoom.

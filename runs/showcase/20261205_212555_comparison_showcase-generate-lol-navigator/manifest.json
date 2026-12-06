@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "run_id": "20261205_212555_comparison_showcase-generate-lol-navigator",
+  "kind": "comparison",
+  "title": "A spirited young sky-ship navigator with wind-swept\u2026",
+  "created_at": "2026-12-05T21:25:55.999094Z",
+  "parameters": {
+    "prompt": "A spirited young sky-ship navigator with wind-swept auburn hair and brass goggles standing on the bow of a floating wooden airship above golden sunset clouds, glowing compass in hand, crisp dramatic backlighting, vivid sky colors, expressive dynamic angle",
+    "negative_prompt": "blurry, low quality, deformed, watermark, low quality, worst quality, deformed, mutated, bad anatomy, extra limbs, blurry, watermark, text, signature, monochrome, grayscale",
+    "seed": 804663,
+    "steps": 30,
+    "guidance_scale": 7.0,
+    "resolution": 1024,
+    "capture_strip": true,
+    "execution_mode": "remote",
+    "extra": {
+      "preset": "hd-1024"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "LoL Splash \u00b7 0.85",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.85
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_00.jpg",
+      "strip_relpath": "strips/slot_00_strip.jpg",
+      "elapsed_seconds": 42.443,
+      "worker_label": "test",
+      "error": null
+    }
+  ],
+  "blind_state": null,
+  "benchmark": null,
+  "notes": ""
+}

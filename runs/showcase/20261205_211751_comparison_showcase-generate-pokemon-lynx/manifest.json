@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "run_id": "20261205_211751_comparison_showcase-generate-pokemon-lynx",
+  "kind": "comparison",
+  "title": "A cute yet fierce electric-crystal lynx creature with\u2026",
+  "created_at": "2026-12-05T21:17:51.928432Z",
+  "parameters": {
+    "prompt": "A cute yet fierce electric-crystal lynx creature with bright yellow lightning stripes and glowing cyan crystal ears perched on a sunlit emerald hilltop, fluffy white clouds in a vivid blue sky, dynamic creature pose, vibrant colors, crisp clean linework",
+    "negative_prompt": "blurry, low quality, deformed, watermark, low quality, worst quality, deformed, mutated, bad anatomy, extra limbs, blurry, watermark, text, signature, monochrome, grayscale",
+    "seed": 506819,
+    "steps": 31,
+    "guidance_scale": 7.0,
+    "resolution": 1024,
+    "capture_strip": true,
+    "execution_mode": "remote",
+    "extra": {
+      "preset": "hd-1024"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "Pokemon \u00b7 0.95",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "pokemon-sdxl-lora",
+            "strength": 0.95
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_00.jpg",
+      "strip_relpath": "strips/slot_00_strip.jpg",
+      "elapsed_seconds": 43.702,
+      "worker_label": "test",
+      "error": null
+    }
+  ],
+  "blind_state": null,
+  "benchmark": null,
+  "notes": ""
+}

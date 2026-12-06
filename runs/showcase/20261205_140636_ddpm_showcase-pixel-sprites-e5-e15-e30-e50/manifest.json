@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "run_id": "20261205_140636_ddpm_showcase-pixel-sprites-e5-e15-e30-e50",
+  "kind": "ddpm",
+  "title": "Scratch DDPM Pixel Sprites (E5 vs E15 vs E30 vs E50)",
+  "created_at": "2026-12-05T14:06:36Z",
+  "parameters": {
+    "prompt": "Unconditional 3x32x32 pixel_sprites \u00b7 cosine DDIM (50 steps, 4x4)",
+    "negative_prompt": "",
+    "seed": 42,
+    "steps": 50,
+    "guidance_scale": 1.0,
+    "resolution": 32,
+    "capture_strip": true,
+    "execution_mode": "local",
+    "extra": {
+      "dataset": "pixel_sprites",
+      "noise_schedule": "cosine",
+      "grid_size": "4x4",
+      "in_channels": "3"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "Pixel Sprites Cosine (Epoch 5)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e05"
+      },
+      "image_relpath": "slots/slot_00.png",
+      "strip_relpath": "strips/slot_00_strip.png",
+      "elapsed_seconds": 9.16,
+      "worker_label": "local-cpu",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 1,
+        "label": "Pixel Sprites Cosine (Epoch 15)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e15"
+      },
+      "image_relpath": "slots/slot_01.png",
+      "strip_relpath": "strips/slot_01_strip.png",
+      "elapsed_seconds": 9.015,
+      "worker_label": "local-cpu",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 2,
+        "label": "Pixel Sprites Cosine (Epoch 30)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e30"
+      },
+      "image_relpath": "slots/slot_02.png",
+      "strip_relpath": "strips/slot_02_strip.png",
+      "elapsed_seconds": 9.288,
+      "worker_label": "local-cpu",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 3,
+        "label": "Pixel Sprites Cosine (Epoch 50)",
+        "base_model_id": null,
+        "adapters": [],
+        "scratch_checkpoint_id": "ddpm-sprites-e50"
+      },
+      "image_relpath": "slots/slot_03.png",
+      "strip_relpath": "strips/slot_03_strip.png",
+      "elapsed_seconds": 9.581,
+      "worker_label": "local-cpu",
+      "error": null
+    }
+  ],
+  "blind_state": null,
+  "benchmark": null,
+  "notes": "Deterministic CPU DDIM comparison across 4 Scratch Checkpoint(s)."
+}

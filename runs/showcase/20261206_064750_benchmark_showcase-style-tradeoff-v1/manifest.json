@@ -1,0 +1,304 @@
+{
+  "schema_version": 1,
+  "run_id": "20261206_064750_benchmark_showcase-style-tradeoff-v1",
+  "kind": "benchmark",
+  "title": "CLIP Benchmark: style-tradeoff-suite-v1",
+  "created_at": "2026-12-06T06:47:50.831240Z",
+  "parameters": {
+    "prompt": "Suite: style-tradeoff-suite-v1 (5 prompts x 4 slots)",
+    "negative_prompt": "blurry, watermark, low contrast, deformed",
+    "seed": 2026,
+    "steps": 25,
+    "guidance_scale": 7.5,
+    "resolution": 1024,
+    "capture_strip": false,
+    "execution_mode": "remote",
+    "extra": {
+      "suite_name": "style-tradeoff-suite-v1",
+      "scorer_model": "ViT-B-32/laion2b_s34b_b79k",
+      "prompts_count": "5",
+      "slots_count": "4",
+      "missing_centroid_adapters": "none"
+    }
+  },
+  "slots": [
+    {
+      "slot": {
+        "slot_index": 0,
+        "label": "SDXL Base",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_00.jpg",
+      "strip_relpath": null,
+      "elapsed_seconds": 155.429,
+      "worker_label": "COLAB TESTER",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 1,
+        "label": "Pokemon (0.8)",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "pokemon-sdxl-lora",
+            "strength": 0.8
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_01.jpg",
+      "strip_relpath": null,
+      "elapsed_seconds": 164.431,
+      "worker_label": "COLAB TESTER",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 2,
+        "label": "LoL Splash (0.8)",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.8
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_02.jpg",
+      "strip_relpath": null,
+      "elapsed_seconds": 165.351,
+      "worker_label": "COLAB TESTER",
+      "error": null
+    },
+    {
+      "slot": {
+        "slot_index": 3,
+        "label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "base_model_id": "sdxl-base-1.0",
+        "adapters": [
+          {
+            "adapter_id": "pokemon-sdxl-lora",
+            "strength": 0.5
+          },
+          {
+            "adapter_id": "lol-splash-sdxl-lora",
+            "strength": 0.5
+          }
+        ],
+        "scratch_checkpoint_id": null
+      },
+      "image_relpath": "slots/slot_03.jpg",
+      "strip_relpath": null,
+      "elapsed_seconds": 174.827,
+      "worker_label": "COLAB TESTER",
+      "error": null
+    }
+  ],
+  "blind_state": null,
+  "benchmark": {
+    "suite_name": "style-tradeoff-suite-v1",
+    "rows": [
+      {
+        "prompt_id": "flame-fox",
+        "prompt": "a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+        "slot_label": "SDXL Base",
+        "clip_text_score": 0.339081,
+        "clip_style_score": 0.583986,
+        "image_relpath": "benchmark/images/00_flame-fox_slot_00.jpg"
+      },
+      {
+        "prompt_id": "flame-fox",
+        "prompt": "a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+        "slot_label": "Pokemon (0.8)",
+        "clip_text_score": 0.322851,
+        "clip_style_score": 0.700415,
+        "image_relpath": "benchmark/images/00_flame-fox_slot_01.jpg"
+      },
+      {
+        "prompt_id": "flame-fox",
+        "prompt": "a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+        "slot_label": "LoL Splash (0.8)",
+        "clip_text_score": 0.354555,
+        "clip_style_score": 0.734755,
+        "image_relpath": "benchmark/images/00_flame-fox_slot_02.jpg"
+      },
+      {
+        "prompt_id": "flame-fox",
+        "prompt": "a mystical flame-tailed fox crouching on a mossy cliff at twilight",
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "clip_text_score": 0.353378,
+        "clip_style_score": 0.715216,
+        "image_relpath": "benchmark/images/00_flame-fox_slot_03.jpg"
+      },
+      {
+        "prompt_id": "storm-knight",
+        "prompt": "an armored storm knight wielding a glowing spear in driving rain",
+        "slot_label": "SDXL Base",
+        "clip_text_score": 0.369487,
+        "clip_style_score": 0.53863,
+        "image_relpath": "benchmark/images/01_storm-knight_slot_00.jpg"
+      },
+      {
+        "prompt_id": "storm-knight",
+        "prompt": "an armored storm knight wielding a glowing spear in driving rain",
+        "slot_label": "Pokemon (0.8)",
+        "clip_text_score": 0.376121,
+        "clip_style_score": 0.569527,
+        "image_relpath": "benchmark/images/01_storm-knight_slot_01.jpg"
+      },
+      {
+        "prompt_id": "storm-knight",
+        "prompt": "an armored storm knight wielding a glowing spear in driving rain",
+        "slot_label": "LoL Splash (0.8)",
+        "clip_text_score": 0.31684,
+        "clip_style_score": 0.862746,
+        "image_relpath": "benchmark/images/01_storm-knight_slot_02.jpg"
+      },
+      {
+        "prompt_id": "storm-knight",
+        "prompt": "an armored storm knight wielding a glowing spear in driving rain",
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "clip_text_score": 0.355,
+        "clip_style_score": 0.726313,
+        "image_relpath": "benchmark/images/01_storm-knight_slot_03.jpg"
+      },
+      {
+        "prompt_id": "sky-citadel",
+        "prompt": "a floating crystal citadel above golden clouds at sunrise",
+        "slot_label": "SDXL Base",
+        "clip_text_score": 0.39352,
+        "clip_style_score": 0.490813,
+        "image_relpath": "benchmark/images/02_sky-citadel_slot_00.jpg"
+      },
+      {
+        "prompt_id": "sky-citadel",
+        "prompt": "a floating crystal citadel above golden clouds at sunrise",
+        "slot_label": "Pokemon (0.8)",
+        "clip_text_score": 0.421268,
+        "clip_style_score": 0.448914,
+        "image_relpath": "benchmark/images/02_sky-citadel_slot_01.jpg"
+      },
+      {
+        "prompt_id": "sky-citadel",
+        "prompt": "a floating crystal citadel above golden clouds at sunrise",
+        "slot_label": "LoL Splash (0.8)",
+        "clip_text_score": 0.333743,
+        "clip_style_score": 0.773063,
+        "image_relpath": "benchmark/images/02_sky-citadel_slot_02.jpg"
+      },
+      {
+        "prompt_id": "sky-citadel",
+        "prompt": "a floating crystal citadel above golden clouds at sunrise",
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "clip_text_score": 0.403102,
+        "clip_style_score": 0.629698,
+        "image_relpath": "benchmark/images/02_sky-citadel_slot_03.jpg"
+      },
+      {
+        "prompt_id": "alchemist-owl",
+        "prompt": "a wise mechanical owl perched beside glowing potion vials",
+        "slot_label": "SDXL Base",
+        "clip_text_score": 0.398987,
+        "clip_style_score": 0.576817,
+        "image_relpath": "benchmark/images/03_alchemist-owl_slot_00.jpg"
+      },
+      {
+        "prompt_id": "alchemist-owl",
+        "prompt": "a wise mechanical owl perched beside glowing potion vials",
+        "slot_label": "Pokemon (0.8)",
+        "clip_text_score": 0.346913,
+        "clip_style_score": 0.576993,
+        "image_relpath": "benchmark/images/03_alchemist-owl_slot_01.jpg"
+      },
+      {
+        "prompt_id": "alchemist-owl",
+        "prompt": "a wise mechanical owl perched beside glowing potion vials",
+        "slot_label": "LoL Splash (0.8)",
+        "clip_text_score": 0.332887,
+        "clip_style_score": 0.764256,
+        "image_relpath": "benchmark/images/03_alchemist-owl_slot_02.jpg"
+      },
+      {
+        "prompt_id": "alchemist-owl",
+        "prompt": "a wise mechanical owl perched beside glowing potion vials",
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "clip_text_score": 0.380044,
+        "clip_style_score": 0.703906,
+        "image_relpath": "benchmark/images/03_alchemist-owl_slot_03.jpg"
+      },
+      {
+        "prompt_id": "harbor-duel",
+        "prompt": "two cloaked duelists facing off on a lantern-lit wooden pier",
+        "slot_label": "SDXL Base",
+        "clip_text_score": 0.430115,
+        "clip_style_score": 0.419318,
+        "image_relpath": "benchmark/images/04_harbor-duel_slot_00.jpg"
+      },
+      {
+        "prompt_id": "harbor-duel",
+        "prompt": "two cloaked duelists facing off on a lantern-lit wooden pier",
+        "slot_label": "Pokemon (0.8)",
+        "clip_text_score": 0.467419,
+        "clip_style_score": 0.402635,
+        "image_relpath": "benchmark/images/04_harbor-duel_slot_01.jpg"
+      },
+      {
+        "prompt_id": "harbor-duel",
+        "prompt": "two cloaked duelists facing off on a lantern-lit wooden pier",
+        "slot_label": "LoL Splash (0.8)",
+        "clip_text_score": 0.328857,
+        "clip_style_score": 0.778967,
+        "image_relpath": "benchmark/images/04_harbor-duel_slot_02.jpg"
+      },
+      {
+        "prompt_id": "harbor-duel",
+        "prompt": "two cloaked duelists facing off on a lantern-lit wooden pier",
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "clip_text_score": 0.432707,
+        "clip_style_score": 0.54204,
+        "image_relpath": "benchmark/images/04_harbor-duel_slot_03.jpg"
+      }
+    ],
+    "slot_summaries": [
+      {
+        "slot_label": "LoL Splash (0.8)",
+        "mean_clip_text": 0.333376,
+        "std_clip_text": 0.012188,
+        "sample_count": 5,
+        "mean_clip_style": 0.782757,
+        "std_clip_style": 0.042786
+      },
+      {
+        "slot_label": "Pokemon + LoL Blend (0.5 / 0.5)",
+        "mean_clip_text": 0.384846,
+        "std_clip_text": 0.030093,
+        "sample_count": 5,
+        "mean_clip_style": 0.663435,
+        "std_clip_style": 0.069495
+      },
+      {
+        "slot_label": "Pokemon (0.8)",
+        "mean_clip_text": 0.386914,
+        "std_clip_text": 0.051927,
+        "sample_count": 5,
+        "mean_clip_style": 0.539697,
+        "std_clip_style": 0.105013
+      },
+      {
+        "slot_label": "SDXL Base",
+        "mean_clip_text": 0.386238,
+        "std_clip_text": 0.03048,
+        "sample_count": 5,
+        "mean_clip_style": 0.521913,
+        "std_clip_style": 0.061057
+      }
+    ],
+    "table_csv_relpath": "benchmark/scores.csv",
+    "table_json_relpath": "benchmark/scores.json"
+  },
+  "notes": ""
+}
