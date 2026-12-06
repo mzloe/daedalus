@@ -1,7 +1,8 @@
-"""Scratch Checkpoint serialization, boundary validation, and local discovery."""
+"""Scratch Checkpoint serialization, boundary validation, and local/HF resolution."""
 
 from __future__ import annotations
 
+import importlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
@@ -12,7 +13,7 @@ import torch
 
 from daedalus.ddpm.records import DdpmError, DiscoveredCheckpoint, ScratchCheckpointMeta
 from daedalus.ddpm.unet import DdpmUNet
-from daedalus.registry import ChannelCount, NoiseScheduleKind, Registry
+from daedalus.registry import ChannelCount, NoiseScheduleKind, Registry, ScratchCheckpoint
 
 _VALID_SCHEDULES: frozenset[str] = frozenset({"linear", "cosine"})
 
@@ -321,3 +322,64 @@ def discover_checkpoints(
     available_first = [c for c in discovered if c.available] + extra_entries
     unavailable = [c for c in discovered if not c.available]
     return tuple(available_first + unavailable)
+
+
+def resolve_checkpoint_base_dir(registry_path: Path | str) -> Path:
+    """Resolve the project root directory used for relative Scratch Checkpoint paths."""
+    parent = Path(registry_path).resolve().parent
+    if parent.name == "configs" and parent.parent.is_dir():
+        return parent.parent
+    return parent
+
+
+def resolve_worker_checkpoint_path(
+    entry: ScratchCheckpoint,
+    *,
+    base_dir: Path | None = None,
+) -> Path:
+    """Resolve a registered ScratchCheckpoint to a readable `.pt` path on the Worker host."""
+    src = entry.source
+    if src.kind in {"local", "gdrive"}:
+        candidate = Path(src.location)
+        if candidate.is_file():
+            return candidate.resolve()
+        if not candidate.is_absolute() and base_dir is not None:
+            anchored = base_dir / candidate
+            if anchored.is_file():
+                return anchored.resolve()
+        raise DdpmError(
+            f"Scratch Checkpoint '{entry.id}' not found on Worker disk at '{src.location}'."
+        )
+
+    if src.kind == "huggingface":
+        if not src.weight_name:
+            raise DdpmError(
+                f"Hugging Face Scratch Checkpoint '{entry.id}' is missing required 'weight_name'."
+            )
+        # Prefer local cached copy under checkpoints/<weight_name> if present on host
+        if base_dir is not None:
+            local_match = base_dir / "checkpoints" / src.weight_name
+            if local_match.is_file():
+                return local_match.resolve()
+        try:
+            hf_hub = importlib.import_module("huggingface_hub")
+        except ImportError as exc:
+            raise DdpmError(
+                f"Cannot download Hugging Face Scratch Checkpoint '{entry.id}': "
+                "install 'huggingface_hub' (included in `pip install -e '.[gpu]'`)."
+            ) from exc
+        try:
+            downloaded = hf_hub.hf_hub_download(
+                repo_id=src.location,
+                filename=src.weight_name,
+                revision=src.revision,
+                subfolder=src.subfolder,
+            )
+        except Exception as exc:
+            raise DdpmError(
+                f"Failed to download Scratch Checkpoint '{entry.id}' "
+                f"from Hugging Face '{src.location}/{src.weight_name}': {exc}"
+            ) from exc
+        return Path(downloaded).resolve()
+
+    raise DdpmError(f"Unsupported Scratch Checkpoint source kind '{src.kind}'.")

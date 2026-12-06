@@ -3,7 +3,7 @@
 Follows ADR-0001 and ADR-0003:
 - Discrete short-lived HTTP POST per Scratch Checkpoint (no SSE, safe under Cloudflare tunnels).
 - Strict boundary validation on both incoming requests and Worker responses.
-- Delegates checkpoint path resolution / HF Hub download IO and mock sampling to `worker_io.py`.
+- Delegates sampling to the unified `DdpmSampler` seam (`LocalDdpmSampler` / `MockDdpmSampler`).
 """
 
 from __future__ import annotations
@@ -13,18 +13,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, cast
 
-import torch
 from fastapi import APIRouter, Body, HTTPException
 from PIL import Image
 
 from daedalus.ddpm.records import (
     DdpmError,
+    DdpmSampleOptions,
+    DdpmSampler,
     DdpmWorkerSampleRequest,
     DdpmWorkerSampleResult,
     ScratchCheckpointMeta,
 )
-from daedalus.ddpm.sampler import parse_grid_spec, sample_checkpoint
-from daedalus.ddpm.worker_io import resolve_worker_checkpoint_path, sample_checkpoint_mock
+from daedalus.ddpm.sampler import LocalDdpmSampler, MockDdpmSampler, parse_grid_spec
 from daedalus.registry import (
     ChannelCount,
     NoiseScheduleKind,
@@ -261,9 +261,24 @@ def create_ddpm_worker_router(
     mock: bool = False,
     worker_label: str = "worker",
     base_dir: Path | None = None,
+    sampler: DdpmSampler | None = None,
 ) -> APIRouter:
     """Build the FastAPI router mounted at `/v1` on the authenticated remote GPU Worker."""
     router = APIRouter(tags=["worker-ddpm"])
+    active_sampler: DdpmSampler = (
+        sampler
+        if sampler is not None
+        else (
+            MockDdpmSampler(registry=registry, worker_label=worker_label)
+            if mock
+            else LocalDdpmSampler(
+                registry=registry,
+                base_dir=base_dir,
+                device="auto",
+                worker_label=worker_label,
+            )
+        )
+    )
 
     @router.post("/ddpm/sample")
     def worker_ddpm_sample(
@@ -274,30 +289,14 @@ def create_ddpm_worker_router(
         except DdpmError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if mock:
-            result = sample_checkpoint_mock(
-                entry,
-                ddim_steps=req.ddim_steps,
-                seed=req.seed,
-                grid_size=req.grid_size,
-                capture_strip=req.capture_strip,
-                worker_label=worker_label,
-            )
-            return serialize_ddpm_sample_result(result)
-
+        options = DdpmSampleOptions(
+            ddim_steps=req.ddim_steps,
+            seed=req.seed,
+            grid_size=req.grid_size,
+            capture_strip=req.capture_strip,
+        )
         try:
-            ckpt_path = resolve_worker_checkpoint_path(entry, base_dir=base_dir)
-            rows, cols = parse_grid_spec(req.grid_size)
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            sampled = sample_checkpoint(
-                ckpt_path,
-                ddim_steps=req.ddim_steps,
-                seed=req.seed,
-                grid_rows=rows,
-                grid_cols=cols,
-                capture_strip=req.capture_strip,
-                device=device,
-            )
+            result = active_sampler.sample(entry.id, options)
         except DdpmError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:
@@ -306,16 +305,6 @@ def create_ddpm_worker_router(
                 detail=f"Worker DDPM sampling failed for '{entry.id}': {exc}",
             ) from exc
 
-        result = DdpmWorkerSampleResult(
-            checkpoint_id=entry.id,
-            label=entry.name,
-            meta=sampled.checkpoint_meta,
-            grid_image=sampled.grid_image,
-            strip_image=sampled.strip_image,
-            elapsed_seconds=sampled.elapsed_seconds,
-            worker_label=worker_label,
-            device=device,
-        )
         return serialize_ddpm_sample_result(result)
 
     return router
