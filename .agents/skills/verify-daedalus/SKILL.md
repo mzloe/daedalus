@@ -10,9 +10,34 @@ Daedalus exposes two user surfaces:
 1. **Primary surface — Local FastAPI Studio UI (`daedalus ui`):** full-bleed dark-obsidian/charcoal SPA with a collapsible left sidebar (navigation, Recent Runs history, pinned Worker Pool status button), slim context header (active Comparison Slot pills or Gallery filters), centered/docked Prompt Composer with collapsed `Parameters` popover, and a visual Runs Gallery with Run Inspector & Lightbox.
 2. **Secondary surface — `daedalus` CLI:** declarative config validation (`daedalus validate`) plus training, worker, sampling, and benchmark subcommands.
 
-Before driving any feature, read the maintained feature map in [`features/README.md`](features/README.md) and follow the matching feature recipe.
+Before driving any feature, read the maintained feature map in [`features/README.md`](features/README.md) and follow the matching feature recipe (or [`features/exploratory-qa.md`](features/exploratory-qa.md) for cross-workspace, dual-viewport, and negative/recovery QA).
 
-## Launch
+## One-Command Full Verification (`drive-all`)
+
+For end-to-end verification across all 6 Studio journeys in a single command (zero repo pollution, automatic synthetic DDPM checkpoints, isolated `local` + `mock` Studio instances on ephemeral ports, combined `summary.json`, and guaranteed PID-scoped teardown):
+
+```bash
+export VERIFY_DIR="/tmp/daedalus-verify-$(date +%Y%m%d-%H%M%S)"
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-all \
+  --state-dir "$VERIFY_DIR"
+```
+
+Add `--include-flaky-worker` to also run the flaky-Worker partial-completion + recovery banner-clearing drive:
+
+```bash
+uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-all \
+  --state-dir "$VERIFY_DIR" \
+  --include-flaky-worker
+```
+
+What `drive-all` does:
+- Generates tiny deterministic synthetic Stage 1 Scratch Checkpoints inside `$VERIFY_DIR/checkpoints` (zero tracked or untracked files added to the repo).
+- Launches an isolated `local` Studio server (`$VERIFY_DIR/local`) and an isolated `mock` Studio server (`$VERIFY_DIR/mock`) on ephemeral ports, and runs `doctor` on both.
+- Runs all 6 drives (`drive-gallery`, `drive-ddpm`, `drive-worker` on `local`; `drive-generate`, `drive-compare`, `drive-benchmark` on `mock`), plus `drive-flaky-worker` when `--include-flaky-worker` is set, clearing the Worker Pool between local drives so each starts clean.
+- Always stops ONLY the PIDs it launched inside a `finally:` block while preserving `$VERIFY_DIR/proof/` intact.
+- Writes a single combined `$VERIFY_DIR/proof/summary.json` summarizing every drive (`passed`, `console_errors`, `page_errors`, `screenshot_count`, `report_path`) and exits non-zero if any drive fails or logs any console/page error.
+
+## Launch (Single-Feature Targeted Verification)
 
 Always launch an isolated verification instance with its own ephemeral port and disposable `--state-dir` outside the git repository so concurrent runs never collide or pollute the working tree:
 
@@ -88,10 +113,10 @@ Key stable handles:
 ## Evidence
 
 All proof artifacts are written to `$VERIFY_DIR/proof/` (outside the repo, never deleted during cleanup):
-- Numbered PNG screenshots capturing both actions and resulting states (`01_compare_hero_initial.png` through `09_runs_gallery_after_disk_refresh.png`).
-- `report.json` recording zero browser `console.error` / `pageerror` events, full-bleed sidebar/canvas geometry, Blind Mode & Parameters popover sync, Worker Pool modal, Lightbox zoom, Reload-into-Compare round-trip, Benchmark CLIP score display, and direct on-disk checks (`manifest.json`, PNG files, `benchmark/scores.csv`).
+- When running `drive-all`: a combined `$VERIFY_DIR/proof/summary.json` plus per-drive subdirectories (`gallery/`, `ddpm/`, `worker/`, `generate/`, `compare/`, `benchmark/`, and optionally `flaky-worker/`) containing numbered PNG screenshots and each drive's JSON report.
+- When running individual drives: numbered PNG screenshots capturing both actions and resulting states (`01_compare_hero_initial.png` through `09_runs_gallery_after_disk_refresh.png`) and the drive's JSON report (`report.json`, `ddpm_report.json`, etc.) recording zero browser `console.error` / `pageerror` events, full-bleed sidebar/canvas geometry, Blind Mode & Parameters popover sync, Worker Pool modal, Lightbox zoom, Reload-into-Compare round-trip, Benchmark CLIP score display, and direct on-disk checks (`manifest.json`, PNG files, `benchmark/scores.csv`).
 
-**Visual inspection requirement:** Open and visually inspect every captured PNG screenshot directly after running the harness. Check typography, contrast, alignment, spacing, clipping, image framing, and progressive disclosure. Fix any visual or UX issues found, then re-run verification before declaring done.
+**Visual inspection requirement:** Open and visually inspect captured PNG screenshots directly after running the harness, and consult [`features/exploratory-qa.md`](features/exploratory-qa.md) for dual-viewport (`1440×900` + `1024×768`), cross-workspace round-trip, and negative/recovery checks. Fix any visual or UX issues found, then re-run verification before declaring done.
 
 ## Cleanup
 
@@ -106,7 +131,8 @@ Confirm after cleanup that `$VERIFY_DIR/proof/report.json` and all `.png` screen
 
 ## Helpers
 
-- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `launch`, `doctor`, `drive-generate`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, `drive-benchmark`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
+- [`.agents/skills/verify-daedalus/scripts/verify_daedalus.py`](scripts/verify_daedalus.py) — executable Python harness providing `drive-all`, `launch`, `doctor`, `drive-generate`, `drive-gallery`, `drive-ddpm`, `drive-compare`, `drive-worker`, `drive-benchmark`, and `cleanup`. Run `uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py --help` for options.
+- [`features/exploratory-qa.md`](features/exploratory-qa.md) — Exploratory UI QA checklist covering dual viewports, cross-workspace round-trips, negative/error/recovery states, and visual inspection gates.
 
 ## Feature Map
 

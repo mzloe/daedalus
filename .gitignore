@@ -16,6 +16,7 @@ dist/
 # Datasets & heavy model artifacts
 data/
 datasets/
+checkpoints/
 *.safetensors
 *.pt
 *.pth

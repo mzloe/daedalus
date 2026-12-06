@@ -8,6 +8,8 @@ The initial Ticket `#3` scaffold used Gradio Blocks in a 30/70 two-column layout
 
 ## Design Sources
 
+Annotated visual screenshots from these upstream references are archived in [`docs/design/refs/`](../design/refs/) and analyzed in [Studio UI Design References](../design/studio-ui-reference.md).
+
 - **Odysseus** ([`odysseus-dev/odysseus`](https://github.com/odysseus-dev/odysseus)): Deep obsidian collapsible left sidebar with live status indicator, centered minimal landing hero with warm coral accent, unified rounded dark prompt composer with inline controls, and **Blind Model Comparison Mode** (split side-by-side `Model A` / `Model B` panes, per-pane voting footers, and centered `Tie` / `Reveal` / `Reset` controls).
 - **Open WebUI**: Slim top bar carrying active Slot/model selector pills (`#header-slot-bar`) and `+ Add Slot`, keeping workspace switching in the left sidebar rather than horizontal tab chrome.
 - **Midjourney Web** & **LMArena**: Visual thumbnail grid for Runs Gallery with click-to-inspect detail view, click-to-zoom Lightbox, wide unclipped denoising progression strips, and side-by-side anonymous evaluation.
