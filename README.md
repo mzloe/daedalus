@@ -1,6 +1,6 @@
 # Daedalus
 
-Daedalus is a local 2D diffusion workbench. You can train tiny 32x32 DDPM models from random noise, fine-tune SDXL 1.0 LoRA **Style Adapters**, compare 2 to 6 **Slots** side by side with the same seed (including Blind Mode voting), and score prompt adherence against style similarity with CLIP.
+Daedalus is a local 2D diffusion workbench. You can train 32x32 DDPM **Scratch Checkpoints** from random noise, fine-tune SDXL 1.0 LoRA **Style Adapters**, compare 2 to 6 **Slots** side by side with the same seed (including Blind Mode voting), and score prompt adherence against style similarity with CLIP.
 
 Your UI and saved **Runs** live on your own machine. Heavy GPU work runs on any remote **Worker** (for example a free Colab T4 over a Cloudflare Quick Tunnel), while the UI, offline gallery, and 32x32 DDPM sampling run locally on CPU.
 
@@ -24,7 +24,7 @@ No GPU is required to explore real results or sample the 32x32 from-scratch mode
    uv run daedalus ui
    ```
 
-3. Open `http://127.0.0.1:7860` and click **Runs Gallery**. Seven real **Runs** from Colab T4 live under `runs/showcase/` and load immediately: 6-Slot SDXL **Comparisons**, Blind Mode reveal, single-model generations, 32x32 **Scratch Checkpoint** epoch progressions, and a full 20-image CLIP **Benchmark**.
+3. Open `http://127.0.0.1:7860` and click **Runs Gallery**. Seven real **Runs** live under `runs/showcase/` and load immediately: five SDXL **Runs** generated on a Colab T4 **Worker** (two 6-Slot **Comparisons** including Blind Mode reveal, two single-Slot Generate outputs stored as 1-Slot `comparison` **Runs**, and a 20-image CLIP **Benchmark**) plus two Stage 1 **Scratch Checkpoint** **Runs** sampled locally on CPU.
 
 4. Optional: download the trained 32x32 DDPM **Scratch Checkpoints** (~125 MB total) from [mzloe/daedalus-models](https://huggingface.co/mzloe/daedalus-models) to sample live on your CPU in ~3 to 10 seconds:
 
@@ -56,11 +56,11 @@ Turn on denoising strips in **Generate**, **Compare**, or **Scratch DDPM** to ca
 
 ### Train and sample 32x32 DDPM models from scratch
 
-Stage 1 uses a ~3.9M-parameter 2D U-Net (`base_channels=64`), a cosine **Noise Schedule**, and 1000 training timesteps. At sampling time, deterministic 50-step DDIM runs locally on CPU or on a connected **Worker**. Below is the same seed (`42`) sampled across Pixel Sprites epochs 5, 15, 30, and 50, next to a converged Fashion-MNIST Epoch 30 checkpoint:
+Stage 1 uses a ~3.9M-parameter 2D U-Net (`base_channels=64`), a cosine **Noise Schedule**, and 1000 training timesteps. At sampling time, deterministic 50-step DDIM runs locally on CPU or on a connected **Worker**. Below is the same seed (`42`) sampled across Pixel Sprites epochs 5, 15, 30, and 50, next to a converged Fashion-MNIST epoch 30 **Scratch Checkpoint**:
 
 ![Stage 1 DDPM checkpoint progression from Epoch 5 to Epoch 50](docs/assets/ddpm_milestone_progression.png)
 
-All 8 **Scratch Checkpoints** (`ddpm-sprites-e05/e15/e30/e50` and `ddpm-fashion-e05/e10/e20/e30`) are registered in [`configs/registry.yaml`](configs/registry.yaml) as `kind: huggingface`, so they work on a **Worker** automatically and on local CPU whenever present under `checkpoints/`.
+All registered Pixel Sprites and Fashion-MNIST **Scratch Checkpoints** in [`configs/registry.yaml`](configs/registry.yaml) use `kind: huggingface`, so they work on a **Worker** automatically and on local CPU whenever downloaded into `checkpoints/`.
 
 ## Per-Slot trigger-word injection
 
@@ -81,7 +81,7 @@ PR #18 added `apply_slot_trigger_words()` in [`src/daedalus/inference/planner.py
 - Stored **Run** manifests and **Blind Mode** titles keep your clean user prompt.
 - During a CLIP **Benchmark**, generation uses the trigger-injected prompt, while CLIP text alignment still scores the image against the raw neutral prompt so trigger text cannot inflate text scores.
 
-The controlled A/B below ran the exact same `style-tradeoff-suite-v1` suite (seed `2026`, 25 steps, CFG `7.5`, 1024px) before and after PR #18 across two Colab T4 sessions 11 hours apart. `SDXL Base` produced 5/5 bit-for-bit identical SHA-256 image hashes, while every adapter **Slot** shifted cleanly into its trained style:
+The controlled A/B below ran the exact same `style-tradeoff-suite-v1` suite (seed `2026`, 25 steps, CFG `7.5`, 1024px) before and after PR #18 across two Colab T4 sessions 11 hours apart. Compare the committed pre-trigger table in [`docs/benchmarks/pre_trigger_20261205_scores.csv`](docs/benchmarks/pre_trigger_20261205_scores.csv) against [`runs/showcase/20261206_064750_benchmark_showcase-style-tradeoff-v1/benchmark/scores.csv`](runs/showcase/20261206_064750_benchmark_showcase-style-tradeoff-v1/benchmark/scores.csv): `SDXL Base` reproduced identical CLIP text and style scores to 6 decimal places on all 5/5 prompts, while every adapter **Slot** shifted cleanly into its trained style:
 
 ![Controlled A/B comparison before and after per-Slot trigger-word injection](docs/assets/trigger_word_ab_visual.jpg)
 
@@ -95,14 +95,14 @@ We evaluate style transfer with OpenCLIP (`ViT-B-32`, `laion2b_s34b_b79k`) acros
 
 | Slot | Target centroid | CLIP text alignment mean +/- SD `[min, max]` | CLIP style similarity mean +/- SD `[min, max]` | Style delta vs. pre-trigger | Total T4 time (5 images + CLIP) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| `SDXL Base` | 50/50 suite average | `0.3862 +/- 0.0341` `[0.3391, 0.4301]` | `0.5219 +/- 0.0683` `[0.4193, 0.5840]` | `+0.0000` (5/5 identical SHA-256) | `155.4s` (~31.1s/img) |
+| `SDXL Base` | 50/50 suite average | `0.3862 +/- 0.0341` `[0.3391, 0.4301]` | `0.5219 +/- 0.0683` `[0.4193, 0.5840]` | `+0.0000` (5/5 identical scores) | `155.4s` (~31.1s/img) |
 | `Pokemon (0.8)` | Pokemon (24-img ref, self-sim `0.8115`) | `0.3869 +/- 0.0581` `[0.3229, 0.4674]` | `0.5397 +/- 0.1174` `[0.4026, 0.7004]` | `+0.1014` (`0.4383 -> 0.5397`) | `164.4s` (~32.9s/img) |
 | `LoL Splash (0.8)` | LoL Splash (24-img ref, self-sim `0.8370`) | `0.3334 +/- 0.0136` `[0.3168, 0.3546]` | `0.7828 +/- 0.0478` `[0.7348, 0.8627]` | `+0.2160` (`0.5668 -> 0.7828`) | `165.4s` (~33.1s/img) |
 | `Pokemon + LoL Blend (0.5 / 0.5)` | 50/50 normalized blend | `0.3848 +/- 0.0336` `[0.3534, 0.4327]` | `0.6634 +/- 0.0777` `[0.5420, 0.7263]` | `+0.1163` (`0.5471 -> 0.6634`) | `174.8s` (~35.0s/img) |
 
 ### Verification checks and what bounds these numbers
 
-- **Did every cell actually run?** Yes. All 20/20 images per run are unique `1024x1024` files (`0` errors, `0` skipped cells, `0` missing centroids). `SDXL Base` reproduced identical SHA-256 hashes across both runs (`10588ef95222`, `35930d716fe7`, `78ab582d758b`, `9093d8ddf0a8`, `fa9eaca15205`), confirming deterministic seeding and no baseline drift.
+- **Did every cell actually run?** Yes. The raw Colab T4 benchmark runs generated `20/20` unique `1024x1024` PNG images per run (`0` errors, `0` skipped cells, `0` missing centroids). To keep the repository lightweight, the committed gallery copies under `runs/showcase/` are downscaled JPEGs (`512x512` for **Benchmark** matrix tiles, `768x768` for **Comparison** tiles), while the committed `scores.csv` files preserve the exact scores measured on the raw `1024x1024` outputs. Comparing [`docs/benchmarks/pre_trigger_20261205_scores.csv`](docs/benchmarks/pre_trigger_20261205_scores.csv) with the post-trigger `scores.csv` confirms `SDXL Base` stayed identical to 6 decimal places across all 5 prompts (`0.339081`, `0.369487`, `0.393520`, `0.398987`, `0.430115`), ruling out baseline drift.
 - **What limits runtime?** Colab T4 FP16 SDXL UNet denoising at `1024x1024` takes ~31 to 35 seconds per cell (including LoRA weight application and CLIP scoring). Adding two adapters in the blend adds ~3.9 seconds per image over bare `SDXL Base`.
 - **What the trade-off actually shows (and where sample size limits claims):**
   - `LoL Splash (0.8)` jumps to `0.7828 +/- 0.0478` style similarity (94% of the `0.8370` internal similarity of the Riot reference set) and beats `SDXL Base` on 5/5 prompts, while pulling neutral CLIP text alignment down by `-0.0528` (`0.3862 -> 0.3334`, lower on 4/5 prompts).
@@ -150,7 +150,7 @@ flowchart LR
 
 ## Models and Colab notebooks
 
-- **Trained weights on Hugging Face:** [https://huggingface.co/mzloe/daedalus-models](https://huggingface.co/mzloe/daedalus-models) (3 SDXL LoRA **Style Adapters**, 4 Pixel Sprites **Scratch Checkpoints**, 4 Fashion-MNIST **Scratch Checkpoints**, and training plans).
+- **Trained weights on Hugging Face:** [https://huggingface.co/mzloe/daedalus-models](https://huggingface.co/mzloe/daedalus-models) (SDXL LoRA **Style Adapters**, Pixel Sprites and Fashion-MNIST **Scratch Checkpoints**, and training plans matching [`configs/registry.yaml`](configs/registry.yaml)).
 - **Colab T4 notebooks:**
   1. [`notebooks/stage1_ddpm_training.ipynb`](notebooks/stage1_ddpm_training.ipynb): train Stage 1 32x32 DDPM **Scratch Checkpoints** (Pixel Sprites or Fashion-MNIST) and save milestone `.pt` files.
   2. [`notebooks/stage2_prepare_lol_dataset.ipynb`](notebooks/stage2_prepare_lol_dataset.ipynb): fetch Riot Data Dragon champion splash arts (skipping chromas and 403/404 entries) and precompute the 24-image CLIP centroid.

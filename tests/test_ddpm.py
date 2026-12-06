@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,23 @@ from daedalus.ddpm import (
     ddim_reverse_step,
     q_sample,
 )
+from daedalus.registry import ArtifactSource, Registry, ScratchCheckpoint
+
+
+def _append_local_only_checkpoint(registry: Registry) -> Registry:
+    local_only = ScratchCheckpoint(
+        id="ddpm-local-only-e01",
+        name="Local Only Scratch (Epoch 1)",
+        dataset="fashion_mnist",
+        epoch=1,
+        in_channels=1,
+        image_size=32,
+        noise_schedule="cosine",
+        timesteps=1000,
+        source=ArtifactSource(kind="local", location="checkpoints/local_only/epoch_001.pt"),
+        description="Synthetic local-only checkpoint for routing tests.",
+    )
+    return replace(registry, scratch_checkpoints=(*registry.scratch_checkpoints, local_only))
 
 
 def test_noise_schedules_linear_and_cosine_monotonic_bounds() -> None:
@@ -824,28 +842,10 @@ def test_resolve_worker_checkpoint_path_downloads_from_hf_and_prefers_local(
 
 
 def test_ddpm_remote_available_excludes_local_kind_and_pure_routing_policy(tmp_path: Path) -> None:
-    from dataclasses import replace
-
     from daedalus.ddpm import discover_checkpoints, resolve_ddpm_execution_target
-    from daedalus.registry import ArtifactSource, ScratchCheckpoint, load_registry
+    from daedalus.registry import load_registry
 
-    base_registry = load_registry("configs/registry.yaml")
-    local_only_entry = ScratchCheckpoint(
-        id="ddpm-local-only-e01",
-        name="Local Only Scratch (Epoch 1)",
-        dataset="fashion_mnist",
-        epoch=1,
-        in_channels=1,
-        image_size=32,
-        noise_schedule="cosine",
-        timesteps=1000,
-        source=ArtifactSource(kind="local", location="checkpoints/local_only/epoch_001.pt"),
-        description="Synthetic local-only checkpoint for routing tests.",
-    )
-    registry = replace(
-        base_registry,
-        scratch_checkpoints=(*base_registry.scratch_checkpoints, local_only_entry),
-    )
+    registry = _append_local_only_checkpoint(load_registry("configs/registry.yaml"))
     discovered = discover_checkpoints(registry, base_dir=tmp_path)
     by_id = {c.id: c for c in discovered}
 
@@ -1026,25 +1026,9 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
     assert unprobed_ddpm["worker_connected"] is False
 
     # Probed healthy Worker routes HF checkpoints cleanly and rejects local-only entries
-    from dataclasses import replace
-
-    from daedalus.registry import ArtifactSource, ScratchCheckpoint
-
-    local_only_entry = ScratchCheckpoint(
-        id="ddpm-local-only-e01",
-        name="Local Only Scratch (Epoch 1)",
-        dataset="fashion_mnist",
-        epoch=1,
-        in_channels=1,
-        image_size=32,
-        noise_schedule="cosine",
-        timesteps=1000,
-        source=ArtifactSource(kind="local", location="checkpoints/local_only/epoch_001.pt"),
-        description="Synthetic local-only checkpoint for routing tests.",
-    )
-    registry_with_local = replace(
-        registry,
-        scratch_checkpoints=(*registry.scratch_checkpoints, local_only_entry),
+    registry_with_local = _append_local_only_checkpoint(registry)
+    expected_hf_count = sum(
+        1 for ckpt in registry.scratch_checkpoints if ckpt.source.kind == "huggingface"
     )
     healthy_pool = WorkerPoolState(
         entries=(
@@ -1080,7 +1064,7 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
     assert list_resp.status_code == 200
     list_data = list_resp.json()
     assert list_data["worker_connected"] is True
-    assert list_data["remote_available_count"] == 8
+    assert list_data["remote_available_count"] == expected_hf_count
     by_id = {c["id"]: c for c in list_data["checkpoints"]}
     assert by_id["ddpm-fashion-e30"]["remote_available"] is True
     assert by_id["ddpm-fashion-e30"]["selectable_on_worker"] is True

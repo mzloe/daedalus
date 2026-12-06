@@ -116,7 +116,7 @@ scratch_checkpoints:
     image_size: 32
     noise_schedule: cosine
     timesteps: 1000
-    description: Early Epoch 5 1-channel 32x32 Fashion-MNIST Scratch Checkpoint trained on Colab T4.
+    description: Epoch 5 1-channel 32x32 Fashion-MNIST Scratch Checkpoint trained on Colab T4.
     source:
       kind: huggingface
       location: mzloe/daedalus-models
@@ -151,14 +151,14 @@ scratch_checkpoints:
       weight_name: ddpm_fashion_full/epoch_020.pt
 
   - id: ddpm-fashion-e30
-    name: Fashion-MNIST Full Cosine (Epoch 30)
+    name: Fashion-MNIST Cosine (Epoch 30)
     dataset: fashion_mnist
     epoch: 30
     in_channels: 1
     image_size: 32
     noise_schedule: cosine
     timesteps: 1000
-    description: Full 30-epoch 1-channel 32x32 Fashion-MNIST Scratch Checkpoint trained on Colab T4.
+    description: Epoch 30 1-channel 32x32 Fashion-MNIST Scratch Checkpoint trained on Colab T4.
     source:
       kind: huggingface
       location: mzloe/daedalus-models

@@ -27,7 +27,7 @@
         "label": "Pixel Sprites Cosine (Epoch 5)",
         "base_model_id": null,
         "adapters": [],
-        "scratch_checkpoint_id": "ddpm_pixel_sprites-epoch_005"
+        "scratch_checkpoint_id": "ddpm-sprites-e05"
       },
       "image_relpath": "slots/slot_00.png",
       "strip_relpath": "strips/slot_00_strip.png",
@@ -41,7 +41,7 @@
         "label": "Pixel Sprites Cosine (Epoch 15)",
         "base_model_id": null,
         "adapters": [],
-        "scratch_checkpoint_id": "ddpm_pixel_sprites-epoch_015"
+        "scratch_checkpoint_id": "ddpm-sprites-e15"
       },
       "image_relpath": "slots/slot_01.png",
       "strip_relpath": "strips/slot_01_strip.png",
@@ -55,7 +55,7 @@
         "label": "Pixel Sprites Cosine (Epoch 30)",
         "base_model_id": null,
         "adapters": [],
-        "scratch_checkpoint_id": "ddpm_pixel_sprites-epoch_030"
+        "scratch_checkpoint_id": "ddpm-sprites-e30"
       },
       "image_relpath": "slots/slot_02.png",
       "strip_relpath": "strips/slot_02_strip.png",
@@ -69,7 +69,7 @@
         "label": "Pixel Sprites Cosine (Epoch 50)",
         "base_model_id": null,
         "adapters": [],
-        "scratch_checkpoint_id": "ddpm_pixel_sprites-epoch_050"
+        "scratch_checkpoint_id": "ddpm-sprites-e50"
       },
       "image_relpath": "slots/slot_03.png",
       "strip_relpath": "strips/slot_03_strip.png",
