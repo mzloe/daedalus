@@ -6,36 +6,25 @@
 import { fetchBootstrap } from "./api.js";
 import {
   bindBenchmarkEvents,
-  configureBenchmarkCallbacks,
-  handleBenchmarkWorkerPoolUpdated,
   loadBenchmarkSuites,
-  renderBenchmarkWorkspace,
   resizeBenchmarkChart,
 } from "./benchmark.js";
 import {
   bindCompareEvents,
   closeSlotEditor,
-  configureCompareCallbacks,
-  handleCompareWorkerPoolUpdated,
   renderCompareView,
   renderSlotBar,
   renderStarterChips,
-  resetCompareToHero,
   setSettingsPopoverOpen,
   syncComposerControls,
 } from "./compare.js";
 import {
   bindDdpmEvents,
-  configureDdpmCallbacks,
-  handleDdpmWorkerPoolUpdated,
   loadDdpmCheckpoints,
   renderDdpmWorkspace,
 } from "./ddpm.js";
 import {
   bindGenerateEvents,
-  configureGenerateCallbacks,
-  handleGenerateCheckpointsUpdated,
-  handleGenerateWorkerPoolUpdated,
   renderGenerateStarterChips,
   renderGenerateWorkspace,
   resetGenerateToHero,
@@ -45,22 +34,19 @@ import {
 import {
   bindGalleryEvents,
   closeRunInspector,
-  configureGalleryCallbacks,
   openRunInspector,
   refreshGalleryRuns,
   renderGalleryGrid,
   syncGalleryFilterControls,
 } from "./gallery.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import { escapeHtml, EVENTS, on, showToast, state } from "./state.js";
 import {
   applyWorkerPoolPayload,
   bindLightboxEvents,
   bindWorkerModalEvents,
   closeLightbox,
   closeWorkerModal,
-  configureWorkerPoolCallbacks,
   openWorkerModal,
-  refreshWorkerPool,
   renderWorkerStatusButton,
   stepLightbox,
 } from "./workspaces.js";
@@ -198,15 +184,28 @@ function bindGlobalEvents() {
     });
   });
 
-  // Cross-workspace deep link to filtered Runs Gallery
-  window.addEventListener("daedalus:open-gallery-filter", async (evt) => {
-    const kind = evt.detail?.kind || "all";
-    state.galleryFilters.origin = "all";
-    state.galleryFilters.kind = kind;
-    state.galleryFilters.search = "";
-    syncGalleryFilterControls();
-    setActiveView("gallery");
-    await refreshGalleryRuns();
+  // Cross-workspace navigation, Run inspection, and Recent Runs sidebar sync via event bus
+  on(EVENTS.NAVIGATE_VIEW, async ({ view, preserveInspector = false, filterKind } = {}) => {
+    if (view === "gallery" && filterKind !== undefined) {
+      state.galleryFilters.origin = "all";
+      state.galleryFilters.kind = filterKind || "all";
+      state.galleryFilters.search = "";
+      syncGalleryFilterControls();
+      setActiveView("gallery");
+      await refreshGalleryRuns();
+      return;
+    }
+    setActiveView(view, { preserveInspector });
+  });
+
+  on(EVENTS.LOAD_RUN, async ({ runId, origin } = {}) => {
+    if (!runId) return;
+    setActiveView("gallery", { preserveInspector: true });
+    await openRunInspector(runId, origin);
+  });
+
+  on(EVENTS.RUNS_UPDATED, () => {
+    renderSidebarRecentRuns();
   });
 
   // Click-away closes popovers
@@ -288,85 +287,6 @@ async function init() {
   bindWorkerModalEvents();
   bindLightboxEvents();
 
-  configureGenerateCallbacks({
-    runSaved: async () => {
-      try {
-        await refreshGalleryRuns({ keepInspector: true });
-      } catch {
-        // Non-fatal
-      }
-      await refreshWorkerPool();
-    },
-    inspectRun: async (runId, origin) => {
-      setActiveView("gallery", { preserveInspector: true });
-      await openRunInspector(runId, origin);
-    },
-    openWorkerModal,
-    openCompare: () => setActiveView("compare"),
-    workerPoolChanged: refreshWorkerPool,
-  });
-
-  configureBenchmarkCallbacks({
-    benchmarkSaved: async () => {
-      try {
-        await refreshGalleryRuns({ keepInspector: true });
-      } catch {
-        // Non-fatal; sidebar refreshes on next gallery visit
-      }
-    },
-    openWorkerModal,
-    inspectRun: async (runId, origin) => {
-      setActiveView("gallery", { preserveInspector: true });
-      await openRunInspector(runId, origin);
-    },
-    workerPoolChanged: refreshWorkerPool,
-  });
-
-  configureDdpmCallbacks({
-    runCreated: async () => {
-      await refreshGalleryRuns({ keepInspector: true });
-    },
-    inspectRun: async (runId, origin) => {
-      setActiveView("gallery", { preserveInspector: true });
-      await openRunInspector(runId, origin);
-    },
-    openWorkerModal,
-    workerPoolChanged: refreshWorkerPool,
-    checkpointsUpdated: handleGenerateCheckpointsUpdated,
-  });
-
-  configureGalleryCallbacks({
-    navigateToCompare: () => setActiveView("compare"),
-    runsListUpdated: () => {
-      renderSidebarRecentRuns();
-      if (!state.benchmark.cells.length && !state.benchmark.running) {
-        renderBenchmarkWorkspace();
-      }
-    },
-  });
-
-  configureCompareCallbacks({
-    comparisonSaved: async () => {
-      try {
-        await refreshGalleryRuns({ keepInspector: true });
-      } catch {
-        // Non-fatal; sidebar refreshes on next gallery visit
-      }
-      await refreshWorkerPool();
-    },
-    openWorkerModal,
-    workerPoolChanged: refreshWorkerPool,
-  });
-
-  configureWorkerPoolCallbacks({
-    poolUpdated: () => {
-      handleGenerateWorkerPoolUpdated();
-      handleCompareWorkerPoolUpdated();
-      handleBenchmarkWorkerPoolUpdated();
-      handleDdpmWorkerPoolUpdated();
-    },
-  });
-
   try {
     const boot = await fetchBootstrap();
     state.mode = boot.mode || "local";
@@ -396,7 +316,6 @@ async function init() {
     renderGalleryGrid();
     await loadBenchmarkSuites();
     await loadDdpmCheckpoints();
-    handleGenerateCheckpointsUpdated();
   } catch (err) {
     showToast(`Failed to bootstrap Daedalus Studio: ${err.message}`);
   }

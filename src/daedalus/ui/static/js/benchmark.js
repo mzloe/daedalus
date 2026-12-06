@@ -8,7 +8,8 @@
  */
 
 import { fetchBenchmarkSuites, streamBenchmarkRun } from "./api.js";
-import { escapeHtml, formatShortTimestamp, showToast, state } from "./state.js";
+import { emit, escapeHtml, EVENTS, formatShortTimestamp, on, showToast, state } from "./state.js";
+import { renderNoticeBanner as renderSharedNoticeBanner, resolveBenchmarkNoticeState } from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
 
 const PLOTLY_VENDOR_URL = "/api/vendor/plotly.min.js";
@@ -22,23 +23,7 @@ const SLOT_COLORS = [
 ];
 
 let plotlyLoadPromise = null;
-let onBenchmarkSaved = async () => {};
-let onOpenWorkerModal = () => {};
-let onInspectRun = async () => {};
-let onWorkerPoolChanged = async () => {};
 let chartViewMode = "bars";
-
-export function configureBenchmarkCallbacks({
-  benchmarkSaved,
-  openWorkerModal,
-  inspectRun,
-  workerPoolChanged,
-}) {
-  if (benchmarkSaved) onBenchmarkSaved = benchmarkSaved;
-  if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
-  if (inspectRun) onInspectRun = inspectRun;
-  if (workerPoolChanged) onWorkerPoolChanged = workerPoolChanged;
-}
 
 export function ensurePlotlyLoaded() {
   if (window.Plotly) {
@@ -236,37 +221,22 @@ function renderBenchmarkHeader() {
 
 function renderNoticeBanner() {
   const banner = document.getElementById("benchmark-notice-banner");
-  if (!banner) return;
-  const b = state.benchmark;
-
-  if (b.error) {
-    banner.hidden = false;
-    banner.className = "compare-notice notice-error";
-    banner.innerHTML = `
-      <span class="compare-notice-text">${escapeHtml(b.error)}</span>
-      <div class="compare-notice-actions">
-        <button id="benchmark-notice-workers-btn" class="ghost-btn-sm" type="button">Worker Pool</button>
-      </div>
-    `;
-    banner.querySelector("#benchmark-notice-workers-btn")?.addEventListener("click", onOpenWorkerModal);
+  const noticeState = resolveBenchmarkNoticeState(state.benchmark);
+  if (!noticeState) {
+    renderSharedNoticeBanner(banner, null);
     return;
   }
-
-  if (b.loaded && !b.executionAvailable && b.unavailableReason) {
-    banner.hidden = false;
-    banner.className = "compare-notice";
-    banner.innerHTML = `
-      <span class="compare-notice-text">${escapeHtml(b.unavailableReason)}</span>
-      <div class="compare-notice-actions">
-        <button id="benchmark-notice-workers-btn" class="ghost-btn-sm" type="button">Open Worker Pool</button>
-      </div>
-    `;
-    banner.querySelector("#benchmark-notice-workers-btn")?.addEventListener("click", onOpenWorkerModal);
-    return;
-  }
-
-  banner.hidden = true;
-  banner.innerHTML = "";
+  renderSharedNoticeBanner(banner, {
+    kind: noticeState.kind,
+    text: noticeState.text,
+    actions: [
+      {
+        id: "benchmark-notice-workers-btn",
+        label: noticeState.workerActionLabel,
+        onClick: () => emit(EVENTS.OPEN_WORKER_MODAL),
+      },
+    ],
+  });
 }
 
 function renderProgressStrip() {
@@ -478,7 +448,10 @@ function renderOverview() {
 
   overview.querySelectorAll("[data-inspect-run-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      onInspectRun(btn.dataset.inspectRunId, btn.dataset.inspectRunOrigin);
+      emit(EVENTS.LOAD_RUN, {
+        runId: btn.dataset.inspectRunId,
+        origin: btn.dataset.inspectRunOrigin,
+      });
     });
   });
 }
@@ -849,7 +822,10 @@ function renderRankingTable() {
     linksEl.innerHTML = links.join("");
     linksEl.querySelector("#benchmark-inspect-saved-btn")?.addEventListener("click", () => {
       if (b.savedRun) {
-        onInspectRun(b.savedRun.run_id, b.savedRun.origin || "local");
+        emit(EVENTS.LOAD_RUN, {
+          runId: b.savedRun.run_id,
+          origin: b.savedRun.origin || "local",
+        });
       }
     });
     linksEl.querySelector("#benchmark-change-slots-btn")?.addEventListener("click", () => {
@@ -1115,9 +1091,9 @@ export async function startBenchmarkRun() {
     );
 
     if (b.savedRun) {
-      await onBenchmarkSaved();
+      emit(EVENTS.RUN_SAVED, { run: b.savedRun });
     }
-    await onWorkerPoolChanged();
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
   } catch (err) {
     b.running = false;
     b.error = err.detail || err.message || "Benchmark request failed.";
@@ -1145,9 +1121,7 @@ export function bindBenchmarkEvents() {
   });
 
   document.getElementById("benchmark-open-gallery-btn")?.addEventListener("click", () => {
-    window.dispatchEvent(
-      new CustomEvent("daedalus:open-gallery-filter", { detail: { kind: "benchmark" } })
-    );
+    emit(EVENTS.NAVIGATE_VIEW, { view: "gallery", filterKind: "benchmark" });
   });
 
   document.getElementById("benchmark-chart-mode")?.addEventListener("click", (evt) => {
@@ -1166,5 +1140,12 @@ export function bindBenchmarkEvents() {
 
   window.addEventListener("resize", () => {
     resizeBenchmarkChart();
+  });
+
+  on(EVENTS.WORKERS_CHANGED, handleBenchmarkWorkerPoolUpdated);
+  on(EVENTS.RUNS_UPDATED, () => {
+    if (!state.benchmark.cells.length && !state.benchmark.running) {
+      renderBenchmarkWorkspace();
+    }
   });
 }

@@ -1,6 +1,79 @@
 /**
- * Central reactive-lite client state store for Daedalus Studio.
+ * Central reactive-lite client state store and pub/sub event bus for Daedalus Studio.
  */
+
+export const EVENTS = Object.freeze({
+  RUN_SAVED: "run:saved",
+  RUNS_UPDATED: "runs:updated",
+  LOAD_RUN: "run:load",
+  NAVIGATE_VIEW: "nav:view",
+  OPEN_WORKER_MODAL: "worker:open-modal",
+  WORKERS_REFRESH_REQUESTED: "worker:refresh-requested",
+  WORKERS_CHANGED: "worker:changed",
+  CHECKPOINTS_UPDATED: "ddpm:checkpoints-updated",
+});
+
+export function createEventBus({ onError } = {}) {
+  const listeners = new Map();
+  const reportError =
+    typeof onError === "function"
+      ? onError
+      : (err, eventName) => {
+          console.error(`[daedalus-bus] Listener failed for '${eventName}':`, err);
+        };
+
+  function on(eventName, handler) {
+    if (typeof eventName !== "string" || !eventName) {
+      throw new TypeError("Event name must be a non-empty string.");
+    }
+    if (typeof handler !== "function") {
+      throw new TypeError("Event handler must be a function.");
+    }
+    let set = listeners.get(eventName);
+    if (!set) {
+      set = new Set();
+      listeners.set(eventName, set);
+    }
+    set.add(handler);
+    return () => {
+      const current = listeners.get(eventName);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        listeners.delete(eventName);
+      }
+    };
+  }
+
+  function emit(eventName, detail) {
+    const set = listeners.get(eventName);
+    if (!set || set.size === 0) return 0;
+    const snapshot = [...set];
+    for (const handler of snapshot) {
+      try {
+        const result = handler(detail);
+        if (result && typeof result.then === "function") {
+          result.catch((err) => reportError(err, eventName));
+        }
+      } catch (err) {
+        reportError(err, eventName);
+      }
+    }
+    return snapshot.length;
+  }
+
+  function clear() {
+    listeners.clear();
+  }
+
+  return { on, emit, clear };
+}
+
+const defaultBus = createEventBus();
+
+export const on = defaultBus.on;
+export const emit = defaultBus.emit;
+export const clearEventBus = defaultBus.clear;
 
 export const state = {
   view: "generate", // "generate" | "compare" | "gallery" | "benchmark" | "ddpm"

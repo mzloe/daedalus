@@ -7,16 +7,8 @@
 
 import { fetchRunDetail, fetchRuns } from "./api.js";
 import { reloadRunIntoCompare } from "./compare.js";
-import { escapeHtml, formatShortTimestamp, showToast, state } from "./state.js";
+import { emit, escapeHtml, EVENTS, formatShortTimestamp, on, showToast, state } from "./state.js";
 import { openLightbox } from "./workspaces.js";
-
-let onNavigateToCompare = () => {};
-let onRunsListUpdated = () => {};
-
-export function configureGalleryCallbacks({ navigateToCompare, runsListUpdated }) {
-  onNavigateToCompare = navigateToCompare;
-  onRunsListUpdated = runsListUpdated;
-}
 
 export async function refreshGalleryRuns({ keepInspector = false } = {}) {
   const { origin, kind, search } = state.galleryFilters;
@@ -37,7 +29,7 @@ export async function refreshGalleryRuns({ keepInspector = false } = {}) {
     state.counts.showcase_runs = allPayload.showcase_count ?? 0;
   }
 
-  onRunsListUpdated();
+  emit(EVENTS.RUNS_UPDATED, state.allRuns);
 
   if (!keepInspector) {
     closeRunInspector();
@@ -146,7 +138,7 @@ export async function openRunInspector(runId, origin = null) {
     if (gridView) gridView.hidden = true;
     if (inspector) inspector.hidden = false;
 
-    onRunsListUpdated();
+    emit(EVENTS.RUNS_UPDATED, state.allRuns);
     document.getElementById("workspace-canvas")?.scrollTo({ top: 0, behavior: "instant" });
   } catch (err) {
     showToast(`Could not load Run: ${err.message}`);
@@ -159,7 +151,7 @@ export function closeRunInspector() {
   const inspector = document.getElementById("run-inspector");
   if (gridView) gridView.hidden = false;
   if (inspector) inspector.hidden = true;
-  onRunsListUpdated();
+  emit(EVENTS.RUNS_UPDATED, state.allRuns);
 }
 
 function renderRunInspector(detail) {
@@ -581,7 +573,7 @@ export function bindGalleryEvents() {
   document.getElementById("gallery-reload-btn")?.addEventListener("click", () => {
     if (!state.selectedRun || state.selectedRun.kind === "ddpm") return;
     reloadRunIntoCompare(state.selectedRun);
-    onNavigateToCompare();
+    emit(EVENTS.NAVIGATE_VIEW, { view: "compare" });
     showToast(`Reloaded "${state.selectedRun.title}" into Compare.`);
   });
 
@@ -593,6 +585,14 @@ export function bindGalleryEvents() {
       showToast("Copied manifest JSON to clipboard.");
     } catch {
       showToast("Manifest JSON ready to copy from preview.");
+    }
+  });
+
+  on(EVENTS.RUN_SAVED, async () => {
+    try {
+      await refreshGalleryRuns({ keepInspector: true });
+    } catch {
+      // Non-fatal; sidebar refreshes on next gallery visit
     }
   });
 }
