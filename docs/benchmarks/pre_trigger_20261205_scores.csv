@@ -1,21 +1,21 @@
-prompt_id,prompt,slot_label,clip_text_score,clip_style_score,image_relpath
-flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,SDXL Base,0.339081,0.583986,benchmark/images/00_flame-fox_slot_00.png
-flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon (0.8),0.337985,0.548496,benchmark/images/00_flame-fox_slot_01.png
-flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,LoL Splash (0.8),0.346076,0.542514,benchmark/images/00_flame-fox_slot_02.png
-flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon + LoL Blend (0.5 / 0.5),0.348726,0.572320,benchmark/images/00_flame-fox_slot_03.png
-storm-knight,an armored storm knight wielding a glowing spear in driving rain,SDXL Base,0.369487,0.538630,benchmark/images/01_storm-knight_slot_00.png
-storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon (0.8),0.389310,0.421612,benchmark/images/01_storm-knight_slot_01.png
-storm-knight,an armored storm knight wielding a glowing spear in driving rain,LoL Splash (0.8),0.404817,0.689817,benchmark/images/01_storm-knight_slot_02.png
-storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon + LoL Blend (0.5 / 0.5),0.378947,0.586108,benchmark/images/01_storm-knight_slot_03.png
-sky-citadel,a floating crystal citadel above golden clouds at sunrise,SDXL Base,0.393520,0.490813,benchmark/images/02_sky-citadel_slot_00.png
-sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon (0.8),0.421707,0.389423,benchmark/images/02_sky-citadel_slot_01.png
-sky-citadel,a floating crystal citadel above golden clouds at sunrise,LoL Splash (0.8),0.405670,0.544226,benchmark/images/02_sky-citadel_slot_02.png
-sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon + LoL Blend (0.5 / 0.5),0.420436,0.513943,benchmark/images/02_sky-citadel_slot_03.png
-alchemist-owl,a wise mechanical owl perched beside glowing potion vials,SDXL Base,0.398987,0.576817,benchmark/images/03_alchemist-owl_slot_00.png
-alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon (0.8),0.399503,0.490092,benchmark/images/03_alchemist-owl_slot_01.png
-alchemist-owl,a wise mechanical owl perched beside glowing potion vials,LoL Splash (0.8),0.409267,0.595060,benchmark/images/03_alchemist-owl_slot_02.png
-alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon + LoL Blend (0.5 / 0.5),0.404568,0.572590,benchmark/images/03_alchemist-owl_slot_03.png
-harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,SDXL Base,0.430115,0.419318,benchmark/images/04_harbor-duel_slot_00.png
-harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon (0.8),0.446455,0.342026,benchmark/images/04_harbor-duel_slot_01.png
-harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,LoL Splash (0.8),0.472353,0.462318,benchmark/images/04_harbor-duel_slot_02.png
-harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon + LoL Blend (0.5 / 0.5),0.452464,0.490421,benchmark/images/04_harbor-duel_slot_03.png
+prompt_id,prompt,slot_label,clip_text_score,clip_style_score
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,SDXL Base,0.339081,0.583986
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon (0.8),0.337985,0.548496
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,LoL Splash (0.8),0.346076,0.542514
+flame-fox,a mystical flame-tailed fox crouching on a mossy cliff at twilight,Pokemon + LoL Blend (0.5 / 0.5),0.348726,0.572320
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,SDXL Base,0.369487,0.538630
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon (0.8),0.389310,0.421612
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,LoL Splash (0.8),0.404817,0.689817
+storm-knight,an armored storm knight wielding a glowing spear in driving rain,Pokemon + LoL Blend (0.5 / 0.5),0.378947,0.586108
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,SDXL Base,0.393520,0.490813
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon (0.8),0.421707,0.389423
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,LoL Splash (0.8),0.405670,0.544226
+sky-citadel,a floating crystal citadel above golden clouds at sunrise,Pokemon + LoL Blend (0.5 / 0.5),0.420436,0.513943
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,SDXL Base,0.398987,0.576817
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon (0.8),0.399503,0.490092
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,LoL Splash (0.8),0.409267,0.595060
+alchemist-owl,a wise mechanical owl perched beside glowing potion vials,Pokemon + LoL Blend (0.5 / 0.5),0.404568,0.572590
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,SDXL Base,0.430115,0.419318
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon (0.8),0.446455,0.342026
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,LoL Splash (0.8),0.472353,0.462318
+harbor-duel,two cloaked duelists facing off on a lantern-lit wooden pier,Pokemon + LoL Blend (0.5 / 0.5),0.452464,0.490421

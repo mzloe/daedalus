@@ -93,12 +93,14 @@ We evaluate style transfer with OpenCLIP (`ViT-B-32`, `laion2b_s34b_b79k`) acros
 
 ### Numbers with spread (`n = 5` prompts per Slot)
 
-| Slot | Target centroid | CLIP text alignment mean +/- SD `[min, max]` | CLIP style similarity mean +/- SD `[min, max]` | Style delta vs. pre-trigger | Total T4 time (5 images + CLIP) |
+| Slot | Target centroid | CLIP text alignment mean +/- sample SD `[min, max]` | CLIP style similarity mean +/- sample SD `[min, max]` | Style delta vs. pre-trigger | Total T4 time (5 images + CLIP) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | `SDXL Base` | 50/50 suite average | `0.3862 +/- 0.0341` `[0.3391, 0.4301]` | `0.5219 +/- 0.0683` `[0.4193, 0.5840]` | `+0.0000` (5/5 identical scores) | `155.4s` (~31.1s/img) |
 | `Pokemon (0.8)` | Pokemon (24-img ref, self-sim `0.8115`) | `0.3869 +/- 0.0581` `[0.3229, 0.4674]` | `0.5397 +/- 0.1174` `[0.4026, 0.7004]` | `+0.1014` (`0.4383 -> 0.5397`) | `164.4s` (~32.9s/img) |
 | `LoL Splash (0.8)` | LoL Splash (24-img ref, self-sim `0.8370`) | `0.3334 +/- 0.0136` `[0.3168, 0.3546]` | `0.7828 +/- 0.0478` `[0.7348, 0.8627]` | `+0.2160` (`0.5668 -> 0.7828`) | `165.4s` (~33.1s/img) |
 | `Pokemon + LoL Blend (0.5 / 0.5)` | 50/50 normalized blend | `0.3848 +/- 0.0336` `[0.3534, 0.4327]` | `0.6634 +/- 0.0777` `[0.5420, 0.7263]` | `+0.1163` (`0.5471 -> 0.6634`) | `174.8s` (~35.0s/img) |
+
+Spread above and in the scatter plot uses sample standard deviation (`ddof = 1`, `n = 5`). The Studio UI and `manifest.json` `slot_summaries` report population standard deviation (`ddof = 0`, smaller by `sqrt(4/5)`). Per-Slot runtimes come from `slots[*].elapsed_seconds` in [`runs/showcase/20261206_064750_benchmark_showcase-style-tradeoff-v1/manifest.json`](runs/showcase/20261206_064750_benchmark_showcase-style-tradeoff-v1/manifest.json).
 
 ### Verification checks and what bounds these numbers
 
