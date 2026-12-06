@@ -6,7 +6,8 @@ build-backend = "hatchling.build"
 name = "daedalus"
 version = "0.1.0"
 description = "End-to-end 2D diffusion training, inference, and benchmarking workbench."
-readme = "GLOSSARY.md"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
