@@ -1,6 +1,6 @@
 ---
 name: verify-daedalus
-description: "Verify the Daedalus full-bleed FastAPI Studio UI and CLI against the real running app using Playwright with system /usr/bin/chromium. Reach for this skill after any change to src/daedalus/ui/, src/daedalus/runs/, src/daedalus/cli/, or visual/workflow features."
+description: "Verify the Daedalus full-bleed FastAPI Studio UI and CLI against the live running app using Playwright with system /usr/bin/chromium. Reach for this skill after any change to src/daedalus/ui/, src/daedalus/runs/, src/daedalus/cli/, src/daedalus/workers/, or visual/workflow features."
 ---
 
 # Verify Daedalus
@@ -104,30 +104,30 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-be
 
 Key stable handles:
 - Sidebar & shell: `#sidebar`, `#sidebar-toggle`, `#nav-new-generation`, `#nav-generate`, `#nav-compare`, `#nav-benchmark`, `#nav-ddpm`, `#nav-gallery`, `#sidebar-recent-runs`, `#worker-status-btn`, `#worker-status-label`, `#worker-status-dot`, `#worker-modal`, `#worker-endpoints-list`, `#worker-add-form`, `#worker-url-input`, `#worker-token-input`, `#worker-label-input`, `#worker-add-btn`, `#workspace-header`, `#workspace-canvas`
-- Generate workspace: `#header-generate-bar`, `#generate-model-btn`, `#generate-model-popover`, `#generate-compare-shortcut-btn`, `#generate-compute-toggle`, `#view-generate`, `#generate-hero`, `#generate-feed`, `#generate-result-img`, `#generate-strips-section`, `#generate-sdxl-composer`, `#generate-prompt`, `#generate-settings-btn`, `#generate-settings-popover`, `#generate-submit`, `#generate-ddpm-composer`, `#gen-ddpm-seed`, `#gen-ddpm-steps`, `#gen-ddpm-grid-size`, `#gen-ddpm-strip`, `#generate-ddpm-submit`
-- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#compare-compute-btn`, `#slot-editor-popover`, `#slot-blend-toggle`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
-- Benchmark workspace: `#header-benchmark-bar`, `#benchmark-suite-select`, `#benchmark-suite-pills`, `#benchmark-compute-btn`, `#benchmark-run-btn`, `#benchmark-open-gallery-btn`, `#view-benchmark`, `#benchmark-notice-banner`, `#benchmark-progress`, `#benchmark-progress-bar`, `#benchmark-overview`, `#benchmark-slot-toggle-0`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`, `#benchmark-results`, `#benchmark-plotly-chart`, `#benchmark-ranking-table`, `#benchmark-per-prompt-table`, `#benchmark-csv-link`, `#benchmark-json-link`, `#benchmark-inspect-saved-btn`
+- Generate workspace: `#header-generate-bar`, `#generate-model-btn`, `#generate-model-popover`, `#generate-compare-shortcut-btn`, `#generate-compute-toggle`, `#view-generate`, `#generate-hero`, `#generate-notice-banner`, `#generate-feed`, `#generate-result-img`, `#generate-strips-section`, `#generate-reset-btn`, `#generate-sdxl-composer`, `#generate-prompt`, `#generate-settings-btn`, `#generate-settings-popover`, `#generate-submit`, `#generate-ddpm-composer`, `#gen-ddpm-seed`, `#gen-ddpm-steps`, `#gen-ddpm-grid-size`, `#gen-ddpm-strip`, `#generate-ddpm-submit`
+- Compare controls: `#view-compare`, `#header-slot-bar`, `#add-slot-btn`, `#compare-compute-btn`, `#header-shuffle-btn`, `#slot-editor-popover`, `#slot-blend-toggle`, `#compare-feed`, `#compare-arena-grid`, `#compare-strips-section`, `#compare-notice-banner`, `#arena-vote-btn-0`, `#arena-tie-btn`, `#arena-reveal-btn`, `#arena-reset-btn`, `#composer-box`, `#composer-prompt`, `#composer-blind-toggle`, `#composer-blind-pill`, `#composer-settings-btn`, `#composer-settings-popover`, `#param-negative-prompt`, `#param-seed`, `#param-steps`, `#param-cfg`, `#param-resolution`, `#param-denoising-strip`, `#composer-submit`
+- Benchmark workspace: `#header-benchmark-bar`, `#benchmark-suite-select`, `#benchmark-suite-pills`, `#benchmark-compute-btn`, `#benchmark-run-btn`, `#benchmark-open-gallery-btn`, `#view-benchmark`, `#benchmark-notice-banner`, `#benchmark-progress`, `#benchmark-progress-bar`, `#benchmark-overview`, `#benchmark-slot-toggle-0`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`, `#benchmark-results`, `#benchmark-chart-mode`, `#benchmark-plotly-chart`, `#benchmark-ranking-table`, `#benchmark-per-prompt-table`, `#benchmark-csv-link`, `#benchmark-json-link`, `#benchmark-inspect-saved-btn`
 - Scratch DDPM workspace: `#header-ddpm-bar`, `#ddpm-checkpoint-bar`, `#header-ddpm-pill`, `#ddpm-refresh-ckpts-btn`, `#ddpm-open-gallery-btn`, `#view-ddpm`, `#ddpm-workspace`, `#ddpm-canvas-body`, `#ddpm-checkpoint-cards`, `#ddpm-unavailable-details`, `#ddpm-results-grid`, `#ddpm-strips-section`, `#ddpm-strips`, `#ddpm-control-bar`, `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-compute-target`, `#ddpm-grid-size`, `#ddpm-capture-strip`, `#ddpm-run-btn`
-- Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
+- Runs Gallery & Inspector: `#view-gallery`, `#gallery-origin-filter`, `#gallery-kind-filter`, `#gallery-search`, `#gallery-refresh-btn`, `#gallery-count-status`, `#gallery-grid`, `#run-inspector`, `#inspector-back-btn`, `#gallery-reload-btn`, `#run-slot-grid`, `#run-strips`, `#run-benchmark-section`, `#run-benchmark-bars`, `#run-benchmark-summary-table`, `#run-benchmark-detail-table`, `#run-manifest-details`, `#lightbox-modal`
 
 ## Evidence
 
 All proof artifacts are written to `$VERIFY_DIR/proof/` (outside the repo, never deleted during cleanup):
 - When running `drive-all`: a combined `$VERIFY_DIR/proof/summary.json` plus per-drive subdirectories (`gallery/`, `ddpm/`, `worker/`, `generate/`, `compare/`, `benchmark/`, and optionally `flaky-worker/`) containing numbered PNG screenshots and each drive's JSON report.
-- When running individual drives: numbered PNG screenshots capturing both actions and resulting states (`01_compare_hero_initial.png` through `09_runs_gallery_after_disk_refresh.png`) and the drive's JSON report (`report.json`, `ddpm_report.json`, etc.) recording zero browser `console.error` / `pageerror` events, full-bleed sidebar/canvas geometry, Blind Mode & Parameters popover sync, Worker Pool modal, Lightbox zoom, Reload-into-Compare round-trip, Benchmark CLIP score display, and direct on-disk checks (`manifest.json`, PNG files, `benchmark/scores.csv`).
+- When running individual drives: numbered PNG screenshots capturing both actions and resulting states (e.g. `00_generate_hero_initial.png` through `09_runs_gallery_after_disk_refresh.png`) and the drive's JSON report (`report.json`, `ddpm_report.json`, etc.) recording zero browser `console.error` / `pageerror` events, full-bleed sidebar/canvas geometry, Blind Mode & Parameters popover sync, Worker Pool modal, Lightbox zoom, Reload-into-Compare round-trip, Benchmark CLIP score display, and direct on-disk checks (`manifest.json`, PNG files, `benchmark/scores.csv`, `benchmark/scores.json`).
 
 **Visual inspection requirement:** Open and visually inspect captured PNG screenshots directly after running the harness, and consult [`features/exploratory-qa.md`](features/exploratory-qa.md) for dual-viewport (`1440×900` + `1024×768`), cross-workspace round-trip, and negative/recovery checks. Fix any visual or UX issues found, then re-run verification before declaring done.
 
 ## Cleanup
 
-Always tear down ONLY the PID recorded in `$VERIFY_DIR/server.json` (including after failed runs). Never kill by process name (`pkill uvicorn` / `pkill python`). Cleanup removes `server.json` and stops the server process group while **preserving `$VERIFY_DIR/proof/` intact**:
+Always tear down ONLY the PIDs recorded in `$VERIFY_DIR/server.json` (and any lingering Worker PIDs in `$VERIFY_DIR/workers.json`, including after failed runs). Never kill by process name (`pkill uvicorn` / `pkill python`). Cleanup removes `server.json` / `workers.json` and stops the launched process groups while **preserving `$VERIFY_DIR/proof/` intact**:
 
 ```bash
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py cleanup \
   --state-dir "$VERIFY_DIR"
 ```
 
-Confirm after cleanup that `$VERIFY_DIR/proof/report.json` and all `.png` screenshots still exist.
+Confirm after cleanup that the drive report (`$VERIFY_DIR/proof/summary.json`, `report.json`, or `<drive>_report.json`) and all `.png` screenshots still exist.
 
 ## Helpers
 

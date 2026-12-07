@@ -2340,6 +2340,9 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
         and int(assertions["ranking_rows_count"]) >= 2
         and int(assertions["per_prompt_rows_count"]) >= 4
         and bool(assertions["has_export_links"])
+        and int(assertions["saved_inspector_prompt_groups_count"]) >= 1
+        and bool(assertions["saved_inspector_shows_all_cells"])
+        and bool(assertions["saved_inspector_detail_table_thumbnails"])
         and bool(assertions["saved_benchmark_run_found"])
         and bool(assertions["scores_csv_exists"])
         and bool(assertions["scores_json_exists"])
@@ -3037,7 +3040,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ddpm = sub.add_parser(
         "drive-ddpm",
-        help="Drive live Scratch DDPM CPU workflow via Playwright.",
+        help="Drive live Scratch DDPM Local CPU + Remote Worker workflow via Playwright.",
     )
     p_ddpm.add_argument("--state-dir", required=True)
     p_ddpm.add_argument("--proof-dir", default=None)
