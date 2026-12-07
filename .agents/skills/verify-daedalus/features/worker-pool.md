@@ -38,4 +38,4 @@ Preconditions:
 
 ## Gotchas
 
-- Real CUDA SDXL 1.0 inference requires a CUDA GPU and `[gpu]` extras (`uv sync --extra gpu` / `pip install -e '.[gpu]'`); local verification uses `--mock` Workers over real HTTP sockets to exercise the full auth, serialization, unified `daedalus.workers` pool, UI, and failover paths without GPU hardware.
+- Real CUDA SDXL 1.0 inference requires a CUDA GPU and `[gpu]` extras (`uv sync --no-group cpu --extra gpu` / `pip install -e '.[gpu]'`); local verification uses `--mock` Workers over real HTTP sockets to exercise the full auth, serialization, unified `daedalus.workers` pool, UI, and failover paths without GPU hardware.

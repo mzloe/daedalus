@@ -43,7 +43,7 @@ uv run daedalus benchmark --config configs/benchmark_styles.yaml --registry conf
 
 Expected observable state:
 - Zero browser `console.error` or `pageerror` events.
-- `#benchmark-plotly-chart .js-plotly-plot svg.main-svg` renders cleanly offline with visible dimensions and unclipped axes/legend/error bars.
+- `#benchmark-plotly-chart.js-plotly-plot svg.main-svg` renders cleanly offline with visible dimensions and unclipped axes/legend/error bars.
 - `#benchmark-ranking-table` and `#benchmark-per-prompt-table` display all Slots and prompt cells with tabular numbers (`mean ± std`, `n`).
 - Saved Benchmark Run Inspector (`#run-slot-grid.is-benchmark-matrix`) renders all prompt groups (`>= 5` groups, `>= 20` output cards for the full 5×4 suite) and clickable thumbnails in `#run-benchmark-detail-table`.
 - Saved Run on disk contains `manifest.json`, `benchmark/scores.csv`, `benchmark/scores.json`, and generated PNGs under `benchmark/images/`.
@@ -52,5 +52,5 @@ Expected observable state:
 ## Gotchas
 
 - Launching Studio in `--mode local` with no connected remote Workers intentionally displays an inline guidance banner (`#benchmark-notice-banner`) instead of failing; attach a healthy Worker via `#worker-modal` or launch with `--mode mock`.
-- Real GPU OpenCLIP scoring requires installing `[gpu]` extras (`uv sync --extra gpu` / `open-clip-torch`) on Colab/CUDA; `--mock` exercises the exact same streaming, aggregation, Plotly, and persistence seams on CPU laptops.
+- Real GPU OpenCLIP scoring requires installing `[gpu]` extras (`uv sync --no-group cpu --extra gpu` / `open-clip-torch`) on Colab/CUDA; `--mock` exercises the exact same streaming, aggregation, Plotly, and persistence seams on CPU laptops.
 - Active Style Adapter `trigger_word`s are automatically injected during image generation (`apply_slot_trigger_words`), while CLIP text alignment always scores against the raw neutral suite prompt.

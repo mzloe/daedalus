@@ -7,6 +7,10 @@ for arg in "$@"; do
     --fast)
       FAST_MODE=true
       ;;
+    -h|--help)
+      echo "Usage: $0 [--fast]"
+      exit 0
+      ;;
     *)
       echo "Usage: $0 [--fast]" >&2
       echo "Unknown flag: $arg" >&2

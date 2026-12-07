@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +24,15 @@ WORKERS_LOGIC_FORBIDDEN = (
     "daedalus.inference",
     "daedalus.evaluation",
     "daedalus.ddpm",
+    "daedalus.lora",
+    "daedalus.registry",
+    "daedalus.runs",
+)
+WORKERS_LOGIC_EXACT_FORBIDDEN = (
+    "daedalus.workers",
+    "daedalus.workers.*",
+    "daedalus.workers.WorkerPoolStore",
+    "daedalus.workers.GpuBackendCache",
 )
 CORE_DOMAIN_MODULES = (
     "daedalus.registry",
@@ -76,8 +86,6 @@ def _resolve_from_targets(
     if base:
         targets.append(base)
     for alias in node.names:
-        if alias.name == "*":
-            continue
         targets.append(f"{base}.{alias.name}" if base else alias.name)
     return targets
 
@@ -180,6 +188,7 @@ def find_forbidden_imports(
     *,
     source_prefixes: tuple[str, ...],
     forbidden_prefixes: tuple[str, ...],
+    exact_forbidden: tuple[str, ...] = (),
 ) -> list[str]:
     """Return human-readable violation strings for any disallowed runtime import edge."""
     violations: list[str] = []
@@ -192,6 +201,8 @@ def find_forbidden_imports(
                 (fp for fp in forbidden_prefixes if matches_module_prefix(ref.target_module, fp)),
                 None,
             )
+            if matched_forbidden is None and ref.target_module in exact_forbidden:
+                matched_forbidden = ref.target_module
             if matched_forbidden is None:
                 continue
             key = (source_module, ref.lineno, matched_forbidden)
@@ -231,9 +242,13 @@ def find_legacy_module_references(
                             f"{rel_path}:{ref.lineno} imports deleted legacy module '{legacy}'"
                         )
 
+        legacy_patterns = [
+            (legacy, re.compile(rf"(?<![\w.]){re.escape(legacy)}(?!\w)"))
+            for legacy in legacy_modules
+        ]
         for lineno, line in enumerate(source_text.splitlines(), start=1):
-            for legacy in legacy_modules:
-                if legacy in line:
+            for legacy, pattern in legacy_patterns:
+                if pattern.search(line):
                     key = (rel_path, lineno, legacy)
                     if key not in seen:
                         seen.add(key)
@@ -252,6 +267,7 @@ def test_workers_pure_logic_never_imports_state_or_outer_domains() -> None:
         module_imports,
         source_prefixes=WORKERS_LOGIC_MODULES,
         forbidden_prefixes=WORKERS_LOGIC_FORBIDDEN,
+        exact_forbidden=WORKERS_LOGIC_EXACT_FORBIDDEN,
     )
     assert not violations, (
         "ADR-0001 one-way state -> logic boundary violated in daedalus.workers:\n"
@@ -261,6 +277,10 @@ def test_workers_pure_logic_never_imports_state_or_outer_domains() -> None:
 
 def test_core_domain_modules_never_import_ui_or_cli() -> None:
     module_imports = collect_runtime_imports()
+    for prefix in CORE_DOMAIN_MODULES:
+        assert any(matches_module_prefix(mod, prefix) for mod in module_imports), (
+            f"Expected at least one parsed module matching '{prefix}'"
+        )
     violations = find_forbidden_imports(
         module_imports,
         source_prefixes=CORE_DOMAIN_MODULES,
@@ -320,16 +340,45 @@ def lazy_sync_helper() -> None:
 async def lazy_async_helper() -> None:
     import daedalus.ddpm
     _ = daedalus.ddpm
+
+
+def package_reexport_bypasses() -> None:
+    from daedalus.workers import WorkerPoolStore
+    from . import GpuBackendCache
+    import daedalus.workers
+    _ = (WorkerPoolStore, GpuBackendCache, daedalus.workers)
 """
     refs = extract_imports(sample_source, "daedalus.workers.pool")
     violations = find_forbidden_imports(
         {"daedalus.workers.pool": refs},
         source_prefixes=WORKERS_LOGIC_MODULES,
         forbidden_prefixes=WORKERS_LOGIC_FORBIDDEN,
+        exact_forbidden=WORKERS_LOGIC_EXACT_FORBIDDEN,
     )
     assert violations == [
         "daedalus.workers.pool:12 imports forbidden 'daedalus.ui.app'",
+        "daedalus.workers.pool:13 imports forbidden 'daedalus.workers'",
         "daedalus.workers.pool:13 imports forbidden 'daedalus.workers.gpu_cache'",
         "daedalus.workers.pool:17 imports forbidden 'daedalus.workers.store'",
         "daedalus.workers.pool:22 imports forbidden 'daedalus.ddpm'",
+        "daedalus.workers.pool:27 imports forbidden 'daedalus.workers'",
+        "daedalus.workers.pool:27 imports forbidden 'daedalus.workers.WorkerPoolStore'",
+        "daedalus.workers.pool:28 imports forbidden 'daedalus.workers'",
+        "daedalus.workers.pool:28 imports forbidden 'daedalus.workers.GpuBackendCache'",
+        "daedalus.workers.pool:29 imports forbidden 'daedalus.workers'",
     ]
+
+    allowed_source = """\
+from daedalus.workers.records import WorkerEndpoint
+from .records import WorkerHealth
+"""
+    allowed_refs = extract_imports(allowed_source, "daedalus.workers.pool")
+    assert (
+        find_forbidden_imports(
+            {"daedalus.workers.pool": allowed_refs},
+            source_prefixes=WORKERS_LOGIC_MODULES,
+            forbidden_prefixes=WORKERS_LOGIC_FORBIDDEN,
+            exact_forbidden=WORKERS_LOGIC_EXACT_FORBIDDEN,
+        )
+        == []
+    )
