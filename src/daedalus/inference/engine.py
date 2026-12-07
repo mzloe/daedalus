@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -14,8 +15,15 @@ from daedalus.inference.planner import (
     reveal_blind_assignment,
 )
 from daedalus.inference.records import (
+    ComparisonFailedEvent,
+    ComparisonFailoverEvent,
     ComparisonOutcome,
     ComparisonPlan,
+    ComparisonRunSavedEvent,
+    ComparisonSlotCompletedEvent,
+    ComparisonSlotStartedEvent,
+    ComparisonStartedEvent,
+    ComparisonStreamEvent,
     ComparisonValidationError,
     InferenceAdapter,
     InferenceError,
@@ -27,6 +35,7 @@ from daedalus.runs import (
     RunManifest,
     RunOrigin,
     RunParameters,
+    RunPersistenceError,
     RunRecord,
     RunSlotConfig,
     RunSlotOutput,
@@ -34,9 +43,15 @@ from daedalus.runs import (
     save_run,
     update_run_blind_state,
 )
-from daedalus.workers import WorkerPoolExhaustedError
+from daedalus.workers import (
+    WorkerFailoverEvent,
+    WorkerPoolExhaustedError,
+    WorkerPoolStore,
+    utc_now_iso,
+)
 
 SlotGenerator = Callable[[SlotGenerationRequest], SlotGenerationResult]
+FailoverDrainer = Callable[[], Sequence[WorkerFailoverEvent]]
 
 
 def _invoke_adapter(
@@ -215,3 +230,183 @@ def persist_blind_decision(
         updated_blind = reveal_blind_assignment(updated_blind)
 
     return update_run_blind_state(record, updated_blind)
+
+
+def build_partial_comparison_plan(
+    plan: ComparisonPlan,
+    completed: Sequence[SlotGenerationResult],
+) -> ComparisonPlan:
+    """Create a partial ComparisonPlan restricted to completed Slots (preserving Blind Mode)."""
+    partial_title = (
+        plan.title if plan.title.startswith("[Partial]") else f"[Partial] {plan.title}"
+    )
+    completed_indices = {r.slot.slot_index for r in completed}
+    partial_blind = plan.blind
+    if plan.blind.enabled:
+        filtered_order = tuple(i for i in plan.blind.display_order if i in completed_indices)
+        filtered_labels = tuple(
+            lbl
+            for i, lbl in zip(plan.blind.display_order, plan.blind.anonymous_labels, strict=True)
+            if i in completed_indices
+        )
+        partial_blind = replace(
+            plan.blind,
+            display_order=filtered_order,
+            anonymous_labels=filtered_labels,
+        )
+    return replace(
+        plan,
+        title=partial_title,
+        slots=tuple(r.slot for r in completed),
+        blind=partial_blind,
+    )
+
+
+def _resolve_failover_drainer(
+    *,
+    worker_pool: WorkerPoolStore | None,
+    drain_failovers: FailoverDrainer | None,
+    adapter: InferenceAdapter | SlotGenerator,
+) -> tuple[FailoverDrainer | None, bool]:
+    """Return `(drainer, clear_before_start)` for draining failover events cleanly."""
+    if drain_failovers is not None:
+        return drain_failovers, False
+    if worker_pool is not None:
+        return worker_pool.drain_failovers, True
+    adapter_store = getattr(adapter, "pool_store", None)
+    if isinstance(adapter_store, WorkerPoolStore):
+        return adapter_store.drain_failovers, True
+    return None, False
+
+
+def stream_comparison_and_save_run(
+    plan: ComparisonPlan,
+    adapter: InferenceAdapter | SlotGenerator,
+    *,
+    runs_dir: Path | str,
+    execution_mode: str = "mock",
+    origin: RunOrigin = "local",
+    notes: str = "",
+    worker_pool: WorkerPoolStore | None = None,
+    drain_failovers: FailoverDrainer | None = None,
+) -> Iterator[ComparisonStreamEvent]:
+    """Execute a Comparison sequentially, emit lifecycle events, and save full or partial Run."""
+    total_slots = len(plan.slots)
+    failover_drainer, clear_before_start = _resolve_failover_drainer(
+        worker_pool=worker_pool,
+        drain_failovers=drain_failovers,
+        adapter=adapter,
+    )
+    if clear_before_start and failover_drainer is not None:
+        failover_drainer()
+
+    yield ComparisonStartedEvent(
+        plan=plan,
+        execution_mode=execution_mode,
+        total_slots=total_slots,
+    )
+
+    collected: list[SlotGenerationResult] = []
+    stream = run_comparison_stream(plan, adapter)
+    current_slot_index: int | None = None
+    try:
+        for slot in plan.slots:
+            current_slot_index = slot.slot_index
+            yield ComparisonSlotStartedEvent(
+                slot=slot,
+                slot_index=slot.slot_index,
+                total_slots=total_slots,
+            )
+            result = next(stream)
+            if failover_drainer is not None:
+                for fo in failover_drainer():
+                    yield ComparisonFailoverEvent(failover=fo)
+            collected.append(result)
+            yield ComparisonSlotCompletedEvent(
+                result=result,
+                completed_slots=len(collected),
+                total_slots=total_slots,
+            )
+    except (InferenceError, WorkerPoolExhaustedError) as exc:
+        if failover_drainer is not None:
+            for fo in failover_drainer():
+                yield ComparisonFailoverEvent(failover=fo)
+
+        saved_partial: RunRecord | None = None
+        partial_save_error: str | None = None
+        if collected:
+            try:
+                partial_plan = build_partial_comparison_plan(plan, collected)
+                slot_desc = (
+                    f"Slot {current_slot_index + 1}"
+                    if current_slot_index is not None
+                    else "a later Slot"
+                )
+                partial_notes = (
+                    f"Partial Comparison ({len(collected)}/{total_slots} Slots completed; "
+                    f"{slot_desc} failed): {exc}"
+                )
+                partial_outcome = ComparisonOutcome(
+                    plan=partial_plan,
+                    results=tuple(collected),
+                    execution_mode=execution_mode,
+                    created_at=utc_now_iso(),
+                )
+                saved_partial = save_comparison_outcome(
+                    partial_outcome,
+                    runs_dir=runs_dir,
+                    notes=partial_notes,
+                    origin=origin,
+                )
+                yield ComparisonRunSavedEvent(
+                    record=saved_partial,
+                    outcome=partial_outcome,
+                    partial=True,
+                    completed_slots=len(collected),
+                    total_slots=total_slots,
+                )
+            except (RunPersistenceError, OSError) as save_exc:
+                saved_partial = None
+                partial_save_error = str(save_exc)
+
+        yield ComparisonFailedEvent(
+            detail=str(exc),
+            completed_slots=len(collected),
+            total_slots=total_slots,
+            failed_slot_index=current_slot_index,
+            saved_record=saved_partial,
+            partial_save_error=partial_save_error,
+        )
+        return
+
+    outcome = ComparisonOutcome(
+        plan=plan,
+        results=tuple(collected),
+        execution_mode=execution_mode,
+        created_at=utc_now_iso(),
+    )
+    try:
+        saved_record = save_comparison_outcome(
+            outcome,
+            runs_dir=runs_dir,
+            notes=notes,
+            origin=origin,
+        )
+    except (RunPersistenceError, OSError) as save_exc:
+        yield ComparisonFailedEvent(
+            detail=f"All {total_slots} Slots completed, but saving Run failed: {save_exc}",
+            completed_slots=len(collected),
+            total_slots=total_slots,
+            failed_slot_index=None,
+            saved_record=None,
+            partial_save_error=None,
+        )
+        return
+
+    yield ComparisonRunSavedEvent(
+        record=saved_record,
+        outcome=outcome,
+        partial=False,
+        completed_slots=len(collected),
+        total_slots=total_slots,
+    )

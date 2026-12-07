@@ -1141,6 +1141,226 @@ def test_run_benchmark_injects_trigger_words_for_generation_but_scores_raw_promp
     assert all(prompt == raw_prompt for _label, prompt in seen_score_prompts)
 
 
+def test_stream_benchmark_and_save_run_complete_failover_vram_eviction_and_partial(
+    tmp_path: Path,
+) -> None:
+    from daedalus.evaluation import (
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkStartedEvent,
+        ClipScoreResult,
+        stream_benchmark_and_save_run,
+    )
+    from daedalus.inference import SdxlCudaAdapter, SlotGenerationRequest, SlotGenerationResult
+    from daedalus.workers import GpuBackendCache, WorkerFailure
+
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+
+    # 1. Complete run with GpuBackendCache VRAM eviction between SDXL generation and CLIP scoring
+    #    plus failover event draining via WorkerPoolStore.
+    lifecycle_trace: list[str] = []
+
+    class _TrackingSdxlAdapter(SdxlCudaAdapter):
+        def __init__(self, *, base_model: BaseModel) -> None:
+            super().__init__(base_model=base_model, worker_label="gpu-track")
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload_pipeline(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                lifecycle_trace.append("evict_sdxl")
+
+        def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
+            self._loaded = True
+            lifecycle_trace.append(f"gen:{request.slot.slot_index}")
+            return SlotGenerationResult(
+                slot=request.slot,
+                image=Image.new("RGB", (64, 64), (50 + request.slot.slot_index * 40, 100, 140)),
+                worker_label=self.label,
+            )
+
+    class _TrackingClipScorer(OpenClipScorer):
+        def __init__(self) -> None:
+            super().__init__()
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                lifecycle_trace.append("evict_clip")
+
+        def score(self, request: ClipScoreRequest) -> ClipScoreResult:
+            self._loaded = True
+            lifecycle_trace.append(f"score:{request.slot_label}")
+            return ClipScoreResult(
+                clip_text_score=0.32,
+                clip_style_score=0.28,
+                scorer_model="tracking-clip",
+            )
+
+    gpu_cache = GpuBackendCache(
+        adapter_factory=lambda bm: _TrackingSdxlAdapter(base_model=bm),
+        scorer_factory=_TrackingClipScorer,
+    )
+    tracking_adapter = gpu_cache.get_sdxl_adapter(registry.base_models[0])
+    tracking_scorer = gpu_cache.get_clip_scorer()
+
+    pool_store = WorkerPoolStore()
+    failover_injected = False
+
+    def _adapter_with_failover(req: SlotGenerationRequest) -> SlotGenerationResult:
+        nonlocal failover_injected
+        if not failover_injected and req.slot.slot_index == 1:
+            failover_injected = True
+            pool_store.record_failover(
+                WorkerFailoverEvent(
+                    from_worker_id="w1",
+                    from_worker_label="Worker 1",
+                    to_worker_id="w2",
+                    to_worker_label="Worker 2",
+                    reason="HTTP 502",
+                    slot_index=None,
+                )
+            )
+        return tracking_adapter.generate_slot(req)
+
+    complete_dir = tmp_path / "bench_complete"
+    complete_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _adapter_with_failover,
+            tracking_scorer,
+            runs_dir=complete_dir,
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="gpu",
+            worker_pool=pool_store,
+            gpu_cache=gpu_cache,
+        )
+    )
+    assert [type(ev) for ev in complete_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkRunSavedEvent,
+    ]
+    # VRAM eviction interleaved cleanly: gen:0 -> evict_sdxl -> score -> evict_clip -> gen:1 ...
+    assert lifecycle_trace == [
+        "gen:0",
+        "evict_sdxl",
+        "score:SDXL Base",
+        "evict_clip",
+        "gen:1",
+        "evict_sdxl",
+        "score:Pokemon (0.8)",
+    ]
+    saved_complete = complete_events[-1]
+    assert isinstance(saved_complete, BenchmarkRunSavedEvent)
+    assert saved_complete.partial is False
+    assert saved_complete.completed_cells == 2
+    assert (saved_complete.record.root_dir / "benchmark/scores.csv").is_file()
+    assert (saved_complete.record.root_dir / "benchmark/scores.json").is_file()
+
+    # 2. Mid-suite WorkerPoolExhaustedError persists [Partial] Benchmark Run + scores before failure
+    gen_calls = 0
+
+    def _fail_on_third_cell(req: SlotGenerationRequest) -> SlotGenerationResult:
+        nonlocal gen_calls
+        gen_calls += 1
+        if gen_calls >= 3:
+            raise WorkerPoolExhaustedError(
+                (WorkerFailure("w1", "Worker 1", "http://w1.local", "tunnel dropped"),),
+                operation_label="Slot generation",
+            )
+        return SlotGenerationResult(
+            slot=req.slot,
+            image=Image.new("RGB", (64, 64), (70, 110, 150)),
+            worker_label="Worker 1",
+        )
+
+    partial_dir = tmp_path / "bench_partial"
+    partial_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _fail_on_third_cell,
+            MockClipScorer(),
+            runs_dir=partial_dir,
+            max_prompts=2,
+            slot_indices=[0, 1],
+            execution_mode="remote",
+        )
+    )
+    assert [type(ev) for ev in partial_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkFailedEvent,
+    ]
+    partial_saved = partial_events[-2]
+    partial_failed = partial_events[-1]
+    assert isinstance(partial_saved, BenchmarkRunSavedEvent)
+    assert isinstance(partial_failed, BenchmarkFailedEvent)
+    assert partial_saved.partial is True
+    assert partial_saved.completed_cells == 2
+    assert partial_saved.total_cells == 4
+    assert partial_failed.partial_saved is True
+    assert partial_failed.saved_run_id == partial_saved.record.manifest.run_id
+    assert "tunnel dropped" in partial_failed.detail
+
+    reloaded_partial = load_run(partial_saved.record.root_dir)
+    assert reloaded_partial.manifest.title.startswith("[Partial]")
+    assert reloaded_partial.manifest.benchmark is not None
+    assert len(reloaded_partial.manifest.benchmark.rows) == 2
+    assert (reloaded_partial.root_dir / "benchmark/scores.csv").is_file()
+    assert (reloaded_partial.root_dir / "benchmark/scores.json").is_file()
+
+    # 3. Immediate failure on cell 1 persists nothing (partial_saved=False)
+    def _fail_cell_one(_req: SlotGenerationRequest) -> SlotGenerationResult:
+        raise WorkerPoolExhaustedError(
+            (WorkerFailure("w1", "Worker 1", "http://w1.local", "unreachable"),),
+            operation_label="Slot generation",
+        )
+
+    zero_dir = tmp_path / "bench_zero"
+    zero_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _fail_cell_one,
+            MockClipScorer(),
+            runs_dir=zero_dir,
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="remote",
+        )
+    )
+    assert [type(ev) for ev in zero_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkFailedEvent,
+    ]
+    zero_failed = zero_events[-1]
+    assert isinstance(zero_failed, BenchmarkFailedEvent)
+    assert zero_failed.partial_saved is False
+    assert zero_failed.saved_run_id is None
+    assert zero_failed.completed_cells == 0
+    assert not zero_dir.exists() or list(zero_dir.iterdir()) == []
+
+
 
 
 

@@ -6,7 +6,6 @@ import argparse
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -51,6 +50,7 @@ from daedalus.registry import (
 
 _DEFAULT_REGISTRY_PATH = "configs/registry.yaml"
 _DEFAULT_BENCHMARK_PATH = "configs/benchmark_styles.yaml"
+EXIT_CODE_PARTIAL_BENCHMARK = 3
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
@@ -506,17 +506,17 @@ def _setup_benchmark_backends(
 
 def _handle_benchmark(args: argparse.Namespace) -> int:
     from daedalus.evaluation import (
-        BenchmarkRunOutcome,
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkStartedEvent,
         EvaluationError,
-        aggregate_benchmark_scores,
-        find_missing_suite_centroids,
         format_benchmark_ranking_table,
-        load_suite_centroids,
         resolve_benchmark_slots,
         resolve_centroid_base_dir,
-        run_benchmark_stream,
-        save_benchmark_outcome,
         select_benchmark_slots,
+        stream_benchmark_and_save_run,
     )
     from daedalus.inference import InferenceError
     from daedalus.runs import RunPersistenceError
@@ -555,6 +555,8 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
     )
     centroid_base_dir = resolve_centroid_base_dir(Path(args.registry))
     gpu_cache = GpuBackendCache()
+    saved_event: BenchmarkRunSavedEvent | None = None
+    failed_event: BenchmarkFailedEvent | None = None
 
     try:
         slots = resolve_benchmark_slots(effective_cfg, registry)
@@ -565,49 +567,49 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             gpu_cache=gpu_cache,
         )
 
-        loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-        missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
-        if missing_centroids:
-            print(
-                "NOTE: Style CLIP centroid file(s) missing for adapter(s): "
-                f"{', '.join(missing_centroids)}",
-                file=sys.stderr,
-            )
-        cells = []
-        for event in run_benchmark_stream(
+        for event in stream_benchmark_and_save_run(
             effective_cfg,
             registry,
             adapter,
             scorer,
-            centroids=loaded_centroids,
-            merge_suite_centroids=False,
-        ):
-            cell = event.cell
-            cells.append(cell)
-            style_str = (
-                f"{cell.clip_style_score:.4f}" if cell.clip_style_score is not None else "n/a"
-            )
-            elapsed = cell.generation_seconds + cell.scoring_seconds
-            print(
-                f"  [{event.completed_cells}/{event.total_cells}] "
-                f"prompt={cell.prompt_id} | slot={cell.slot.label} | "
-                f"text={cell.clip_text_score:.4f} | style={style_str} | {elapsed:.2f}s",
-                flush=True,
-            )
-
-        aggregates = aggregate_benchmark_scores(cells)
-        scorer_model = cells[-1].scorer_model if cells else scorer.model_name
-        outcome = BenchmarkRunOutcome(
-            config=effective_cfg,
-            slots=slots,
-            cells=tuple(cells),
-            aggregates=aggregates,
+            runs_dir=args.runs_dir,
+            centroid_base_dir=centroid_base_dir,
             execution_mode=mode,
-            scorer_model=scorer_model,
-            created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            missing_centroid_adapters=missing_centroids,
-        )
-        record = save_benchmark_outcome(outcome, runs_dir=args.runs_dir)
+            origin="local",
+            gpu_cache=gpu_cache if mode == "gpu" else None,
+        ):
+            if isinstance(event, BenchmarkStartedEvent):
+                if event.missing_centroid_adapters:
+                    print(
+                        "NOTE: Style CLIP centroid file(s) missing for adapter(s): "
+                        f"{', '.join(event.missing_centroid_adapters)}",
+                        file=sys.stderr,
+                    )
+            elif isinstance(event, BenchmarkFailoverEvent):
+                fo = event.failover
+                print(
+                    f"  [failover] {fo.from_worker_label} -> {fo.to_worker_label}: {fo.reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif isinstance(event, BenchmarkCellCompletedEvent):
+                cell = event.cell
+                style_str = (
+                    f"{cell.clip_style_score:.4f}"
+                    if cell.clip_style_score is not None
+                    else "n/a"
+                )
+                elapsed = cell.generation_seconds + cell.scoring_seconds
+                print(
+                    f"  [{event.completed_cells}/{event.total_cells}] "
+                    f"prompt={cell.prompt_id} | slot={cell.slot.label} | "
+                    f"text={cell.clip_text_score:.4f} | style={style_str} | {elapsed:.2f}s",
+                    flush=True,
+                )
+            elif isinstance(event, BenchmarkRunSavedEvent):
+                saved_event = event
+            elif isinstance(event, BenchmarkFailedEvent):
+                failed_event = event
     except (
         EvaluationError,
         InferenceError,
@@ -622,6 +624,38 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
     finally:
         gpu_cache.unload_all()
 
+    if failed_event is not None:
+        if failed_event.saved_record is not None:
+            partial_record = failed_event.saved_record
+            if saved_event is not None:
+                print()
+                print(format_benchmark_ranking_table(saved_event.outcome))
+                print()
+            print(
+                f"PARTIAL benchmark: saved partial Run '{partial_record.manifest.run_id}' "
+                f"({failed_event.completed_cells}/{failed_event.total_cells} cells completed) "
+                f"to '{partial_record.root_dir}'",
+                file=sys.stderr,
+            )
+            print(f"  manifest : {partial_record.root_dir / 'manifest.json'}", file=sys.stderr)
+            print(
+                f"  scores   : {partial_record.root_dir / 'benchmark/scores.csv'}",
+                file=sys.stderr,
+            )
+            print(f"  error    : {failed_event.detail}", file=sys.stderr)
+            return EXIT_CODE_PARTIAL_BENCHMARK
+
+        print(failed_event.detail, file=sys.stderr)
+        if failed_event.partial_save_error:
+            print(f"  partial save failed: {failed_event.partial_save_error}", file=sys.stderr)
+        return 1
+
+    if saved_event is None:
+        print("Benchmark finished without saving a Run.", file=sys.stderr)
+        return 1
+
+    record = saved_event.record
+    outcome = saved_event.outcome
     print()
     print(format_benchmark_ranking_table(outcome))
     print()

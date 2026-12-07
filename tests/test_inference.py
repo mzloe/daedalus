@@ -1100,6 +1100,232 @@ def test_parse_comparison_request_and_slot_spec_single_source_validation() -> No
         parse_slot_spec("not-an-object")  # type: ignore[arg-type]
 
 
+def test_stream_comparison_and_save_run_complete_failover_and_partial_persistence(
+    tmp_path: Path,
+) -> None:
+    from daedalus.inference import (
+        ComparisonFailedEvent,
+        ComparisonFailoverEvent,
+        ComparisonRunSavedEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonStartedEvent,
+        stream_comparison_and_save_run,
+    )
+    from daedalus.workers import (
+        WorkerFailoverEvent,
+        WorkerFailure,
+        WorkerPoolExhaustedError,
+        WorkerPoolStore,
+    )
+
+    registry = _sample_registry()
+    req = ComparisonRequest(
+        prompt="a clockwork owl perched on a lantern spire",
+        seed=314,
+        steps=20,
+        guidance_scale=7.5,
+        resolution=768,
+        capture_strip=True,
+        blind_mode=True,
+        blind_seed=21,
+        slots=(
+            SlotSpec(base_model_id="sdxl-base-1.0"),
+            SlotSpec(
+                base_model_id="sdxl-base-1.0",
+                adapters=(AdapterWeight("pokemon-sdxl-lora", 0.8),),
+            ),
+            SlotSpec(
+                base_model_id="sdxl-base-1.0",
+                adapters=(AdapterWeight("lol-splash-sdxl-lora", 0.8),),
+            ),
+        ),
+    )
+    plan = plan_comparison(req, registry)
+
+    # 1. Complete run: drains failovers from WorkerPoolStore (ignoring stale pre-run failovers)
+    pool_store = WorkerPoolStore()
+    pool_store.record_failover(
+        WorkerFailoverEvent(
+            from_worker_id="w-old",
+            from_worker_label="Stale Worker",
+            to_worker_id="w1",
+            to_worker_label="Worker 1",
+            reason="stale pre-run event",
+            slot_index=0,
+        )
+    )
+
+    def _complete_with_failover(slot_req: SlotGenerationRequest) -> SlotGenerationResult:
+        idx = slot_req.slot.slot_index
+        if idx == 1:
+            pool_store.record_failover(
+                WorkerFailoverEvent(
+                    from_worker_id="w1",
+                    from_worker_label="Worker 1",
+                    to_worker_id="w2",
+                    to_worker_label="Worker 2",
+                    reason="HTTP 502",
+                    slot_index=1,
+                )
+            )
+        color = (30 + idx * 60, 80, 150)
+        return SlotGenerationResult(
+            slot=slot_req.slot,
+            image=Image.new("RGB", (64, 64), color),
+            strip_image=Image.new("RGB", (256, 64), color),
+            elapsed_seconds=0.25,
+            worker_label="Worker 1" if idx == 0 else "Worker 2",
+        )
+
+    complete_runs_dir = tmp_path / "complete_runs"
+    events = list(
+        stream_comparison_and_save_run(
+            plan,
+            _complete_with_failover,
+            runs_dir=complete_runs_dir,
+            execution_mode="remote",
+            worker_pool=pool_store,
+        )
+    )
+    assert [type(ev) for ev in events] == [
+        ComparisonStartedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonFailoverEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonRunSavedEvent,
+    ]
+    fo_ev = next(ev for ev in events if isinstance(ev, ComparisonFailoverEvent))
+    assert fo_ev.failover.from_worker_id == "w1"
+    assert fo_ev.failover.to_worker_id == "w2"
+    assert fo_ev.failover.slot_index == 1
+
+    saved_ev = events[-1]
+    assert isinstance(saved_ev, ComparisonRunSavedEvent)
+    assert saved_ev.partial is False
+    assert saved_ev.completed_slots == 3
+    assert saved_ev.total_slots == 3
+    reloaded = load_run(saved_ev.record.root_dir)
+    assert len(reloaded.manifest.slots) == 3
+    assert reloaded.manifest.blind_state is not None
+    assert reloaded.manifest.blind_state.enabled is True
+    assert reloaded.manifest.blind_state.revealed is False
+
+    # 2. Mid-run WorkerPoolExhaustedError saves [Partial] Run with Blind Mode preserved
+    def _fail_on_slot_2(slot_req: SlotGenerationRequest) -> SlotGenerationResult:
+        idx = slot_req.slot.slot_index
+        if idx == 2:
+            pool_store.record_failover(
+                WorkerFailoverEvent(
+                    from_worker_id="w2",
+                    from_worker_label="Worker 2",
+                    to_worker_id="w3",
+                    to_worker_label="Worker 3",
+                    reason="disconnect",
+                    slot_index=2,
+                )
+            )
+            raise WorkerPoolExhaustedError(
+                (
+                    WorkerFailure("w2", "Worker 2", "http://w2.local", "disconnect"),
+                    WorkerFailure("w3", "Worker 3", "http://w3.local", "HTTP 503", 503),
+                ),
+                operation_label="Slot generation",
+            )
+        color = (40 + idx * 70, 90, 140)
+        return SlotGenerationResult(
+            slot=slot_req.slot,
+            image=Image.new("RGB", (64, 64), color),
+            strip_image=Image.new("RGB", (256, 64), color),
+            elapsed_seconds=0.2,
+            worker_label="Worker 2",
+        )
+
+    partial_runs_dir = tmp_path / "partial_runs"
+    partial_events = list(
+        stream_comparison_and_save_run(
+            plan,
+            _fail_on_slot_2,
+            runs_dir=partial_runs_dir,
+            execution_mode="remote",
+            worker_pool=pool_store,
+        )
+    )
+    assert [type(ev) for ev in partial_events] == [
+        ComparisonStartedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonSlotCompletedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonFailoverEvent,
+        ComparisonRunSavedEvent,
+        ComparisonFailedEvent,
+    ]
+    partial_saved_ev = partial_events[-2]
+    failed_ev = partial_events[-1]
+    assert isinstance(partial_saved_ev, ComparisonRunSavedEvent)
+    assert isinstance(failed_ev, ComparisonFailedEvent)
+    assert partial_saved_ev.partial is True
+    assert partial_saved_ev.completed_slots == 2
+    assert partial_saved_ev.total_slots == 3
+    assert failed_ev.partial_saved is True
+    assert failed_ev.saved_run_id == partial_saved_ev.record.manifest.run_id
+    assert failed_ev.failed_slot_index == 2
+    assert failed_ev.completed_slots == 2
+    assert "Worker 2" in failed_ev.detail
+
+    reloaded_partial = load_run(partial_saved_ev.record.root_dir)
+    assert reloaded_partial.manifest.title.startswith("[Partial]")
+    assert (
+        "Partial Comparison (2/3 Slots completed; Slot 3 failed)"
+        in reloaded_partial.manifest.notes
+    )
+    assert len(reloaded_partial.manifest.slots) == 2
+    assert reloaded_partial.manifest.blind_state is not None
+    assert reloaded_partial.manifest.blind_state.enabled is True
+    assert reloaded_partial.manifest.blind_state.revealed is False
+    assert sorted(reloaded_partial.manifest.blind_state.display_order) == [0, 1]
+    assert len(reloaded_partial.manifest.blind_state.anonymous_labels) == 2
+    for slot_out in reloaded_partial.manifest.slots:
+        assert (reloaded_partial.root_dir / slot_out.image_relpath).is_file()
+        assert slot_out.strip_relpath is not None
+        assert (reloaded_partial.root_dir / slot_out.strip_relpath).is_file()
+
+    # 3. Failure on Slot 0 saves no partial Run and emits ComparisonFailedEvent(partial_saved=False)
+    def _fail_immediately(_slot_req: SlotGenerationRequest) -> SlotGenerationResult:
+        raise WorkerPoolExhaustedError(
+            (WorkerFailure("w1", "Worker 1", "http://w1.local", "timeout"),),
+            operation_label="Slot generation",
+        )
+
+    zero_runs_dir = tmp_path / "zero_runs"
+    zero_events = list(
+        stream_comparison_and_save_run(
+            plan,
+            _fail_immediately,
+            runs_dir=zero_runs_dir,
+            execution_mode="remote",
+        )
+    )
+    assert [type(ev) for ev in zero_events] == [
+        ComparisonStartedEvent,
+        ComparisonSlotStartedEvent,
+        ComparisonFailedEvent,
+    ]
+    zero_failed = zero_events[-1]
+    assert isinstance(zero_failed, ComparisonFailedEvent)
+    assert zero_failed.partial_saved is False
+    assert zero_failed.saved_run_id is None
+    assert zero_failed.completed_slots == 0
+    assert zero_failed.failed_slot_index == 0
+    assert not zero_runs_dir.exists() or list(zero_runs_dir.iterdir()) == []
+
+
 
 
 

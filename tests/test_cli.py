@@ -296,3 +296,116 @@ def test_cli_validate_passes_on_all_repo_sample_configs(
     assert exit_code == 0
     assert captured.err == ""
     assert captured.out.count("OK ") == 6
+
+
+def test_cli_benchmark_exits_3_and_saves_partial_run_on_mid_suite_worker_failure(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    cli_main_mod = importlib.import_module("daedalus.cli.main")
+    from daedalus.evaluation import RemoteWorkerClipScorer
+    from daedalus.inference import RemoteWorkerAdapter, create_worker_app
+    from daedalus.registry import load_registry
+    from daedalus.runs import load_run
+    from daedalus.workers import WorkerEndpoint, WorkerPoolStore
+
+    registry = load_registry("configs/registry.yaml")
+    worker_app = create_worker_app(
+        registry=registry,
+        token="tok-cli-partial",
+        mock=True,
+        worker_label="Worker CLI-1",
+    )
+    worker_tc = TestClient(worker_app)
+
+    def _run_with_fail_after(fail_on_gen_call: int, runs_dir: Path) -> tuple[int, str, str]:
+        gen_calls = 0
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal gen_calls
+            if request.url.path == "/v1/generate":
+                gen_calls += 1
+                if gen_calls >= fail_on_gen_call:
+                    raise httpx.ConnectError(
+                        f"Worker tunnel dropped on generation #{gen_calls}",
+                        request=request,
+                    )
+            resp = worker_tc.request(
+                request.method,
+                request.url.path,
+                headers=dict(request.headers),
+                content=request.content,
+            )
+            return httpx.Response(
+                status_code=resp.status_code,
+                headers=dict(resp.headers),
+                content=resp.content,
+                request=request,
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+            pool_store = WorkerPoolStore(
+                (WorkerEndpoint("w1", "http://w1.cli.local", "tok-cli-partial", "Worker CLI-1"),),
+                client=http_client,
+            )
+            adapter = RemoteWorkerAdapter(pool_store, timeout_seconds=15.0)
+            scorer = RemoteWorkerClipScorer(pool_store, timeout_seconds=15.0)
+            monkeypatch.setattr(
+                cli_main_mod,
+                "_setup_benchmark_backends",
+                lambda _args, _reg, _slots, gpu_cache=None: (adapter, scorer, "remote"),
+            )
+            rc = main(
+                [
+                    "benchmark",
+                    "--config",
+                    "configs/benchmark_styles.yaml",
+                    "--registry",
+                    "configs/registry.yaml",
+                    "--mode",
+                    "remote",
+                    "--max-prompts",
+                    "1",
+                    "--runs-dir",
+                    str(runs_dir),
+                ]
+            )
+        captured = capsys.readouterr()
+        return rc, captured.out, captured.err
+
+    # 1. Fail on generation #3 (after 2/4 cells completed): saves [Partial] Run and exits with 3
+    partial_runs_dir = tmp_path / "cli_partial_runs"
+    rc_partial, _stdout_partial, stderr_partial = _run_with_fail_after(3, partial_runs_dir)
+
+    assert rc_partial == cli_main_mod.EXIT_CODE_PARTIAL_BENCHMARK == 3
+    saved_dirs = [p for p in partial_runs_dir.iterdir() if p.is_dir()]
+    assert len(saved_dirs) == 1
+    run_dir = saved_dirs[0]
+
+    reloaded = load_run(run_dir)
+    assert reloaded.manifest.kind == "benchmark"
+    assert reloaded.manifest.title.startswith("[Partial]")
+    assert reloaded.manifest.benchmark is not None
+    assert len(reloaded.manifest.benchmark.rows) == 2
+    assert (run_dir / "manifest.json").is_file()
+    assert (run_dir / "benchmark/scores.csv").is_file()
+    assert (run_dir / "benchmark/scores.json").is_file()
+
+    # stderr must report BOTH the saved partial Run path and the underlying Worker failure
+    assert str(run_dir) in stderr_partial
+    assert "manifest.json" in stderr_partial
+    assert "Worker tunnel dropped on generation #3" in stderr_partial
+
+    # 2. Fail on generation #1 (0 cells completed): saves nothing and exits with 1
+    zero_runs_dir = tmp_path / "cli_zero_runs"
+    rc_zero, _stdout_zero, stderr_zero = _run_with_fail_after(1, zero_runs_dir)
+
+    assert rc_zero == 1
+    assert "Worker tunnel dropped on generation #1" in stderr_zero
+    assert not zero_runs_dir.exists() or list(zero_runs_dir.iterdir()) == []
