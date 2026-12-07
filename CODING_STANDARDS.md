@@ -8,6 +8,9 @@ Consult this file **during code review only**. Mechanical style, imports, lint r
 - Keep dependencies strictly one-way from thin state holders into stateless logic functions; pass open handles (`httpx.Client`, `Path`, loaded pipelines) explicitly as arguments rather than hiding them on wrapper objects.
 - Reject shallow `Manager`, `Service`, `Coordinator`, or `Factory` wrapper classes and speculative internal interfaces that exist only for mocking.
 - Reject type-erasing escape hatches (`Sequence[object]` / `dict[str, Any]` paired with `cast(...)`) when a narrowed domain union or frozen record models the data cleanly.
+- Keep read-only probes (`GET`, dry-run `/plan`) side-effect-free with zero cache mutation or VRAM eviction; evict lazily right before execution.
+- After long-running I/O (HTTP **Worker** calls), commit targeted deltas under lock onto live state rather than writing back a pre-request snapshot.
+- Serialize every unloadable GPU adapter/scorer with a lock across load, execute, and unload, and isolate per-request event sinks on concurrent streams.
 
 ## 2. Partial-Failure & Error-Preservation Semantics ([ADR-0003](docs/adr/0003-per-slot-http-worker-pool-over-quick-tunnels.md))
 

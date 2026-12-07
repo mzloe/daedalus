@@ -2,7 +2,7 @@
 
 ## Repo Context
 
-- **Domain vocabulary & architecture:** Read [GLOSSARY.md](GLOSSARY.md) and relevant [docs/adr/](docs/adr/) entries before naming, designing, or modifying code ([docs/agents/domain.md](docs/agents/domain.md)).
+- **Domain vocabulary & architecture:** Read [GLOSSARY.md](GLOSSARY.md) and relevant [docs/adr/](docs/adr/) entries before naming, designing, or modifying code.
 - **Issue tracker:** Use `gh` against `mzloe/daedalus` per [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md) and canonical labels in [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
 - **Studio UI design references:** Consult [docs/design/studio-ui-reference.md](docs/design/studio-ui-reference.md) and [docs/adr/0004-studio-ui-layout-and-blind-mode.md](docs/adr/0004-studio-ui-layout-and-blind-mode.md) when designing or editing Studio UI/UX.
 - **Code review standards:** Consult [CODING_STANDARDS.md](CODING_STANDARDS.md) during code review for judgement calls beyond automated checks.

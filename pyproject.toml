@@ -80,6 +80,10 @@ addopts = "-q -m 'not live'"
 markers = [
     "live: opt-in live network checks against Hugging Face Hub and Riot Data Dragon",
 ]
+filterwarnings = [
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:fastapi\\.telemetry\\._api",
+    "ignore:Using `httpx` with `starlette\\.testclient` is deprecated:UserWarning:(fastapi|starlette)\\.testclient",
+]
 
 [tool.ruff]
 target-version = "py312"

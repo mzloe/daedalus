@@ -44,3 +44,9 @@ uv run daedalus benchmark --config configs/benchmark_styles.yaml --mock
 # Start an authenticated GPU Worker (typically inside Colab)
 uv run daedalus worker --registry configs/registry.yaml --preload-sdxl
 ```
+
+### `daedalus benchmark` exit codes
+
+- **`0`**: Complete **Benchmark** **Run** saved to disk.
+- **`3`**: Partial save after a mid-suite **Worker** failure — a `[Partial]` **Benchmark** **Run** is saved to disk, with its `manifest.json` / `benchmark/scores.csv` paths and error detail printed to `stderr`.
+- **`1`**: Validation error or total failure with no saved **Run**.

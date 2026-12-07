@@ -6,8 +6,8 @@ Runs Gallery lets a user browse persisted local and committed showcase Runs comp
 
 - `gallery-visual-grid` lists local and showcase Runs newest-first in `#gallery-grid` with diptych/single thumbnails, origin/kind badges, prompt excerpts, and live count status (`#gallery-count-status`).
 - `gallery-filters` filters Runs via `#gallery-origin-filter` (`All | Local | Showcase`), `#gallery-kind-filter` (`All | Comparison | Benchmark | DDPM`), and `#gallery-search`.
-- `gallery-run-inspector` displays full Run parameters, side-by-side Slot output cards (`#run-slot-grid`), click-to-zoom `#lightbox-modal`, wide non-clipped denoising progression strips (`#run-strips`), CLIP Benchmark bars & tables (`#run-benchmark-section`), and collapsed Manifest JSON (`#run-manifest-details`).
-- `gallery-reload-into-compare` copies the inspected Run's prompt, negative prompt, seed, steps, CFG scale, resolution, strip toggle, and Slots into Compare and switches directly to the docked Compare Arena (`#gallery-reload-btn`).
+- `gallery-run-inspector` displays full Run parameters, side-by-side Slot output cards (`#run-slot-grid`, or full `prompts × slots` matrix `#run-slot-grid.is-benchmark-matrix` for Benchmark Runs), click-to-zoom `#lightbox-modal`, wide non-clipped denoising progression strips (`#run-strips`), CLIP Benchmark summary bars & tables (`#run-benchmark-section`, `#run-benchmark-bars`, clickable detail-table thumbnails), and collapsed Manifest JSON (`#run-manifest-details`).
+- `gallery-reload-into-compare` copies the inspected Comparison or Benchmark Run's prompt, negative prompt, seed, steps, CFG scale, resolution, strip toggle, and Slots into Compare and switches directly to the docked Compare Arena (`#gallery-reload-btn`; hidden on `ddpm` Runs).
 - `gallery-disk-refresh` discovers newly persisted Runs on disk when clicking `#gallery-refresh-btn`, updating both `#gallery-grid` and `#sidebar-recent-runs`.
 
 ## How to get to it (user POV)

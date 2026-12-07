@@ -4,8 +4,9 @@
 
 - Declarative Benchmark YAML suite selector (`configs/benchmark_styles.yaml`) showing fixed prompts, interactive clickable candidate Slot toggles (`#benchmark-slot-toggle-<idx>`, `#benchmark-select-all-slots`, `#benchmark-change-slots-btn`), locked seed, and generation presets.
 - Authenticated remote Worker CLIP scoring endpoint (`POST /v1/score`, HTTP `401` on missing/invalid bearer token, no SSE per ADR-0003) and local `--mock` / lazy OpenCLIP scorers.
-- CLI execution (`daedalus benchmark --config ... --mock [--slot <label-or-index>]`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
-- Live streaming NDJSON Benchmark execution in Studio UI (`POST /api/benchmark/run`) with progress strip (`#benchmark-progress`).
+- CLI execution (`daedalus benchmark --config ... --registry ... --mode {gpu,remote,mock} [--mock] [--slot <label-or-index>] [--max-prompts <N>] [--worker-url <URL> --worker-token <TOKEN>] [--runs-dir <PATH>]`) printing live per-cell progress and a formatted Slot ranking table with sample count `n` and `mean ± std` spread.
+- Partial-save exit contract (`EXIT_CODE_PARTIAL_BENCHMARK = 3`): if a Benchmark fails mid-suite (e.g., Worker pool exhausts) after completing `>= 1` cell, `stream_benchmark_and_save_run()` persists a `[Partial]` Benchmark **Run** on disk (`manifest.json`, `benchmark/scores.csv`, `benchmark/scores.json`, completed PNGs), prints the partial ranking table plus `PARTIAL benchmark:` diagnostics to `stderr`, and exits with code **`3`** (exit `0` on full completion; exit `1` on config/startup error or zero completed cells).
+- Live streaming NDJSON Benchmark execution in Studio UI (`POST /api/benchmark/run`) with progress strip (`#benchmark-progress`), automatic Worker failover via `daedalus.workers`, and partial-save preservation (`benchmark_saved` with `partial: true` followed by `error` with `partial_saved: true`, surfaced in `#benchmark-notice-banner`).
 - 100% offline interactive Plotly grouped bar chart (`#benchmark-plotly-chart`, bundled `/api/vendor/plotly.min.js`, `±1 std` whiskers) comparing Prompt Accuracy (CLIP Text) vs. Style Match (CLIP Style) per Slot, with a `Bars | Trade-off` view toggle (`#benchmark-chart-mode`).
 - Ranked Slot Summary table (`#benchmark-ranking-table`), Per-Prompt Breakdown table (`#benchmark-per-prompt-table`) with Lightbox thumbnails, `scores.csv` / `scores.json` export links, and automatic persistence into Runs Gallery.
 - Full Saved Benchmark Run Inspector in Runs Gallery (`#run-slot-grid.is-benchmark-matrix`, `#run-benchmark-bars`, `#run-benchmark-detail-table`) displaying all `prompts × slots` generated images grouped by prompt alongside the summary bar cards and clickable per-prompt Lightbox thumbnails.
@@ -27,19 +28,29 @@ uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py drive-be
 uv run python .agents/skills/verify-daedalus/scripts/verify_daedalus.py cleanup --state-dir "$VERIFY_DIR"
 ```
 
-CLI proof:
+CLI proof (full mock suite, subset flags, and remote Worker flags):
 
 ```bash
+# Full deterministic suite (exit 0)
 uv run daedalus benchmark --config configs/benchmark_styles.yaml --registry configs/registry.yaml --mock --runs-dir "$VERIFY_DIR/cli-runs"
+
+# Subset smoke run (--slot + --max-prompts, exit 0)
+uv run daedalus benchmark --config configs/benchmark_styles.yaml --registry configs/registry.yaml --mock --slot 0 --slot "Pokemon (0.8)" --max-prompts 2 --runs-dir "$VERIFY_DIR/cli-runs"
+
+# Remote Worker mode (repeatable --worker-url / --worker-token for failover; exits 3 if a [Partial] Run is saved after mid-suite failure, 1 if 0 cells complete)
+uv run daedalus benchmark --config configs/benchmark_styles.yaml --registry configs/registry.yaml --mode remote --worker-url "http://127.0.0.1:<port>" --worker-token "<token>" --max-prompts 2 --runs-dir "$VERIFY_DIR/cli-runs"
 ```
 
 Expected observable state:
 - Zero browser `console.error` or `pageerror` events.
-- `#benchmark-plotly-chart .js-plotly-plot svg.main-svg` renders cleanly offline with visible dimensions and unclipped axes/legend/error bars.
+- `#benchmark-plotly-chart.js-plotly-plot svg.main-svg` renders cleanly offline with visible dimensions and unclipped axes/legend/error bars.
 - `#benchmark-ranking-table` and `#benchmark-per-prompt-table` display all Slots and prompt cells with tabular numbers (`mean ± std`, `n`).
+- Saved Benchmark Run Inspector (`#run-slot-grid.is-benchmark-matrix`) renders all prompt groups (`>= 5` groups, `>= 20` output cards for the full 5×4 suite) and clickable thumbnails in `#run-benchmark-detail-table`.
 - Saved Run on disk contains `manifest.json`, `benchmark/scores.csv`, `benchmark/scores.json`, and generated PNGs under `benchmark/images/`.
+- CLI returns exit code `0` on full completion, exit code `3` when a `[Partial]` Benchmark Run is preserved after mid-suite failure, and exit code `1` on invalid flags/configs or zero completed cells.
 
 ## Gotchas
 
 - Launching Studio in `--mode local` with no connected remote Workers intentionally displays an inline guidance banner (`#benchmark-notice-banner`) instead of failing; attach a healthy Worker via `#worker-modal` or launch with `--mode mock`.
-- Real GPU OpenCLIP scoring requires installing `.[gpu]` (`open-clip-torch`) on Colab/CUDA; `--mock` exercises the exact same streaming, aggregation, Plotly, and persistence seams on CPU laptops.
+- Real GPU OpenCLIP scoring requires installing `[gpu]` extras (`uv sync --no-group cpu --extra gpu` / `open-clip-torch`) on Colab/CUDA; `--mock` exercises the exact same streaming, aggregation, Plotly, and persistence seams on CPU laptops.
+- Active Style Adapter `trigger_word`s are automatically injected during image generation (`apply_slot_trigger_words`), while CLIP text alignment always scores against the raw neutral suite prompt.

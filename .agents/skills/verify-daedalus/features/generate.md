@@ -1,11 +1,11 @@
 # Generate (Dedicated Single-Image Workspace)
 
-Generate is Daedalus Studio's default single-image workspace (`#nav-generate`, `#view-generate`), separate from side-by-side `Compare`. It provides a unified borderless model picker (`#generate-model-btn` / `#generate-model-popover`) for both prompt-conditioned **SDXL 1.0 + Style Adapters** (including optional 2-adapter blends) and unconditional **From-Scratch DDPM Checkpoints**, paired with an explicit `Local CPU | Remote GPU` compute toggle (`#generate-compute-toggle`).
+Generate is Daedalus Studio's default single-image workspace (`#nav-generate`, `#view-generate`), separate from side-by-side `Compare`. It provides a unified borderless model picker (`#generate-model-btn` / `#generate-model-popover`) for both prompt-conditioned **SDXL 1.0 + Style Adapters** (including optional 2-adapter blends) and unconditional **From-Scratch DDPM Checkpoints**, paired with an explicit `Local CPU | Remote Worker` compute toggle (`#generate-compute-toggle`).
 
 ## Sub-features
 
 - `generate-model-picker` opens `#generate-model-popover` with two distinct sections: **Text-to-Image · SDXL 1.0** (Base Model, Style Adapter presets, strength slider, and collapsed `+ Blend 2nd Style Adapter` disclosure) and **From-Scratch DDPM** (only real locally available or Hugging Face–hosted Scratch Checkpoints — zero broken placeholder cards).
-- `generate-compute-toggle` exposes `#generate-compute-toggle` (`Local CPU` | `Remote GPU` with live status dot `#generate-remote-dot`) in `#header-generate-bar`; clicking `Remote GPU` while disconnected opens `#worker-modal`.
+- `generate-compute-toggle` exposes `#generate-compute-toggle` (`Local CPU` | `Remote Worker` with live status dot `#generate-remote-dot`) in `#header-generate-bar`; clicking `Remote Worker` while disconnected opens `#worker-modal`.
 - `generate-sdxl-single` runs a 1-Slot `POST /api/compare/run` request with prompt, collapsed `#generate-settings-popover` parameters, optional denoising strip, and centered single-image output (`#generate-result-img`) clickable for Lightbox zoom, automatically persisting a 1-Slot Run to disk.
 - `generate-ddpm-single` adapts the composer cleanly to `#generate-ddpm-composer` (hiding the unused text prompt box and clearly labeling unconditional sampling from Gaussian noise) and executes a 1-Checkpoint `POST /api/ddpm/compare` request on Local CPU or Remote GPU Worker, persisting a 1-Slot DDPM Run to disk.
 
@@ -33,3 +33,4 @@ Preconditions:
 ## Gotchas
 
 - Single-image SDXL uses 1-Slot `POST /api/compare/run` (`blind_mode=false`), while Blind Mode continues to require >= 2 Slots on the dedicated `Compare` page.
+- In `--mode local` with 0 Workers configured, submitting an SDXL prompt guards inline (`evaluateSdxlGenerateGuard`) and shows `#generate-notice-banner` (zero HTTP `503` console noise), while switching to a local **Scratch Checkpoint** samples cleanly on Local CPU.
