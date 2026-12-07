@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -13,18 +12,19 @@ from daedalus.ddpm import (
     DdpmError,
     DdpmExecutionTarget,
     DdpmSampleOptions,
+    DdpmSampler,
     DiscoveredCheckpoint,
-    compare_checkpoints_and_save_run,
-    compare_remote_checkpoints_and_save_run,
+    LocalDdpmSampler,
+    RemoteDdpmSampler,
     discover_checkpoints,
+    resolve_checkpoint_base_dir,
     resolve_ddpm_execution_target,
+    sample_checkpoints_and_save_run,
 )
-from daedalus.evaluation import resolve_centroid_base_dir
-from daedalus.inference import healthy_worker_count
 from daedalus.registry import Registry
 from daedalus.ui.presenter import serialize_run_detail
 from daedalus.ui.records import StudioConfig
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import WorkerPoolStore, healthy_worker_count
 
 
 class DdpmCompareRequest(PydanticModel):
@@ -71,7 +71,7 @@ def create_ddpm_router(
 ) -> APIRouter:
     """Build the `/api/ddpm` router for Stage 1 Scratch Checkpoint discovery and sampling."""
     router = APIRouter(tags=["ddpm"])
-    base_dir = resolve_centroid_base_dir(config.registry_path)
+    base_dir = resolve_checkpoint_base_dir(config.registry_path)
 
     def _current_checkpoints() -> tuple[DiscoveredCheckpoint, ...]:
         return discover_checkpoints(
@@ -146,34 +146,23 @@ def create_ddpm_router(
             capture_strip=req.capture_strip,
         )
 
+        sampler: DdpmSampler
         if decision.use_remote and worker_pool is not None:
-            try:
-                record, _, updated_state = compare_remote_checkpoints_and_save_run(
-                    [e.id for e in entries],
-                    pool_state=worker_pool.state,
-                    runs_dir=config.runs_dir,
-                    options=options,
-                    client_factory=worker_pool.client_factory,
-                )
-                worker_pool.set_state(updated_state)
-            except DdpmError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-            return serialize_run_detail(record)
+            sampler = RemoteDdpmSampler(worker_pool)
+            error_status = 502
+        else:
+            sampler = LocalDdpmSampler.from_discovered(entries, device="cpu")
+            error_status = 400
 
-        specs: list[tuple[str, str, Path]] = [
-            (entry.id, entry.name, entry.resolved_path)
-            for entry in entries
-            if entry.resolved_path is not None
-        ]
         try:
-            record, _ = compare_checkpoints_and_save_run(
-                specs,
+            record, _ = sample_checkpoints_and_save_run(
+                [e.id for e in entries],
+                sampler,
                 runs_dir=config.runs_dir,
                 options=options,
-                device="cpu",
             )
         except DdpmError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=error_status, detail=str(exc)) from exc
 
         return serialize_run_detail(record)
 

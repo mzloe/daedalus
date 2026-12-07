@@ -20,13 +20,13 @@ from daedalus.inference import (
     SlotGenerationRequest,
     WorkerConfig,
     create_worker_app,
-    decode_image_base64_png,
     plan_adapter_swap,
     resolve_lora_load_args,
     select_strip_step_indices,
 )
 from daedalus.inference.records import ResolvedAdapter, ResolvedSlot
 from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
+from daedalus.workers import decode_image_base64_png
 
 
 def _sample_registry(tmp_path: Path | None = None) -> Registry:
@@ -212,9 +212,21 @@ def test_worker_rejects_invalid_generate_payloads_with_400() -> None:
         {**_valid_generate_payload(), "prompt": "   "},
         {**_valid_generate_payload(), "base_model_id": "nonexistent-base"},
         {**_valid_generate_payload(), "resolution": 512},
+        {**_valid_generate_payload(), "steps": 0},
+        {**_valid_generate_payload(), "guidance_scale": 99.0},
+        {**_valid_generate_payload(), "seed": -1},
+        {**_valid_generate_payload(), "slot_index": -1},
+        {**_valid_generate_payload(), "capture_strip": "yes"},
         {
             **_valid_generate_payload(),
             "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
+        },
+        {
+            **_valid_generate_payload(),
+            "adapters": [
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.5},
+                {"adapter_id": "pokemon-sdxl-lora", "strength": 0.8},
+            ],
         },
         {
             **_valid_generate_payload(),
@@ -621,7 +633,7 @@ def test_sdxl_adapter_preload_and_worker_cli_preload_flag(
 def test_extract_http_error_detail_clamps_huge_worker_tracebacks() -> None:
     import httpx
 
-    from daedalus.inference.remote import MAX_HTTP_ERROR_DETAIL_CHARS, extract_http_error_detail
+    from daedalus.workers import MAX_HTTP_ERROR_DETAIL_CHARS, extract_http_error_detail
 
     huge_modules = ", ".join(f"'base_model.model.up_blocks.{i}.attn1.to_q'" for i in range(600))
     huge_detail = (

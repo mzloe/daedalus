@@ -361,3 +361,21 @@ def test_studio_mounts_extension_routers_and_pure_helpers(tmp_path: Path) -> Non
         normalize_origin_filter("unknown")
     with pytest.raises(ValueError, match="Invalid kind filter"):
         normalize_kind_filter("unknown")
+
+
+def test_build_default_slots_reuses_planner_format_slot_label(tmp_path: Path) -> None:
+    from daedalus.inference import ResolvedAdapter, format_slot_label
+    from daedalus.registry import load_registry
+    from daedalus.ui.presenter import build_default_slots
+
+    registry = load_registry(_write_test_registry(tmp_path))
+    defaults = build_default_slots(registry)
+    base = registry.base_models[0]
+
+    assert defaults[0].label == format_slot_label(base, ())
+    for slot, adapter in zip(defaults[1:], registry.style_adapters[:2], strict=True):
+        expected = format_slot_label(
+            base,
+            (ResolvedAdapter(adapter=adapter, strength=adapter.default_strength),),
+        )
+        assert slot.label == expected

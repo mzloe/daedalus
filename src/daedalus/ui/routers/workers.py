@@ -1,125 +1,25 @@
-"""Thin FastAPI router and thread-safe store for the interactive Studio Worker Pool."""
+"""Thin FastAPI router and serializers for the interactive Studio Worker Pool."""
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Annotated, Any
 
-import httpx
 from fastapi import APIRouter, Body, HTTPException
 
-from daedalus.inference import (
-    WorkerEndpoint,
+from daedalus.ui.presenter import resolve_worker_status
+from daedalus.ui.records import ExecutionMode, StudioConfig, WorkerPoolStatus
+from daedalus.workers import (
     WorkerHealth,
     WorkerPoolEntry,
     WorkerPoolState,
+    WorkerPoolStore,
     WorkerValidationError,
-    activate_worker_in_pool,
     active_worker_entry,
-    add_worker_to_pool,
-    find_worker_entry,
     healthy_worker_count,
     mask_worker_token,
-    probe_worker_health,
-    remove_worker_from_pool,
-    update_worker_health,
     validate_worker_endpoint,
 )
-from daedalus.ui.presenter import resolve_worker_status
-from daedalus.ui.records import ExecutionMode, StudioConfig, WorkerPoolStatus
-
-ProbeFn = Callable[[WorkerEndpoint], WorkerHealth]
-ClientFactory = Callable[[float], httpx.Client]
-
-
-class WorkerPoolStore:
-    """Thin thread-safe container holding immutable WorkerPoolState for the Studio process."""
-
-    def __init__(
-        self,
-        initial_state: WorkerPoolState | None = None,
-        *,
-        probe_fn: ProbeFn | None = None,
-        client_factory: ClientFactory | None = None,
-    ) -> None:
-        self._state: WorkerPoolState = initial_state or WorkerPoolState()
-        self._lock = threading.Lock()
-        self._probe_fn = probe_fn
-        self._client_factory = client_factory
-
-    @property
-    def state(self) -> WorkerPoolState:
-        with self._lock:
-            return self._state
-
-    @property
-    def client_factory(self) -> ClientFactory | None:
-        return self._client_factory
-
-    def set_state(self, new_state: WorkerPoolState) -> None:
-        with self._lock:
-            self._state = new_state
-
-    def probe(self, endpoint: WorkerEndpoint) -> WorkerHealth:
-        if self._probe_fn is not None:
-            return self._probe_fn(endpoint)
-        if self._client_factory is not None:
-            with self._client_factory(8.0) as custom_client:
-                return probe_worker_health(endpoint, client=custom_client)
-        return probe_worker_health(endpoint)
-
-    def add_and_probe(
-        self,
-        endpoint: WorkerEndpoint,
-        *,
-        activate: bool = False,
-    ) -> tuple[WorkerPoolState, WorkerPoolEntry]:
-        health = self.probe(endpoint)
-        with self._lock:
-            updated = add_worker_to_pool(
-                self._state,
-                endpoint,
-                health=health,
-                activate_if_healthy=True,
-            )
-            matched = next(
-                (e for e in updated.entries if e.endpoint.url == endpoint.url),
-                updated.entries[-1],
-            )
-            if activate and health.healthy:
-                updated = activate_worker_in_pool(updated, matched.endpoint.worker_id)
-            self._state = updated
-            return updated, matched
-
-    def test_worker(self, worker_id: str) -> tuple[WorkerPoolState, WorkerPoolEntry]:
-        with self._lock:
-            entry = find_worker_entry(self._state, worker_id)
-        if entry is None:
-            raise WorkerValidationError(f"Worker '{worker_id}' not found.")
-        health = self.probe(entry.endpoint)
-        with self._lock:
-            if find_worker_entry(self._state, worker_id) is None:
-                raise WorkerValidationError(f"Worker '{worker_id}' not found.")
-            updated = update_worker_health(self._state, worker_id, health)
-            self._state = updated
-            refreshed = find_worker_entry(updated, worker_id)
-            assert refreshed is not None
-            return updated, refreshed
-
-    def activate_worker(self, worker_id: str) -> tuple[WorkerPoolState, WorkerPoolEntry]:
-        with self._lock:
-            updated = activate_worker_in_pool(self._state, worker_id)
-            self._state = updated
-            entry = find_worker_entry(updated, worker_id)
-            assert entry is not None
-            return updated, entry
-
-    def remove_worker(self, worker_id: str) -> WorkerPoolState:
-        with self._lock:
-            updated = remove_worker_from_pool(self._state, worker_id)
-            self._state = updated
-            return updated
 
 
 def resolve_live_worker_status(

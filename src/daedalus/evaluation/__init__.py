@@ -1,6 +1,7 @@
 """Quantitative CLIP Benchmark engine, replaceable scorers, and Worker `/v1/score` routes."""
 
 from daedalus.evaluation.engine import (
+    BenchmarkFailoverDrainer,
     benchmark_outcome_to_manifest,
     find_missing_suite_centroids,
     load_suite_centroids,
@@ -8,6 +9,7 @@ from daedalus.evaluation.engine import (
     run_benchmark,
     run_benchmark_stream,
     save_benchmark_outcome,
+    stream_benchmark_and_save_run,
 )
 from daedalus.evaluation.metrics import (
     aggregate_benchmark_scores,
@@ -18,15 +20,20 @@ from daedalus.evaluation.metrics import (
     select_benchmark_slots,
 )
 from daedalus.evaluation.records import (
+    BenchmarkCellCompletedEvent,
     BenchmarkCellResult,
+    BenchmarkFailedEvent,
+    BenchmarkFailoverEvent,
     BenchmarkProgressEvent,
     BenchmarkRunOutcome,
+    BenchmarkRunSavedEvent,
     BenchmarkSlotAggregate,
+    BenchmarkStartedEvent,
+    BenchmarkStreamEvent,
     ClipScorer,
     ClipScoreRequest,
     ClipScoreResult,
     EvaluationError,
-    ScoreWorkerPoolExhaustedError,
 )
 from daedalus.evaluation.scorers import (
     DEFAULT_SCORE_TIMEOUT_SECONDS,
@@ -45,10 +52,17 @@ from daedalus.evaluation.worker_routes import (
 
 __all__ = [
     "DEFAULT_SCORE_TIMEOUT_SECONDS",
+    "BenchmarkCellCompletedEvent",
     "BenchmarkCellResult",
+    "BenchmarkFailedEvent",
+    "BenchmarkFailoverDrainer",
+    "BenchmarkFailoverEvent",
     "BenchmarkProgressEvent",
     "BenchmarkRunOutcome",
+    "BenchmarkRunSavedEvent",
     "BenchmarkSlotAggregate",
+    "BenchmarkStartedEvent",
+    "BenchmarkStreamEvent",
     "ClipScoreRequest",
     "ClipScoreResult",
     "ClipScorer",
@@ -56,7 +70,6 @@ __all__ = [
     "MockClipScorer",
     "OpenClipScorer",
     "RemoteWorkerClipScorer",
-    "ScoreWorkerPoolExhaustedError",
     "aggregate_benchmark_scores",
     "benchmark_outcome_to_manifest",
     "combine_weighted_centroids",
@@ -76,4 +89,5 @@ __all__ = [
     "select_benchmark_slots",
     "serialize_score_request",
     "serialize_score_result",
+    "stream_benchmark_and_save_run",
 ]

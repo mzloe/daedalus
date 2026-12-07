@@ -9,63 +9,40 @@
 import { streamComparisonRun, updateComparisonBlind } from "./api.js";
 import {
   buildAdapterOptionsHtml,
+  emit,
   escapeHtml,
+  EVENTS,
   formatStrength,
   hasConfiguredRemoteWorkers,
+  on,
   shortAdapterName,
   showToast,
   state,
 } from "./state.js";
+import {
+  autoSizeTextarea,
+  evaluateCompareGuard,
+  formatAnonymousSlotLabel,
+  formatComposerParamsSummary,
+  formatSlotLabel,
+  renderNoticeBanner,
+} from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
 
-function makeAnonymousLabel(displayIdx) {
-  if (displayIdx >= 0 && displayIdx < 26) {
-    return `Model ${String.fromCharCode(65 + displayIdx)}`;
-  }
-  return `Model ${displayIdx + 1}`;
-}
 const MAX_COMPARISON_SLOTS = 6;
 
-let onComparisonSaved = () => {};
-let onOpenWorkerModal = () => {};
-let onWorkerPoolChanged = () => {};
 let compareNotice = null; // { kind: "info" | "warning" | "error", title, detail, showWorkerAction }
 let activeAbortController = null;
 
-export function configureCompareCallbacks({
-  comparisonSaved,
-  openWorkerModal,
-  workerPoolChanged,
-} = {}) {
-  if (comparisonSaved) onComparisonSaved = comparisonSaved;
-  if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
-  if (workerPoolChanged) onWorkerPoolChanged = workerPoolChanged;
-}
-
-function autoSizeTextarea(textarea) {
-  if (!textarea) return;
-  textarea.style.height = "auto";
-  textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
-}
-
 function makeSlotLabel(baseModelId, adapters) {
-  const base = state.registry.base_models.find((m) => m.id === baseModelId);
-  if (!adapters || !adapters.length) {
-    if (!base) return baseModelId || "Base";
-    return base.architecture === "sdxl" ? "SDXL Base" : base.name;
-  }
-  const parts = adapters.map((ref) => {
-    const adapter = state.registry.style_adapters.find((a) => a.id === ref.adapter_id);
-    return `${shortAdapterName(adapter || { id: ref.adapter_id })} · ${formatStrength(ref.strength)}`;
-  });
-  return parts.join(" + ");
+  return formatSlotLabel(baseModelId, adapters, state.registry);
 }
 
 function getAnonymousLabel(comparison, displayIdx) {
   if (comparison.anonymousLabels && comparison.anonymousLabels[displayIdx]) {
     return comparison.anonymousLabels[displayIdx];
   }
-  return makeAnonymousLabel(displayIdx);
+  return formatAnonymousSlotLabel(displayIdx);
 }
 
 /* ============================================================================
@@ -85,41 +62,28 @@ export function handleCompareWorkerPoolUpdated() {
 
 export function renderCompareNotice() {
   const el = document.getElementById("compare-notice-banner");
-  if (!el) return;
   if (!compareNotice) {
-    el.hidden = true;
-    el.innerHTML = "";
+    renderNoticeBanner(el, null);
     return;
   }
 
-  const kindClass = `notice-${compareNotice.kind || "warning"}`;
-  el.className = `compare-notice ${kindClass}`;
-  el.hidden = false;
-  el.innerHTML = `
-    <div class="compare-notice-body">
-      <div class="compare-notice-title">${escapeHtml(compareNotice.title)}</div>
-      <div class="compare-notice-detail">${escapeHtml(compareNotice.detail)}</div>
-    </div>
-    <div class="compare-notice-actions">
-      ${
-        compareNotice.showWorkerAction
-          ? `<button id="compare-notice-worker-btn" class="ghost-btn-sm" type="button">Worker Pool</button>`
-          : ""
-      }
-      <button id="compare-notice-dismiss" class="icon-btn-sm" type="button" aria-label="Dismiss notice">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <line x1="4" y1="4" x2="12" y2="12" />
-          <line x1="12" y1="4" x2="4" y2="12" />
-        </svg>
-      </button>
-    </div>
-  `;
+  const actions = compareNotice.showWorkerAction
+    ? [
+        {
+          id: "compare-notice-worker-btn",
+          label: "Worker Pool",
+          onClick: () => emit(EVENTS.OPEN_WORKER_MODAL),
+        },
+      ]
+    : [];
 
-  el.querySelector("#compare-notice-worker-btn")?.addEventListener("click", () => {
-    onOpenWorkerModal();
-  });
-  el.querySelector("#compare-notice-dismiss")?.addEventListener("click", () => {
-    setCompareNotice(null);
+  renderNoticeBanner(el, {
+    kind: compareNotice.kind || "warning",
+    title: compareNotice.title,
+    detail: compareNotice.detail,
+    actions,
+    dismissId: "compare-notice-dismiss",
+    onDismiss: () => setCompareNotice(null),
   });
 }
 
@@ -500,9 +464,7 @@ export function syncComposerControls() {
   // Live summary chip
   const summaryEl = document.getElementById("composer-params-summary");
   if (summaryEl) {
-    const resTag = p.resolution <= 768 ? "768px" : "1024px";
-    const stripTag = p.capture_strip ? " · Strip" : "";
-    summaryEl.textContent = `${resTag} · ${p.steps} steps · Seed ${p.seed}${stripTag}`;
+    summaryEl.textContent = formatComposerParamsSummary(p);
   }
 
   // Submit button readiness & running state
@@ -639,7 +601,7 @@ export function reloadRunIntoCompare(runDetail) {
   const anonymousLabels =
     runDetail.blind_state?.anonymous_labels?.length === comparisonSlots.length
       ? [...runDetail.blind_state.anonymous_labels]
-      : comparisonSlots.map((_, i) => makeAnonymousLabel(i));
+      : comparisonSlots.map((_, i) => formatAnonymousSlotLabel(i));
 
   setCompareNotice(null);
   state.activeComparison = {
@@ -682,27 +644,13 @@ async function submitComparisonRun() {
     document.getElementById("composer-prompt")?.focus();
     return;
   }
-  if (state.slots.length < 2) {
-    setCompareNotice({
-      kind: "error",
-      title: "At least 2 Slots required",
-      detail: "Add another Slot in the top bar before running a side-by-side Comparison.",
-      showWorkerAction: false,
-    });
-    return;
-  }
-
-  // Avoid triggering an expected HTTP 503 console error when in offline Local CPU mode
-  if (state.mode !== "mock" && !hasConfiguredRemoteWorkers()) {
-    setCompareNotice({
-      kind: "warning",
-      title: "Live SDXL inference requires Mock mode or a remote GPU Worker",
-      detail:
-        "Live SDXL Comparisons are unavailable in Local CPU mode. Attach a remote GPU Worker " +
-        "in Worker Pool or launch with 'daedalus ui --mock' for instant zero-GPU mode.",
-      showWorkerAction: true,
-      isUnavailableNotice: true,
-    });
+  const guardNotice = evaluateCompareGuard({
+    mode: state.mode,
+    slotCount: state.slots.length,
+    hasConfiguredWorkers: hasConfiguredRemoteWorkers(),
+  });
+  if (guardNotice) {
+    setCompareNotice(guardNotice);
     return;
   }
 
@@ -813,7 +761,7 @@ function handleStreamEvent(evt) {
       anonymousLabels:
         bs.anonymous_labels?.length === slots.length
           ? [...bs.anonymous_labels]
-          : slots.map((_, i) => makeAnonymousLabel(i)),
+          : slots.map((_, i) => formatAnonymousSlotLabel(i)),
       slots,
     };
     renderCompareView();
@@ -835,7 +783,7 @@ function handleStreamEvent(evt) {
       showWorkerAction: true,
     });
     showToast(`Failed over to ${evt.to_worker_label} (completed Slots preserved).`);
-    onWorkerPoolChanged();
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
     return;
   }
 
@@ -888,7 +836,8 @@ function handleStreamEvent(evt) {
     }
 
     renderCompareView();
-    onComparisonSaved(run);
+    emit(EVENTS.RUN_SAVED, { run });
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
 
     if (!isPartial) {
       if (comparison.blindEnabled) {
@@ -946,7 +895,7 @@ function handleStreamEvent(evt) {
         `${failedLabel} failed — ${completedCount}/${totalCount} completed Slot(s) saved.`
       );
     }
-    onWorkerPoolChanged();
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
     renderCompareView();
   }
 }
@@ -965,7 +914,8 @@ async function persistBlindUpdate(comparison, payload, toastMessage, prevSnapsho
       comparison.tieSelected = Boolean(updated.blind_state.tie);
     }
     renderCompareView();
-    onComparisonSaved(updated);
+    emit(EVENTS.RUN_SAVED, { run: updated });
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
     if (toastMessage) showToast(toastMessage);
   } catch (err) {
     if (prevSnapshot) {
@@ -1434,4 +1384,6 @@ export function bindCompareEvents() {
     evt.stopPropagation();
   });
   document.getElementById("slot-editor-close")?.addEventListener("click", closeSlotEditor);
+
+  on(EVENTS.WORKERS_CHANGED, handleCompareWorkerPoolUpdated);
 }

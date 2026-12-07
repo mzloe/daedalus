@@ -8,6 +8,8 @@ from typing import Literal, Protocol, runtime_checkable
 from PIL import Image
 
 from daedalus.registry import BaseModel, StyleAdapter
+from daedalus.runs.records import RunBlindState, RunRecord
+from daedalus.workers.records import WorkerFailoverEvent
 
 ResolutionPreset = Literal[768, 1024]
 ALLOWED_RESOLUTIONS: tuple[int, ...] = (768, 1024)
@@ -87,16 +89,16 @@ class ComparisonRequest:
 
 
 @dataclass(frozen=True)
-class BlindAssignment:
-    """Immutable Blind Mode mapping, optional winner pick, and reveal status (ADR-0004)."""
+class GenerationParameters:
+    """Validated shared generation parameters for Comparison and Worker Slot requests."""
 
-    enabled: bool
-    display_order: tuple[int, ...]
-    anonymous_labels: tuple[str, ...] = ()
-    winner_anonymous_label: str | None = None
-    winner_slot_index: int | None = None
-    tie: bool = False
-    revealed: bool = False
+    prompt: str
+    negative_prompt: str
+    seed: int
+    steps: int
+    guidance_scale: float
+    resolution: int
+    capture_strip: bool
 
 
 @dataclass(frozen=True)
@@ -111,7 +113,7 @@ class ComparisonPlan:
     resolution: int
     capture_strip: bool
     slots: tuple[ResolvedSlot, ...]
-    blind: BlindAssignment
+    blind: RunBlindState
     title: str
 
 
@@ -149,6 +151,81 @@ class ComparisonOutcome:
     results: tuple[SlotGenerationResult, ...]
     execution_mode: str = "mock"
     created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ComparisonStartedEvent:
+    """Lifecycle event emitted once before sequential Slot execution begins."""
+
+    plan: ComparisonPlan
+    execution_mode: str
+    total_slots: int
+
+
+@dataclass(frozen=True)
+class ComparisonSlotStartedEvent:
+    """Lifecycle event emitted immediately before dispatching one Slot to the adapter."""
+
+    slot: ResolvedSlot
+    slot_index: int
+    total_slots: int
+
+
+@dataclass(frozen=True)
+class ComparisonFailoverEvent:
+    """Lifecycle event emitted when remote Worker dispatch fails over to a backup Worker."""
+
+    failover: WorkerFailoverEvent
+
+
+@dataclass(frozen=True)
+class ComparisonSlotCompletedEvent:
+    """Lifecycle event emitted immediately after one Slot finishes generating."""
+
+    result: SlotGenerationResult
+    completed_slots: int
+    total_slots: int
+
+
+@dataclass(frozen=True)
+class ComparisonRunSavedEvent:
+    """Lifecycle event emitted after a complete or partial Comparison Run is saved to disk."""
+
+    record: RunRecord
+    outcome: ComparisonOutcome
+    partial: bool
+    completed_slots: int
+    total_slots: int
+
+
+@dataclass(frozen=True)
+class ComparisonFailedEvent:
+    """Lifecycle event emitted when Slot execution or Run persistence fails."""
+
+    detail: str
+    completed_slots: int
+    total_slots: int
+    failed_slot_index: int | None = None
+    saved_record: RunRecord | None = None
+    partial_save_error: str | None = None
+
+    @property
+    def partial_saved(self) -> bool:
+        return self.saved_record is not None
+
+    @property
+    def saved_run_id(self) -> str | None:
+        return self.saved_record.manifest.run_id if self.saved_record is not None else None
+
+
+ComparisonStreamEvent = (
+    ComparisonStartedEvent
+    | ComparisonSlotStartedEvent
+    | ComparisonFailoverEvent
+    | ComparisonSlotCompletedEvent
+    | ComparisonRunSavedEvent
+    | ComparisonFailedEvent
+)
 
 
 @runtime_checkable

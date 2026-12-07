@@ -9,7 +9,8 @@ import {
   removeWorker,
   testWorker,
 } from "./api.js";
-import { escapeHtml, showToast, state } from "./state.js";
+import { emit, escapeHtml, EVENTS, on, showToast, state } from "./state.js";
+import { formatHeaderComputeLabel, formatWorkerHealthSummary } from "./ui-helpers.js";
 
 /* ============================================================================
  * LIGHTBOX MODAL
@@ -77,11 +78,6 @@ export function bindLightboxEvents() {
 let workerModalFeedback = null; // { kind: "error" | "success" | "info", text: string }
 let workerFormDraft = { label: "", url: "", token: "" };
 let workerActionBusy = false;
-let onWorkerPoolUpdated = () => {};
-
-export function configureWorkerPoolCallbacks({ poolUpdated } = {}) {
-  if (poolUpdated) onWorkerPoolUpdated = poolUpdated;
-}
 
 export function applyWorkerPoolPayload(payload, { preserveDraft = true, notify = true } = {}) {
   if (!payload) return;
@@ -101,7 +97,7 @@ export function applyWorkerPoolPayload(payload, { preserveDraft = true, notify =
     renderWorkerModalBody({ preserveDraft });
   }
   if (notify) {
-    onWorkerPoolUpdated();
+    emit(EVENTS.WORKERS_CHANGED, state.workerPool);
   }
 }
 
@@ -133,43 +129,10 @@ export function renderWorkerStatusButton() {
     const lbl = el.querySelector(".header-compute-label");
     if (dot) dot.className = `status-dot status-${ws.kind}`;
     if (lbl) {
-      if (ws.kind === "connected") {
-        lbl.textContent = `Remote Worker (${ws.active_workers || 1})`;
-      } else if (ws.kind === "mock") {
-        lbl.textContent = "Mock Mode";
-      } else if (ws.kind === "degraded") {
-        lbl.textContent = "Workers Offline";
-      } else if (ws.kind === "local_gpu") {
-        lbl.textContent = "Local GPU";
-      } else {
-        lbl.textContent = "Local CPU · Connect Worker";
-      }
+      lbl.textContent = formatHeaderComputeLabel(ws);
     }
     el.title = ws.detail;
   });
-}
-
-function _formatWorkerHealthSummary(worker) {
-  const health = worker.health;
-  if (!health) {
-    return { healthy: false, text: "Not probed yet", modeTag: null };
-  }
-  if (health.healthy) {
-    const parts = [];
-    if (health.mode) parts.push(health.mode.toUpperCase());
-    if (health.loaded_base_model) parts.push(health.loaded_base_model);
-    if (health.latency_ms != null) parts.push(`${Math.round(health.latency_ms)}ms`);
-    return {
-      healthy: true,
-      text: parts.join(" · ") || "Healthy",
-      modeTag: health.mode || null,
-    };
-  }
-  return {
-    healthy: false,
-    text: health.error || "Unreachable",
-    modeTag: health.mode || null,
-  };
 }
 
 function renderWorkerModalBody({ preserveDraft = true } = {}) {
@@ -210,7 +173,7 @@ function renderWorkerModalBody({ preserveDraft = true } = {}) {
   } else {
     endpointsHtml = workers
       .map((worker) => {
-        const info = _formatWorkerHealthSummary(worker);
+        const info = formatWorkerHealthSummary(worker);
         const dotClass = info.healthy ? "status-connected" : "status-degraded";
         const rowClass = [
           "worker-endpoint-row",
@@ -530,4 +493,7 @@ export function bindWorkerModalEvents() {
   modal?.addEventListener("click", (evt) => {
     if (evt.target === modal) closeWorkerModal();
   });
+
+  on(EVENTS.OPEN_WORKER_MODAL, () => openWorkerModal());
+  on(EVENTS.WORKERS_REFRESH_REQUESTED, () => refreshWorkerPool());
 }

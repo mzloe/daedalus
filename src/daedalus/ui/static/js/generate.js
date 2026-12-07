@@ -10,43 +10,31 @@
 import { runDdpmComparison, streamComparisonRun } from "./api.js";
 import {
   buildAdapterOptionsHtml,
+  emit,
   escapeHtml,
+  EVENTS,
   formatStrength,
   hasConfiguredRemoteWorkers,
   hasHealthyRemoteWorkers,
-  shortAdapterName,
+  on,
   showToast,
   state,
 } from "./state.js";
+import {
+  autoSizeTextarea,
+  evaluateDdpmGenerateGuard,
+  evaluateSdxlGenerateGuard,
+  formatCheckpointShortName,
+  formatComposerParamsSummary,
+  formatSlotLabel,
+  renderNoticeBanner,
+  resolveGenerateComputeTarget,
+  resolveRemoteDotStatus,
+} from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
 
-let onRunSaved = async () => {};
-let onInspectRun = async () => {};
-let onOpenWorkerModal = () => {};
-let onOpenCompare = () => {};
-let onWorkerPoolChanged = async () => {};
 let activeAbortController = null;
 let blendSectionExpanded = false;
-
-export function configureGenerateCallbacks({
-  runSaved,
-  inspectRun,
-  openWorkerModal,
-  openCompare,
-  workerPoolChanged,
-} = {}) {
-  if (runSaved) onRunSaved = runSaved;
-  if (inspectRun) onInspectRun = inspectRun;
-  if (openWorkerModal) onOpenWorkerModal = openWorkerModal;
-  if (openCompare) onOpenCompare = openCompare;
-  if (workerPoolChanged) onWorkerPoolChanged = workerPoolChanged;
-}
-
-function autoSizeTextarea(textarea) {
-  if (!textarea) return;
-  textarea.style.height = "auto";
-  textarea.style.height = `${Math.min(Math.max(textarea.scrollHeight, 52), 180)}px`;
-}
 
 function getSelectableCheckpoints() {
   return (state.ddpm?.checkpoints || []).filter(
@@ -64,27 +52,12 @@ function getCurrentModelLabel() {
   const g = state.generate;
   if (g.modelKind === "ddpm") {
     const ckpt = getSelectedCheckpoint();
-    if (!ckpt) return "Scratch DDPM";
-    return ckpt.name
-      .replace(" Cosine ", " · ")
-      .replace(" Linear ", " · ")
-      .replace("(Epoch ", "E")
-      .replace(")", "");
+    return formatCheckpointShortName(ckpt?.name, "Scratch DDPM");
   }
-  const base = state.registry.base_models.find((m) => m.id === g.baseModelId);
-  const baseLabel = !base
-    ? "SDXL Base"
-    : base.architecture === "sdxl"
-      ? "SDXL 1.0 Base"
-      : base.name;
-  if (!g.adapters || !g.adapters.length) {
-    return baseLabel;
-  }
-  const adapterParts = g.adapters.map((ref) => {
-    const ad = state.registry.style_adapters.find((a) => a.id === ref.adapter_id);
-    return `${shortAdapterName(ad || { id: ref.adapter_id })} · ${formatStrength(ref.strength)}`;
+  return formatSlotLabel(g.baseModelId, g.adapters, state.registry, {
+    sdxlBaseLabel: "SDXL 1.0 Base",
+    missingBaseLabel: "SDXL Base",
   });
-  return adapterParts.join(" + ");
 }
 
 function setGenerateNotice(notice) {
@@ -94,20 +67,16 @@ function setGenerateNotice(notice) {
 
 export function reconcileGenerateComputeTarget() {
   const g = state.generate;
-  const workerHealthy = hasHealthyRemoteWorkers();
-  if (!g.userSelectedTarget) {
-    if (workerHealthy) {
-      g.computeTarget = "remote";
-    } else if (g.modelKind === "ddpm") {
-      const ckpt = getSelectedCheckpoint();
-      g.computeTarget = ckpt && !ckpt.available && ckpt.remote_available ? "remote" : "cpu";
-    } else {
-      g.computeTarget = "cpu";
-    }
-  } else if (g.computeTarget === "remote" && !hasConfiguredRemoteWorkers()) {
-    g.computeTarget = "cpu";
-    g.userSelectedTarget = false;
-  }
+  const resolved = resolveGenerateComputeTarget({
+    currentTarget: g.computeTarget,
+    userSelectedTarget: g.userSelectedTarget,
+    modelKind: g.modelKind,
+    selectedCheckpoint: getSelectedCheckpoint(),
+    hasHealthyWorkers: hasHealthyRemoteWorkers(),
+    hasConfiguredWorkers: hasConfiguredRemoteWorkers(),
+  });
+  g.computeTarget = resolved.computeTarget;
+  g.userSelectedTarget = resolved.userSelectedTarget;
 }
 
 export function handleGenerateWorkerPoolUpdated() {
@@ -181,13 +150,10 @@ function renderGenerateHeader() {
     mockPill.hidden = !isMock || workerConnected;
   }
   if (remoteDot) {
-    remoteDot.className = `status-dot ${
-      workerConnected
-        ? "status-connected"
-        : hasConfiguredRemoteWorkers()
-          ? "status-degraded"
-          : "status-idle"
-    }`;
+    remoteDot.className = `status-dot ${resolveRemoteDotStatus({
+      hasHealthyWorkers: workerConnected,
+      hasConfiguredWorkers: hasConfiguredRemoteWorkers(),
+    })}`;
   }
   if (toggleEl) {
     toggleEl.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -437,52 +403,40 @@ function renderGenerateModelPopover() {
 
 function renderGenerateNotice() {
   const el = document.getElementById("generate-notice-banner");
-  if (!el) return;
   const notice = state.generate.notice;
   if (!notice) {
-    el.hidden = true;
-    el.innerHTML = "";
+    renderNoticeBanner(el, null);
     return;
   }
 
-  el.className = `compare-notice notice-${notice.kind || "warning"}`;
-  el.hidden = false;
-  el.innerHTML = `
-    <div class="compare-notice-body">
-      <div class="compare-notice-title">${escapeHtml(notice.title)}</div>
-      <div class="compare-notice-detail">${escapeHtml(notice.detail)}</div>
-    </div>
-    <div class="compare-notice-actions">
-      ${
-        notice.showSwitchToRemote
-          ? `<button id="generate-notice-remote-btn" class="ghost-btn-sm" type="button">Use Remote Worker</button>`
-          : ""
-      }
-      ${
-        notice.showWorkerAction
-          ? `<button id="generate-notice-worker-btn" class="ghost-btn-sm" type="button">Worker Pool</button>`
-          : ""
-      }
-      <button id="generate-notice-dismiss" class="icon-btn-sm" type="button" aria-label="Dismiss notice">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-          <line x1="4" y1="4" x2="12" y2="12" />
-          <line x1="12" y1="4" x2="4" y2="12" />
-        </svg>
-      </button>
-    </div>
-  `;
+  const actions = [];
+  if (notice.showSwitchToRemote) {
+    actions.push({
+      id: "generate-notice-remote-btn",
+      label: "Use Remote Worker",
+      onClick: () => {
+        state.generate.computeTarget = "remote";
+        state.generate.userSelectedTarget = true;
+        setGenerateNotice(null);
+        renderGenerateWorkspace();
+      },
+    });
+  }
+  if (notice.showWorkerAction) {
+    actions.push({
+      id: "generate-notice-worker-btn",
+      label: "Worker Pool",
+      onClick: () => emit(EVENTS.OPEN_WORKER_MODAL),
+    });
+  }
 
-  el.querySelector("#generate-notice-worker-btn")?.addEventListener("click", () => {
-    onOpenWorkerModal();
-  });
-  el.querySelector("#generate-notice-remote-btn")?.addEventListener("click", () => {
-    state.generate.computeTarget = "remote";
-    state.generate.userSelectedTarget = true;
-    setGenerateNotice(null);
-    renderGenerateWorkspace();
-  });
-  el.querySelector("#generate-notice-dismiss")?.addEventListener("click", () => {
-    setGenerateNotice(null);
+  renderNoticeBanner(el, {
+    kind: notice.kind || "warning",
+    title: notice.title,
+    detail: notice.detail,
+    actions,
+    dismissId: "generate-notice-dismiss",
+    onDismiss: () => setGenerateNotice(null),
   });
 }
 
@@ -582,9 +536,7 @@ export function syncGenerateComposerControls() {
 
   const summaryEl = document.getElementById("generate-params-summary");
   if (summaryEl) {
-    const resTag = p.resolution <= 768 ? "768px" : "1024px";
-    const stripTag = p.capture_strip ? " · Strip" : "";
-    summaryEl.textContent = `${resTag} · ${p.steps} steps · Seed ${p.seed}${stripTag}`;
+    summaryEl.textContent = formatComposerParamsSummary(p);
   }
   const activeChip = document.getElementById("generate-active-model-chip");
   if (activeChip) activeChip.textContent = getCurrentModelLabel();
@@ -785,7 +737,7 @@ function renderGenerateResult() {
   });
   feed.querySelector("#generate-inspect-btn")?.addEventListener("click", () => {
     if (result.runId) {
-      onInspectRun(result.runId, "local");
+      emit(EVENTS.LOAD_RUN, { runId: result.runId, origin: "local" });
     }
   });
   feed.querySelector("#generate-reset-btn")?.addEventListener("click", resetGenerateToHero);
@@ -813,29 +765,13 @@ async function submitSdxlGeneration() {
   }
 
   const workerPresent = hasConfiguredRemoteWorkers();
-  if (state.mode !== "mock" && g.computeTarget === "cpu") {
-    setGenerateNotice({
-      kind: "warning",
-      title: "SDXL 1.0 requires Remote Worker (cannot run on Local CPU)",
-      detail: workerPresent
-        ? "Switch Compute to Remote Worker to run SDXL on your connected GPU Worker, or pick a Scratch Checkpoint for Local CPU."
-        : "Attach a Remote Worker in Worker Pool (or launch with 'daedalus ui --mock'). You can also select a Scratch Checkpoint to sample on Local CPU.",
-      showSwitchToRemote: workerPresent,
-      showWorkerAction: !workerPresent,
-      isUnavailableNotice: true,
-    });
-    return;
-  }
-  if (state.mode !== "mock" && !workerPresent) {
-    setGenerateNotice({
-      kind: "warning",
-      title: "SDXL generation requires a Remote Worker or Mock mode",
-      detail:
-        "Attach a GPU Worker in Worker Pool (or launch with 'daedalus ui --mock'). " +
-        "You can also switch the top picker to a Scratch Checkpoint to sample on Local CPU.",
-      showWorkerAction: true,
-      isUnavailableNotice: true,
-    });
+  const guardNotice = evaluateSdxlGenerateGuard({
+    mode: state.mode,
+    computeTarget: g.computeTarget,
+    hasConfiguredWorkers: workerPresent,
+  });
+  if (guardNotice) {
+    setGenerateNotice(guardNotice);
     return;
   }
 
@@ -908,7 +844,8 @@ async function submitSdxlGeneration() {
           if (savedSlot?.strip_url) res.stripUrl = savedSlot.strip_url;
           renderGenerateResult();
           showToast(`Saved generated image (${modelLabel}) to Runs Gallery.`);
-          onRunSaved(evt.run);
+          emit(EVENTS.RUN_SAVED, { run: evt.run });
+          emit(EVENTS.WORKERS_REFRESH_REQUESTED);
         } else if (evt.event === "error") {
           res.status = "error";
           res.error = evt.detail || "Generation failed.";
@@ -952,36 +889,13 @@ async function submitDdpmGeneration() {
   }
 
   const target = g.computeTarget;
-  if (target === "remote" && !hasHealthyRemoteWorkers()) {
-    setGenerateNotice({
-      kind: "warning",
-      title: "Connect a Remote GPU Worker first",
-      detail: `Attach a Worker in Worker Pool to sample "${ckpt.name}" on GPU, or switch Compute to Local CPU.`,
-      showWorkerAction: true,
-      isUnavailableNotice: true,
-    });
-    return;
-  }
-  if (target === "cpu" && !ckpt.available) {
-    setGenerateNotice({
-      kind: "warning",
-      title: `"${ckpt.name}" is hosted on Hugging Face (not downloaded locally)`,
-      detail: hasHealthyRemoteWorkers()
-        ? "Switch Compute to Remote GPU to sample it immediately on your connected Worker."
-        : "Connect a Remote GPU Worker in Worker Pool to sample it directly from Hugging Face.",
-      showSwitchToRemote: hasHealthyRemoteWorkers() && ckpt.remote_available,
-      showWorkerAction: !hasHealthyRemoteWorkers(),
-      isUnavailableNotice: true,
-    });
-    return;
-  }
-  if (target === "remote" && !ckpt.remote_available) {
-    setGenerateNotice({
-      kind: "warning",
-      title: `"${ckpt.name}" is local-only`,
-      detail: "Switch Compute to Local CPU to sample this local checkpoint.",
-      showWorkerAction: false,
-    });
+  const guardNotice = evaluateDdpmGenerateGuard({
+    checkpoint: ckpt,
+    computeTarget: target,
+    hasHealthyWorkers: hasHealthyRemoteWorkers(),
+  });
+  if (guardNotice) {
+    setGenerateNotice(guardNotice);
     return;
   }
 
@@ -1036,10 +950,8 @@ async function submitDdpmGeneration() {
       error: null,
     };
     showToast(`Saved Scratch DDPM image (${ckpt.name}) to Runs Gallery.`);
-    await onRunSaved(runDetail);
-    if (target === "remote") {
-      await onWorkerPoolChanged();
-    }
+    emit(EVENTS.RUN_SAVED, { run: runDetail });
+    emit(EVENTS.WORKERS_REFRESH_REQUESTED);
   } catch (err) {
     if (g.activeResult) {
       g.activeResult.status = "error";
@@ -1077,7 +989,7 @@ export function bindGenerateEvents() {
 
   // Quick "+" shortcut next to model picker jumps straight to Compare workspace
   document.getElementById("generate-compare-shortcut-btn")?.addEventListener("click", () => {
-    onOpenCompare();
+    emit(EVENTS.NAVIGATE_VIEW, { view: "compare" });
   });
 
   // Compute target switcher (Local CPU | Remote GPU)
@@ -1086,7 +998,7 @@ export function bindGenerateEvents() {
       const target = btn.dataset.computeTarget === "remote" ? "remote" : "cpu";
       if (target === "remote" && !hasHealthyRemoteWorkers()) {
         showToast("Attach a Remote GPU Worker in Worker Pool to run on GPU.");
-        onOpenWorkerModal();
+        emit(EVENTS.OPEN_WORKER_MODAL);
         return;
       }
       state.generate.computeTarget = target;
@@ -1185,4 +1097,7 @@ export function bindGenerateEvents() {
     syncGenerateComposerControls();
   });
   document.getElementById("generate-ddpm-submit")?.addEventListener("click", submitDdpmGeneration);
+
+  on(EVENTS.WORKERS_CHANGED, handleGenerateWorkerPoolUpdated);
+  on(EVENTS.CHECKPOINTS_UPDATED, handleGenerateCheckpointsUpdated);
 }

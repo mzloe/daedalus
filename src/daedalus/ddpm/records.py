@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 from PIL import Image
 
@@ -168,3 +168,21 @@ class DdimSampleResult:
     strip_image: Image.Image | None
     strip_timesteps: tuple[int, ...]
     elapsed_seconds: float
+
+
+@runtime_checkable
+class DdpmSampler(Protocol):
+    """Replaceable single-checkpoint DDIM sampler seam (Local, Mock, or Remote Worker)."""
+
+    @property
+    def execution_mode(self) -> Literal["local", "remote"]:
+        """Execution mode recorded in persisted DDPM Run manifests."""
+        ...
+
+    def sample(
+        self,
+        checkpoint_id: str,
+        options: DdpmSampleOptions,
+    ) -> DdpmWorkerSampleResult:
+        """Sample one Scratch Checkpoint and return its decoded grid, strip, and metadata."""
+        ...

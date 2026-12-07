@@ -6,7 +6,6 @@ import argparse
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -14,6 +13,7 @@ if TYPE_CHECKING:
     from daedalus.evaluation.records import ClipScorer
     from daedalus.inference.engine import SlotGenerator
     from daedalus.inference.records import InferenceAdapter, ResolvedSlot
+    from daedalus.workers import GpuBackendCache
 
 from daedalus import __version__
 from daedalus.ddpm import (
@@ -50,6 +50,7 @@ from daedalus.registry import (
 
 _DEFAULT_REGISTRY_PATH = "configs/registry.yaml"
 _DEFAULT_BENCHMARK_PATH = "configs/benchmark_styles.yaml"
+EXIT_CODE_PARTIAL_BENCHMARK = 3
 
 
 def _handle_validate(args: argparse.Namespace) -> int:
@@ -446,29 +447,25 @@ def _setup_benchmark_backends(
     args: argparse.Namespace,
     registry: Registry,
     slots: Sequence[ResolvedSlot],
+    *,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> tuple[InferenceAdapter | SlotGenerator, ClipScorer, str]:
-    """Resolve CLI Benchmark (adapter, scorer, mode) without hardcoding `base_models[0]`."""
+    """Resolve CLI Benchmark (adapter, scorer, mode) via shared daedalus.workers state holders."""
     from daedalus.evaluation import (
         MockClipScorer,
-        OpenClipScorer,
         RemoteWorkerClipScorer,
     )
     from daedalus.inference import (
-        InferenceError,
         MockAdapter,
         RemoteWorkerAdapter,
-        ResolvedSlot,
-        SdxlCudaAdapter,
-        SlotGenerationRequest,
-        SlotGenerationResult,
-        WorkerPoolEntry,
-        WorkerPoolState,
+    )
+    from daedalus.workers import (
+        GpuBackendCache,
+        WorkerPoolStore,
         validate_worker_endpoint,
     )
 
     mode: str = "mock" if args.mock else str(args.mode)
-    adapter: InferenceAdapter | SlotGenerator
-    scorer: ClipScorer
 
     if mode == "mock":
         return MockAdapter(), MockClipScorer(), "mock"
@@ -497,71 +494,37 @@ def _setup_benchmark_backends(
             validate_worker_endpoint(url, tok, label=f"worker-{idx + 1}")
             for idx, (url, tok) in enumerate(zip(urls, tokens, strict=True))
         ]
-        pool = WorkerPoolState(
-            entries=tuple(WorkerPoolEntry(endpoint=ep) for ep in endpoints),
-            active_worker_id=endpoints[0].worker_id,
-        )
-        remote_adapter: RemoteWorkerAdapter | None = None
-        remote_scorer: RemoteWorkerClipScorer | None = None
+        pool_store = WorkerPoolStore(endpoints)
+        return RemoteWorkerAdapter(pool_store), RemoteWorkerClipScorer(pool_store), "remote"
 
-        def _sync_remote_pool(new_state: WorkerPoolState) -> None:
-            if remote_adapter is not None:
-                remote_adapter.set_pool_state(new_state)
-            if remote_scorer is not None:
-                remote_scorer.set_pool_state(new_state)
-
-        remote_adapter = RemoteWorkerAdapter(pool, on_state_change=_sync_remote_pool)
-        remote_scorer = RemoteWorkerClipScorer(pool, on_state_change=_sync_remote_pool)
-        return remote_adapter, remote_scorer, "remote"
-
-    # Local GPU mode: resolve & cache SdxlCudaAdapter keyed by each requested Slot's Base Model ID.
-    resolved_slots = [s for s in slots if isinstance(s, ResolvedSlot)]
-    adapters_by_base_id: dict[str, SdxlCudaAdapter] = {}
-    for slot in resolved_slots:
-        if slot.base_model.id not in adapters_by_base_id:
-            adapters_by_base_id[slot.base_model.id] = SdxlCudaAdapter(base_model=slot.base_model)
-
-    if len(adapters_by_base_id) == 1:
-        adapter = next(iter(adapters_by_base_id.values()))
-    elif len(adapters_by_base_id) > 1:
-
-        def _dispatch_gpu_slot(request: SlotGenerationRequest) -> SlotGenerationResult:
-            bm = request.slot.base_model
-            cached = adapters_by_base_id.get(bm.id)
-            if cached is None:
-                cached = SdxlCudaAdapter(base_model=bm)
-                adapters_by_base_id[bm.id] = cached
-            return cached.generate_slot(request)
-
-        adapter = _dispatch_gpu_slot
-    elif registry.base_models:
-        adapter = SdxlCudaAdapter(base_model=registry.base_models[0])
-    else:
-        raise InferenceError("No Base Model is registered in the Registry.")
-
-    scorer = OpenClipScorer()
+    # Local GPU mode: share GpuBackendCache with Studio for clean Base Model / CLIP VRAM eviction.
+    cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
+    adapter = cache.resolve_sdxl_adapter_for_slots(slots, registry)
+    scorer = cache.get_clip_scorer(evict=False)
     return adapter, scorer, mode
 
 
 def _handle_benchmark(args: argparse.Namespace) -> int:
     from daedalus.evaluation import (
-        BenchmarkRunOutcome,
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkStartedEvent,
         EvaluationError,
-        aggregate_benchmark_scores,
-        find_missing_suite_centroids,
         format_benchmark_ranking_table,
-        load_suite_centroids,
         resolve_benchmark_slots,
         resolve_centroid_base_dir,
-        run_benchmark_stream,
-        save_benchmark_outcome,
         select_benchmark_slots,
+        stream_benchmark_and_save_run,
     )
-    from daedalus.inference import (
-        InferenceError,
+    from daedalus.inference import InferenceError
+    from daedalus.runs import RunPersistenceError
+    from daedalus.workers import (
+        GpuBackendCache,
+        WorkerPoolExhaustedError,
         WorkerValidationError,
     )
-    from daedalus.runs import RunPersistenceError
 
     if args.max_prompts is not None and args.max_prompts < 1:
         print(f"Invalid --max-prompts {args.max_prompts}: must be >= 1.", file=sys.stderr)
@@ -591,65 +554,108 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         else filtered_cfg
     )
     centroid_base_dir = resolve_centroid_base_dir(Path(args.registry))
+    gpu_cache = GpuBackendCache()
+    saved_event: BenchmarkRunSavedEvent | None = None
+    failed_event: BenchmarkFailedEvent | None = None
 
     try:
         slots = resolve_benchmark_slots(effective_cfg, registry)
-        adapter, scorer, mode = _setup_benchmark_backends(args, registry, slots)
+        adapter, scorer, mode = _setup_benchmark_backends(
+            args,
+            registry,
+            slots,
+            gpu_cache=gpu_cache,
+        )
 
-        loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-        missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
-        if missing_centroids:
-            print(
-                "NOTE: Style CLIP centroid file(s) missing for adapter(s): "
-                f"{', '.join(missing_centroids)}",
-                file=sys.stderr,
-            )
-        cells = []
-        for event in run_benchmark_stream(
+        for event in stream_benchmark_and_save_run(
             effective_cfg,
             registry,
             adapter,
             scorer,
-            centroids=loaded_centroids,
-            merge_suite_centroids=False,
-        ):
-            cell = event.cell
-            cells.append(cell)
-            style_str = (
-                f"{cell.clip_style_score:.4f}" if cell.clip_style_score is not None else "n/a"
-            )
-            elapsed = cell.generation_seconds + cell.scoring_seconds
-            print(
-                f"  [{event.completed_cells}/{event.total_cells}] "
-                f"prompt={cell.prompt_id} | slot={cell.slot.label} | "
-                f"text={cell.clip_text_score:.4f} | style={style_str} | {elapsed:.2f}s",
-                flush=True,
-            )
-
-        aggregates = aggregate_benchmark_scores(cells)
-        scorer_model = cells[-1].scorer_model if cells else scorer.model_name
-        outcome = BenchmarkRunOutcome(
-            config=effective_cfg,
-            slots=slots,
-            cells=tuple(cells),
-            aggregates=aggregates,
+            runs_dir=args.runs_dir,
+            centroid_base_dir=centroid_base_dir,
             execution_mode=mode,
-            scorer_model=scorer_model,
-            created_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-            missing_centroid_adapters=missing_centroids,
-        )
-        record = save_benchmark_outcome(outcome, runs_dir=args.runs_dir)
+            origin="local",
+            gpu_cache=gpu_cache if mode == "gpu" else None,
+        ):
+            if isinstance(event, BenchmarkStartedEvent):
+                if event.missing_centroid_adapters:
+                    print(
+                        "NOTE: Style CLIP centroid file(s) missing for adapter(s): "
+                        f"{', '.join(event.missing_centroid_adapters)}",
+                        file=sys.stderr,
+                    )
+            elif isinstance(event, BenchmarkFailoverEvent):
+                fo = event.failover
+                print(
+                    f"  [failover] {fo.from_worker_label} -> {fo.to_worker_label}: {fo.reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif isinstance(event, BenchmarkCellCompletedEvent):
+                cell = event.cell
+                style_str = (
+                    f"{cell.clip_style_score:.4f}"
+                    if cell.clip_style_score is not None
+                    else "n/a"
+                )
+                elapsed = cell.generation_seconds + cell.scoring_seconds
+                print(
+                    f"  [{event.completed_cells}/{event.total_cells}] "
+                    f"prompt={cell.prompt_id} | slot={cell.slot.label} | "
+                    f"text={cell.clip_text_score:.4f} | style={style_str} | {elapsed:.2f}s",
+                    flush=True,
+                )
+            elif isinstance(event, BenchmarkRunSavedEvent):
+                saved_event = event
+            elif isinstance(event, BenchmarkFailedEvent):
+                failed_event = event
     except (
         EvaluationError,
         InferenceError,
         RunPersistenceError,
+        WorkerPoolExhaustedError,
         WorkerValidationError,
         ValueError,
         OSError,
     ) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    finally:
+        gpu_cache.unload_all()
 
+    if failed_event is not None:
+        if failed_event.saved_record is not None:
+            partial_record = failed_event.saved_record
+            if saved_event is not None:
+                print()
+                print(format_benchmark_ranking_table(saved_event.outcome))
+                print()
+            print(
+                f"PARTIAL benchmark: saved partial Run '{partial_record.manifest.run_id}' "
+                f"({failed_event.completed_cells}/{failed_event.total_cells} cells completed) "
+                f"to '{partial_record.root_dir}'",
+                file=sys.stderr,
+            )
+            print(f"  manifest : {partial_record.root_dir / 'manifest.json'}", file=sys.stderr)
+            print(
+                f"  scores   : {partial_record.root_dir / 'benchmark/scores.csv'}",
+                file=sys.stderr,
+            )
+            print(f"  error    : {failed_event.detail}", file=sys.stderr)
+            return EXIT_CODE_PARTIAL_BENCHMARK
+
+        print(failed_event.detail, file=sys.stderr)
+        if failed_event.partial_save_error:
+            print(f"  partial save failed: {failed_event.partial_save_error}", file=sys.stderr)
+        return 1
+
+    if saved_event is None:
+        print("Benchmark finished without saving a Run.", file=sys.stderr)
+        return 1
+
+    record = saved_event.record
+    outcome = saved_event.outcome
     print()
     print(format_benchmark_ranking_table(outcome))
     print()

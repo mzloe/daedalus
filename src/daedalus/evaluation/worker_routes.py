@@ -16,11 +16,10 @@ from daedalus.evaluation.records import (
     EvaluationError,
 )
 from daedalus.evaluation.scorers import MockClipScorer, OpenClipScorer
-from daedalus.inference.records import InferenceError
-from daedalus.inference.worker import decode_image_base64_png, encode_image_base64_png
 from daedalus.lora.centroid import load_centroid
 from daedalus.lora.errors import LoraPipelineError
 from daedalus.registry import Registry, find_style_adapter
+from daedalus.workers.codec import decode_image_base64_png, encode_image_base64_png
 
 
 def serialize_score_request(request: ClipScoreRequest) -> dict[str, object]:
@@ -80,7 +79,7 @@ def parse_score_request_payload(
         raise EvaluationError("image_png_base64 must be a non-empty base64 PNG string.")
     try:
         image = decode_image_base64_png(image_b64)
-    except InferenceError as exc:
+    except ValueError as exc:
         raise EvaluationError(str(exc)) from exc
 
     prompt_raw = raw.get("prompt")

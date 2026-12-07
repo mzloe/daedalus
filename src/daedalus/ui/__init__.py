@@ -31,7 +31,6 @@ from daedalus.ui.records import (
     WorkerStatusKind,
 )
 from daedalus.ui.routers.workers import (
-    WorkerPoolStore,
     create_workers_router,
     resolve_live_worker_status,
     serialize_worker_pool,
@@ -46,7 +45,6 @@ __all__ = [
     "StudioConfig",
     "StudioExtensionSlot",
     "WorkerPoolStatus",
-    "WorkerPoolStore",
     "WorkerStatusKind",
     "build_bootstrap_payload",
     "build_default_slots",

@@ -15,28 +15,31 @@ from daedalus.inference import (
     ComparisonRequest,
     RemoteWorkerAdapter,
     SlotSpec,
+    create_worker_app,
+    plan_comparison,
+    run_comparison_stream,
+)
+from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
+from daedalus.runs import list_runs
+from daedalus.ui import StudioConfig, create_studio_app
+from daedalus.workers import (
     WorkerEndpoint,
     WorkerFailoverEvent,
     WorkerHealth,
     WorkerPoolExhaustedError,
     WorkerPoolState,
+    WorkerPoolStore,
     WorkerValidationError,
     activate_worker_in_pool,
     add_worker_to_pool,
-    create_worker_app,
     mask_worker_token,
     normalize_worker_url,
     order_workers_for_attempt,
-    plan_comparison,
     probe_worker_health,
     remove_worker_from_pool,
-    run_comparison_stream,
     update_worker_health,
     validate_worker_endpoint,
 )
-from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
-from daedalus.runs import list_runs
-from daedalus.ui import StudioConfig, WorkerPoolStore, create_studio_app
 
 
 def _sample_registry() -> Registry:
@@ -449,9 +452,8 @@ def test_studio_workers_api_crud_and_remote_compare_failover(tmp_path: Path) -> 
         }
     )
 
-    pool_store = WorkerPoolStore(
-        client_factory=lambda timeout: httpx.Client(transport=transport, timeout=timeout)
-    )
+    http_client = httpx.Client(transport=transport)
+    pool_store = WorkerPoolStore(client=http_client)
     config = StudioConfig(
         mode="local",  # Local CPU mode — remote Workers enable live Compare!
         registry_path=registry_path,
@@ -555,6 +557,7 @@ def test_studio_workers_api_crud_and_remote_compare_failover(tmp_path: Path) -> 
     assert after_del["total_workers"] == 0
     assert after_del["worker_status"]["kind"] == "local_cpu"
     assert after_del["worker_status"]["label"] == "Local CPU"
+    http_client.close()
 
 
 def test_studio_compare_persists_partial_slots_when_worker_pool_exhausted(tmp_path: Path) -> None:
@@ -598,50 +601,50 @@ def test_studio_compare_persists_partial_slots_when_worker_pool_exhausted(tmp_pa
             "http://w2.local": _w2_dead_handler,
         }
     )
-    pool_store = WorkerPoolStore(
-        client_factory=lambda timeout: httpx.Client(transport=transport, timeout=timeout)
-    )
-    studio = create_studio_app(
-        StudioConfig(
-            mode="local",
-            registry_path=registry_path,
-            runs_dir=runs_dir,
-            showcase_dir=showcase_dir,
-        ),
-        registry=registry,
-        worker_pool=pool_store,
-    )
-    client = TestClient(studio)
+    with httpx.Client(transport=transport) as http_client:
+        pool_store = WorkerPoolStore(client=http_client)
+        studio = create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=registry_path,
+                runs_dir=runs_dir,
+                showcase_dir=showcase_dir,
+            ),
+            registry=registry,
+            worker_pool=pool_store,
+        )
+        client = TestClient(studio)
 
-    client.post(
-        "/api/workers",
-        json={"url": "http://w1.local", "token": "tok-1", "label": "Worker 1"},
-    )
-    client.post(
-        "/api/workers",
-        json={"url": "http://w2.local", "token": "tok-2", "label": "Worker 2"},
-    )
+        client.post(
+            "/api/workers",
+            json={"url": "http://w1.local", "token": "tok-1", "label": "Worker 1"},
+        )
+        client.post(
+            "/api/workers",
+            json={"url": "http://w2.local", "token": "tok-2", "label": "Worker 2"},
+        )
 
-    payload = {
-        "prompt": "partial progress storm castle",
-        "seed": 77,
-        "steps": 15,
-        "resolution": 768,
-        "blind_mode": True,
-        "slots": [
-            {"base_model_id": "sdxl-base-1.0", "adapters": []},
-            {
-                "base_model_id": "sdxl-base-1.0",
-                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
-            },
-            {
-                "base_model_id": "sdxl-base-1.0",
-                "adapters": [{"adapter_id": "lol-splash-sdxl-lora", "strength": 0.8}],
-            },
-        ],
-    }
+        payload = {
+            "prompt": "partial progress storm castle",
+            "seed": 77,
+            "steps": 15,
+            "resolution": 768,
+            "blind_mode": True,
+            "slots": [
+                {"base_model_id": "sdxl-base-1.0", "adapters": []},
+                {
+                    "base_model_id": "sdxl-base-1.0",
+                    "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+                },
+                {
+                    "base_model_id": "sdxl-base-1.0",
+                    "adapters": [{"adapter_id": "lol-splash-sdxl-lora", "strength": 0.8}],
+                },
+            ],
+        }
 
-    resp = client.post("/api/compare/run", json=payload)
+        resp = client.post("/api/compare/run", json=payload)
+        runs_api = client.get("/api/runs").json()
     assert resp.status_code == 200
     events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
     event_types = [e["event"] for e in events]
@@ -677,5 +680,4 @@ def test_studio_compare_persists_partial_slots_when_worker_pool_exhausted(tmp_pa
     assert len(rec.manifest.slots) == 1
     assert (rec.root_dir / "slots/slot_00.png").is_file()
 
-    runs_api = client.get("/api/runs").json()
     assert any(r["run_id"] == saved_ev["run_id"] for r in runs_api["runs"])

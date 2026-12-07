@@ -20,7 +20,6 @@ from daedalus.evaluation import (
     MockClipScorer,
     OpenClipScorer,
     RemoteWorkerClipScorer,
-    ScoreWorkerPoolExhaustedError,
     aggregate_benchmark_scores,
     cosine_similarity,
     format_benchmark_ranking_table,
@@ -31,10 +30,6 @@ from daedalus.evaluation import (
 )
 from daedalus.inference import (
     MockAdapter,
-    WorkerEndpoint,
-    WorkerFailoverEvent,
-    WorkerPoolEntry,
-    WorkerPoolState,
     create_worker_app,
 )
 from daedalus.inference.records import ResolvedAdapter, ResolvedSlot
@@ -50,6 +45,15 @@ from daedalus.registry import (
     StyleAdapter,
 )
 from daedalus.runs import load_run, parse_benchmark_csv
+from daedalus.workers import (
+    WorkerEndpoint,
+    WorkerFailoverEvent,
+    WorkerPoolEntry,
+    WorkerPoolExhaustedError,
+    WorkerPoolState,
+    WorkerPoolStore,
+    encode_image_base64_png,
+)
 
 
 def _make_registry(tmp_path: Path | None = None) -> Registry:
@@ -516,17 +520,18 @@ def test_remote_worker_clip_scorer_fails_over_on_5xx_and_timeout(tmp_path: Path)
     assert scorer.pool_state.active_worker_id == "wrk-backup"
     assert len(calls) == 2
 
-    # When all Workers time out, ScoreWorkerPoolExhaustedError is raised cleanly
+    # When all Workers time out, unified WorkerPoolExhaustedError is raised cleanly
     def _timeout_handler(_request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("simulated timeout")
 
-    dead_scorer = RemoteWorkerClipScorer(
-        pool,
-        timeout_seconds=10.0,
-        client=httpx.Client(transport=httpx.MockTransport(_timeout_handler)),
-    )
-    with pytest.raises(ScoreWorkerPoolExhaustedError) as exc_info:
-        dead_scorer.score(score_req)
+    with httpx.Client(transport=httpx.MockTransport(_timeout_handler)) as dead_client:
+        dead_scorer = RemoteWorkerClipScorer(
+            pool,
+            timeout_seconds=10.0,
+            client=dead_client,
+        )
+        with pytest.raises(WorkerPoolExhaustedError) as exc_info:
+            dead_scorer.score(score_req)
     assert len(exc_info.value.failures) == 2
 
     # Satisfy typing for Any import usage
@@ -693,14 +698,7 @@ def test_remote_benchmark_shares_failover_pool_state_and_tracks_missing_centroid
 ) -> None:
     import json
 
-    from daedalus.inference import (
-        WorkerEndpoint,
-        WorkerPoolEntry,
-        WorkerPoolState,
-        create_worker_app,
-    )
     from daedalus.ui import StudioConfig, create_studio_app
-    from daedalus.ui.routers.workers import WorkerPoolStore
 
     registry = _make_registry(None)
     bench_cfg = _make_benchmark_config()
@@ -753,73 +751,70 @@ def test_remote_benchmark_shares_failover_pool_state_and_tracks_missing_centroid
         ),
         active_worker_id="w1",
     )
-    store = WorkerPoolStore(
-        initial_state=pool_state,
-        client_factory=lambda timeout: httpx.Client(
-            transport=httpx.MockTransport(_dispatch),
-            timeout=timeout,
-        ),
-    )
-
-    app = create_studio_app(
-        StudioConfig(
-            mode="local",
-            registry_path=reg_path,
-            runs_dir=tmp_path / "runs",
-            showcase_dir=tmp_path / "runs/showcase",
-        ),
-        registry=registry,
-        worker_pool=store,
-    )
-    client = TestClient(app)
-    resp = client.post("/api/benchmark/run", json={"suite_id": "benchmark_mini", "max_prompts": 1})
-    assert resp.status_code == 200
-    events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
-    assert events[-1]["event"] == "benchmark_saved"
-    # Worker 1 was hit ONCE during first /v1/generate, then deprioritized before /v1/score
-    assert w1_hits == ["/v1/generate"]
-    assert "/v1/score" in w2_hits
-    assert store.state.active_worker_id == "w2"
-
-    # Missing centroid adapters recorded in outcome & manifest metadata
-    assert set(events[0]["missing_centroid_adapters"]) == {
-        "pokemon-sdxl-lora",
-        "lol-splash-sdxl-lora",
-    }
-    saved_run = events[-1]["run"]
-    assert "pokemon-sdxl-lora" in saved_run["parameters"]["extra"]["missing_centroid_adapters"]
-
-    # Strength > 1.0 rejected consistently on /v1/score
-    from daedalus.evaluation.worker_routes import parse_score_request_payload
-    from daedalus.inference.worker import encode_image_base64_png
-
-    sample_b64 = encode_image_base64_png(Image.new("RGB", (16, 16), (10, 20, 30)))
-    with pytest.raises(EvaluationError, match=r"\[0\.0, 1\.0\]"):
-        parse_score_request_payload(
-            {
-                "image_png_base64": sample_b64,
-                "prompt": "test",
-                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
-            },
-            registry,
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        store = WorkerPoolStore(
+            initial_state=pool_state,
+            client=http_client,
         )
 
-    # Also verify RemoteWorkerClipScorer sets WorkerFailoverEvent.slot_index = None (never -1)
-    score_failovers: list[WorkerFailoverEvent] = []
-    scorer = RemoteWorkerClipScorer(
-        pool_state,
-        client_factory=lambda timeout: httpx.Client(
-            transport=httpx.MockTransport(_dispatch),
-            timeout=timeout,
-        ),
-        on_failover=score_failovers.append,
-    )
-    _ = scorer.score(
-        ClipScoreRequest(
-            image=Image.new("RGB", (16, 16), (10, 20, 30)),
-            prompt=bench_cfg.prompts[0].prompt,
+        app = create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=reg_path,
+                runs_dir=tmp_path / "runs",
+                showcase_dir=tmp_path / "runs/showcase",
+            ),
+            registry=registry,
+            worker_pool=store,
         )
-    )
+        client = TestClient(app)
+        resp = client.post(
+            "/api/benchmark/run",
+            json={"suite_id": "benchmark_mini", "max_prompts": 1},
+        )
+        assert resp.status_code == 200
+        events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        assert events[-1]["event"] == "benchmark_saved"
+        # Worker 1 was hit ONCE during first /v1/generate, then deprioritized before /v1/score
+        assert w1_hits == ["/v1/generate"]
+        assert "/v1/score" in w2_hits
+        assert store.state.active_worker_id == "w2"
+
+        # Missing centroid adapters recorded in outcome & manifest metadata
+        assert set(events[0]["missing_centroid_adapters"]) == {
+            "pokemon-sdxl-lora",
+            "lol-splash-sdxl-lora",
+        }
+        saved_run = events[-1]["run"]
+        assert "pokemon-sdxl-lora" in saved_run["parameters"]["extra"]["missing_centroid_adapters"]
+
+        # Strength > 1.0 rejected consistently on /v1/score
+        from daedalus.evaluation.worker_routes import parse_score_request_payload
+
+        sample_b64 = encode_image_base64_png(Image.new("RGB", (16, 16), (10, 20, 30)))
+        with pytest.raises(EvaluationError, match=r"\[0\.0, 1\.0\]"):
+            parse_score_request_payload(
+                {
+                    "image_png_base64": sample_b64,
+                    "prompt": "test",
+                    "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 1.5}],
+                },
+                registry,
+            )
+
+        # Also verify RemoteWorkerClipScorer sets WorkerFailoverEvent.slot_index = None (never -1)
+        score_failovers: list[WorkerFailoverEvent] = []
+        scorer = RemoteWorkerClipScorer(
+            pool_state,
+            client=http_client,
+            on_failover=score_failovers.append,
+        )
+        _ = scorer.score(
+            ClipScoreRequest(
+                image=Image.new("RGB", (16, 16), (10, 20, 30)),
+                prompt=bench_cfg.prompts[0].prompt,
+            )
+        )
     assert len(score_failovers) == 1
     assert score_failovers[0].slot_index is None
 
@@ -857,15 +852,8 @@ def test_studio_benchmark_persists_partial_cells_when_worker_pool_exhausted(
     """ADR-0003: partial Benchmark cells + aggregates must be saved before error on exhaustion."""
     import json
 
-    from daedalus.inference import (
-        WorkerEndpoint,
-        WorkerPoolEntry,
-        WorkerPoolState,
-        create_worker_app,
-    )
     from daedalus.runs import list_runs
     from daedalus.ui import StudioConfig, create_studio_app
-    from daedalus.ui.routers.workers import WorkerPoolStore
 
     registry = _make_registry(tmp_path)
     reg_path = tmp_path / "configs" / "registry.yaml"
@@ -914,32 +902,30 @@ def test_studio_benchmark_persists_partial_cells_when_worker_pool_exhausted(
         ),
         active_worker_id="w1",
     )
-    store = WorkerPoolStore(
-        initial_state=pool_state,
-        client_factory=lambda timeout: httpx.Client(
-            transport=httpx.MockTransport(_dispatch),
-            timeout=timeout,
-        ),
-    )
-
     runs_dir = tmp_path / "runs"
     showcase_dir = runs_dir / "showcase"
-    app = create_studio_app(
-        StudioConfig(
-            mode="local",
-            registry_path=reg_path,
-            runs_dir=runs_dir,
-            showcase_dir=showcase_dir,
-        ),
-        registry=registry,
-        worker_pool=store,
-    )
-    client = TestClient(app)
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        store = WorkerPoolStore(
+            initial_state=pool_state,
+            client=http_client,
+        )
 
-    resp = client.post(
-        "/api/benchmark/run",
-        json={"suite_id": "benchmark_partial", "max_prompts": 1},
-    )
+        app = create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=reg_path,
+                runs_dir=runs_dir,
+                showcase_dir=showcase_dir,
+            ),
+            registry=registry,
+            worker_pool=store,
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/benchmark/run",
+            json={"suite_id": "benchmark_partial", "max_prompts": 1},
+        )
     assert resp.status_code == 200
     events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
     event_types = [ev["event"] for ev in events]
@@ -1153,6 +1139,254 @@ def test_run_benchmark_injects_trigger_words_for_generation_but_scores_raw_promp
     )
     # CLIP text adherence scores every Slot against the exact neutral benchmark prompt
     assert all(prompt == raw_prompt for _label, prompt in seen_score_prompts)
+
+
+def test_stream_benchmark_and_save_run_complete_failover_vram_eviction_and_partial(
+    tmp_path: Path,
+) -> None:
+    from daedalus.evaluation import (
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkStartedEvent,
+        ClipScoreResult,
+        stream_benchmark_and_save_run,
+    )
+    from daedalus.inference import SdxlCudaAdapter, SlotGenerationRequest, SlotGenerationResult
+    from daedalus.workers import GpuBackendCache, WorkerFailure
+
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+
+    # 1. Complete run with GpuBackendCache VRAM eviction between SDXL generation and CLIP scoring
+    #    plus failover event draining via WorkerPoolStore.
+    lifecycle_trace: list[str] = []
+
+    class _TrackingSdxlAdapter(SdxlCudaAdapter):
+        def __init__(self, *, base_model: BaseModel) -> None:
+            super().__init__(base_model=base_model, worker_label="gpu-track")
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload_pipeline(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                lifecycle_trace.append("evict_sdxl")
+
+        def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
+            self._loaded = True
+            lifecycle_trace.append(f"gen:{request.slot.slot_index}")
+            return SlotGenerationResult(
+                slot=request.slot,
+                image=Image.new("RGB", (64, 64), (50 + request.slot.slot_index * 40, 100, 140)),
+                worker_label=self.label,
+            )
+
+    class _TrackingClipScorer(OpenClipScorer):
+        def __init__(self) -> None:
+            super().__init__()
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                lifecycle_trace.append("evict_clip")
+
+        def score(self, request: ClipScoreRequest) -> ClipScoreResult:
+            self._loaded = True
+            lifecycle_trace.append(f"score:{request.slot_label}")
+            return ClipScoreResult(
+                clip_text_score=0.32,
+                clip_style_score=0.28,
+                scorer_model="tracking-clip",
+            )
+
+    gpu_cache = GpuBackendCache(
+        adapter_factory=lambda bm: _TrackingSdxlAdapter(base_model=bm),
+        scorer_factory=_TrackingClipScorer,
+    )
+    tracking_adapter = gpu_cache.get_sdxl_adapter(registry.base_models[0])
+    tracking_scorer = gpu_cache.get_clip_scorer()
+
+    pool_store = WorkerPoolStore()
+    failover_injected = False
+
+    def _adapter_with_failover(req: SlotGenerationRequest) -> SlotGenerationResult:
+        nonlocal failover_injected
+        if not failover_injected and req.slot.slot_index == 1:
+            failover_injected = True
+            pool_store.record_failover(
+                WorkerFailoverEvent(
+                    from_worker_id="w1",
+                    from_worker_label="Worker 1",
+                    to_worker_id="w2",
+                    to_worker_label="Worker 2",
+                    reason="HTTP 502",
+                    slot_index=None,
+                )
+            )
+        return tracking_adapter.generate_slot(req)
+
+    complete_dir = tmp_path / "bench_complete"
+    complete_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _adapter_with_failover,
+            tracking_scorer,
+            runs_dir=complete_dir,
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="gpu",
+            worker_pool=pool_store,
+            gpu_cache=gpu_cache,
+        )
+    )
+    assert [type(ev) for ev in complete_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkFailoverEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkRunSavedEvent,
+    ]
+    # VRAM eviction interleaved cleanly: gen:0 -> evict_sdxl -> score -> evict_clip -> gen:1 ...
+    assert lifecycle_trace == [
+        "gen:0",
+        "evict_sdxl",
+        "score:SDXL Base",
+        "evict_clip",
+        "gen:1",
+        "evict_sdxl",
+        "score:Pokemon (0.8)",
+    ]
+    saved_complete = complete_events[-1]
+    assert isinstance(saved_complete, BenchmarkRunSavedEvent)
+    assert saved_complete.partial is False
+    assert saved_complete.completed_cells == 2
+    assert (saved_complete.record.root_dir / "benchmark/scores.csv").is_file()
+    assert (saved_complete.record.root_dir / "benchmark/scores.json").is_file()
+
+    # 2. Mid-suite WorkerPoolExhaustedError persists [Partial] Benchmark Run + scores before failure
+    gen_calls = 0
+
+    def _fail_on_third_cell(req: SlotGenerationRequest) -> SlotGenerationResult:
+        nonlocal gen_calls
+        gen_calls += 1
+        if gen_calls >= 3:
+            raise WorkerPoolExhaustedError(
+                (WorkerFailure("w1", "Worker 1", "http://w1.local", "tunnel dropped"),),
+                operation_label="Slot generation",
+            )
+        return SlotGenerationResult(
+            slot=req.slot,
+            image=Image.new("RGB", (64, 64), (70, 110, 150)),
+            worker_label="Worker 1",
+        )
+
+    partial_dir = tmp_path / "bench_partial"
+    partial_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _fail_on_third_cell,
+            MockClipScorer(),
+            runs_dir=partial_dir,
+            max_prompts=2,
+            slot_indices=[0, 1],
+            execution_mode="remote",
+        )
+    )
+    assert [type(ev) for ev in partial_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkCellCompletedEvent,
+        BenchmarkRunSavedEvent,
+        BenchmarkFailedEvent,
+    ]
+    partial_saved = partial_events[-2]
+    partial_failed = partial_events[-1]
+    assert isinstance(partial_saved, BenchmarkRunSavedEvent)
+    assert isinstance(partial_failed, BenchmarkFailedEvent)
+    assert partial_saved.partial is True
+    assert partial_saved.completed_cells == 2
+    assert partial_saved.total_cells == 4
+    assert partial_failed.partial_saved is True
+    assert partial_failed.saved_run_id == partial_saved.record.manifest.run_id
+    assert "tunnel dropped" in partial_failed.detail
+
+    reloaded_partial = load_run(partial_saved.record.root_dir)
+    assert reloaded_partial.manifest.title.startswith("[Partial]")
+    assert reloaded_partial.manifest.benchmark is not None
+    assert len(reloaded_partial.manifest.benchmark.rows) == 2
+    assert (reloaded_partial.root_dir / "benchmark/scores.csv").is_file()
+    assert (reloaded_partial.root_dir / "benchmark/scores.json").is_file()
+
+    # 3. Immediate failure on cell 1 persists nothing (partial_saved=False)
+    def _fail_cell_one(_req: SlotGenerationRequest) -> SlotGenerationResult:
+        raise WorkerPoolExhaustedError(
+            (WorkerFailure("w1", "Worker 1", "http://w1.local", "unreachable"),),
+            operation_label="Slot generation",
+        )
+
+    zero_dir = tmp_path / "bench_zero"
+    zero_events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            _fail_cell_one,
+            MockClipScorer(),
+            runs_dir=zero_dir,
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="remote",
+        )
+    )
+    assert [type(ev) for ev in zero_events] == [
+        BenchmarkStartedEvent,
+        BenchmarkFailedEvent,
+    ]
+    zero_failed = zero_events[-1]
+    assert isinstance(zero_failed, BenchmarkFailedEvent)
+    assert zero_failed.partial_saved is False
+    assert zero_failed.saved_run_id is None
+    assert zero_failed.completed_cells == 0
+    assert not zero_dir.exists() or list(zero_dir.iterdir()) == []
+
+
+def test_stream_benchmark_corrupt_centroid_emits_failed_event_cleanly(tmp_path: Path) -> None:
+    """S5 regression: corrupt centroid JSON yields BenchmarkFailedEvent instead of crashing."""
+    from daedalus.evaluation import BenchmarkFailedEvent, stream_benchmark_and_save_run
+
+    registry = _make_registry(tmp_path)
+    (tmp_path / "pokemon_centroid.json").write_text("{not valid json!!!", encoding="utf-8")
+    config = _make_benchmark_config()
+
+    events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            MockAdapter(canvas_size=64),
+            MockClipScorer(),
+            runs_dir=tmp_path / "runs",
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="mock",
+        )
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], BenchmarkFailedEvent)
+    assert events[0].partial_saved is False
+    assert events[0].completed_cells == 0
+    assert events[0].detail
+
 
 
 

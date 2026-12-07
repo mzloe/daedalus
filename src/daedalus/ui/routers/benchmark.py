@@ -11,26 +11,22 @@ from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 
 from daedalus.evaluation import (
-    BenchmarkCellResult,
-    BenchmarkRunOutcome,
+    BenchmarkCellCompletedEvent,
+    BenchmarkFailoverEvent,
+    BenchmarkRunSavedEvent,
     BenchmarkSlotAggregate,
+    BenchmarkStartedEvent,
+    BenchmarkStreamEvent,
     ClipScorer,
     EvaluationError,
-    aggregate_benchmark_scores,
-    find_missing_suite_centroids,
-    load_suite_centroids,
     resolve_benchmark_slots,
     resolve_centroid_base_dir,
-    run_benchmark_stream,
-    save_benchmark_outcome,
     select_benchmark_slots,
+    stream_benchmark_and_save_run,
 )
 from daedalus.inference import (
     InferenceAdapter,
-    InferenceError,
     SlotGenerator,
-    WorkerFailoverEvent,
-    utc_now_iso,
 )
 from daedalus.registry import (
     BenchmarkConfig,
@@ -39,17 +35,20 @@ from daedalus.registry import (
     load_benchmark_config,
     validate_benchmark_against_registry,
 )
-from daedalus.runs import RunPersistenceError
 from daedalus.ui.presenter import serialize_run_detail, serialize_run_summary
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
-    GpuBackendCache,
-    image_to_png_data_url,
     ndjson_line,
+    probe_benchmark_availability,
     resolve_benchmark_backends,
     serialize_failover_event,
 )
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import (
+    GpuBackendCache,
+    WorkerFailoverEvent,
+    WorkerPoolStore,
+    image_to_png_data_url,
+)
 
 
 def _benchmark_config_dirs(config: StudioConfig) -> tuple[Path, ...]:
@@ -175,6 +174,75 @@ def serialize_aggregates(
     ]
 
 
+def _serialize_benchmark_event(
+    event: BenchmarkStreamEvent,
+    *,
+    suite_id: str,
+    suite_path: Path,
+) -> dict[str, object]:
+    """Serialize a domain BenchmarkStreamEvent into the Studio NDJSON wire format."""
+    if isinstance(event, BenchmarkStartedEvent):
+        return {
+            "event": "benchmark_started",
+            "suite": serialize_benchmark_suite(suite_id, suite_path, event.config),
+            "mode": event.execution_mode,
+            "scorer_model": event.scorer_model,
+            "total_prompts": event.total_prompts,
+            "total_slots": event.total_slots,
+            "total_cells": event.total_cells,
+            "missing_centroid_adapters": list(event.missing_centroid_adapters),
+        }
+    if isinstance(event, BenchmarkFailoverEvent):
+        return serialize_failover_event(event.failover, include_slot_index=False)
+    if isinstance(event, BenchmarkCellCompletedEvent):
+        cell = event.cell
+        return {
+            "event": "cell_completed",
+            "prompt_index": cell.prompt_index,
+            "prompt_id": cell.prompt_id,
+            "prompt": cell.prompt,
+            "category": cell.category,
+            "slot_index": cell.slot_index,
+            "slot_label": cell.slot.label,
+            "clip_text_score": round(cell.clip_text_score, 6),
+            "clip_style_score": (
+                None if cell.clip_style_score is None else round(cell.clip_style_score, 6)
+            ),
+            "generation_seconds": round(cell.generation_seconds, 3),
+            "scoring_seconds": round(cell.scoring_seconds, 4),
+            "worker_label": cell.worker_label,
+            "scorer_model": cell.scorer_model,
+            "completed_cells": event.completed_cells,
+            "total_cells": event.total_cells,
+            "total_prompts": event.total_prompts,
+            "total_slots": event.total_slots,
+            "image_data_url": image_to_png_data_url(cell.image),
+            "partial_aggregates": serialize_aggregates(event.partial_aggregates),
+        }
+    if isinstance(event, BenchmarkRunSavedEvent):
+        return {
+            "event": "benchmark_saved",
+            "run_id": event.record.manifest.run_id,
+            "partial": event.partial,
+            "completed_cells": event.completed_cells,
+            "total_cells": event.total_cells,
+            "scorer_model": event.outcome.scorer_model,
+            "missing_centroid_adapters": list(event.outcome.missing_centroid_adapters),
+            "aggregates": serialize_aggregates(event.outcome.aggregates),
+            "run": serialize_run_detail(event.record),
+            "summary": serialize_run_summary(event.record),
+        }
+    return {
+        "event": "error",
+        "detail": event.detail,
+        "completed_cells": event.completed_cells,
+        "total_cells": event.total_cells,
+        "saved_run_id": event.saved_run_id,
+        "partial_saved": event.partial_saved,
+        "partial_save_error": event.partial_save_error,
+    }
+
+
 def create_benchmark_router(
     config: StudioConfig,
     registry: Registry,
@@ -191,17 +259,12 @@ def create_benchmark_router(
     @router.get("/suites")
     def api_list_suites() -> dict[str, object]:
         suites = discover_benchmark_suites(config, registry)
-        probe_slots = resolve_benchmark_slots(suites[0][2], registry) if suites else ()
-        resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
-            resolve_benchmark_backends(
-                config,
-                registry,
-                slots=probe_slots,
-                override_adapter=adapter,
-                override_scorer=scorer,
-                worker_pool=worker_pool,
-                gpu_cache=backend_cache,
-            )
+        execution_available, effective_mode, unavailable_reason = probe_benchmark_availability(
+            config,
+            registry,
+            override_adapter=adapter,
+            override_scorer=scorer,
+            worker_pool=worker_pool,
         )
         return {
             "suites": [
@@ -209,7 +272,7 @@ def create_benchmark_router(
                 for suite_id, path, bench_cfg in suites
             ],
             "mode": effective_mode,
-            "execution_available": resolved_adapter is not None and resolved_scorer is not None,
+            "execution_available": execution_available,
             "unavailable_reason": unavailable_reason,
         }
 
@@ -288,7 +351,7 @@ def create_benchmark_router(
         )
         slots = resolve_benchmark_slots(effective_cfg, registry)
 
-        failover_events: list[WorkerFailoverEvent] = []
+        request_failovers: list[WorkerFailoverEvent] = []
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
             resolve_benchmark_backends(
                 config,
@@ -298,7 +361,7 @@ def create_benchmark_router(
                 override_scorer=scorer,
                 worker_pool=worker_pool,
                 gpu_cache=backend_cache,
-                failover_sink=failover_events,
+                failover_sink=request_failovers,
             )
         )
         if resolved_adapter is None or resolved_scorer is None:
@@ -309,187 +372,37 @@ def create_benchmark_router(
             )
 
         centroid_base_dir = resolve_centroid_base_dir(config.registry_path)
-        loaded_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-        missing_centroids = find_missing_suite_centroids(slots, loaded_centroids)
-        total_prompts = len(effective_cfg.prompts)
-        total_slots = len(slots)
-        total_cells = total_prompts * total_slots
+
+        def _drain_request_failovers() -> tuple[WorkerFailoverEvent, ...]:
+            if not request_failovers:
+                return ()
+            drained = tuple(request_failovers)
+            request_failovers.clear()
+            return drained
+
+        use_request_sink = adapter is None and scorer is None and effective_mode == "remote"
 
         def _event_stream() -> Iterator[str]:
-            yield ndjson_line(
-                {
-                    "event": "benchmark_started",
-                    "suite": serialize_benchmark_suite(suite_id, suite_path, effective_cfg),
-                    "mode": effective_mode,
-                    "scorer_model": resolved_scorer.model_name,
-                    "total_prompts": total_prompts,
-                    "total_slots": total_slots,
-                    "total_cells": total_cells,
-                    "missing_centroid_adapters": list(missing_centroids),
-                }
-            )
-
-            collected: list[BenchmarkCellResult] = []
-            emitted_failovers = 0
-            try:
-                for progress in run_benchmark_stream(
-                    effective_cfg,
-                    registry,
-                    resolved_adapter,
-                    resolved_scorer,
-                    centroids=loaded_centroids,
-                    merge_suite_centroids=False,
-                ):
-                    while emitted_failovers < len(failover_events):
-                        fo = failover_events[emitted_failovers]
-                        emitted_failovers += 1
-                        yield ndjson_line(serialize_failover_event(fo, include_slot_index=False))
-
-                    cell = progress.cell
-                    collected.append(cell)
-                    partial_aggs = aggregate_benchmark_scores(collected)
-                    yield ndjson_line(
-                        {
-                            "event": "cell_completed",
-                            "prompt_index": cell.prompt_index,
-                            "prompt_id": cell.prompt_id,
-                            "prompt": cell.prompt,
-                            "category": cell.category,
-                            "slot_index": cell.slot_index,
-                            "slot_label": cell.slot.label,
-                            "clip_text_score": round(cell.clip_text_score, 6),
-                            "clip_style_score": (
-                                None
-                                if cell.clip_style_score is None
-                                else round(cell.clip_style_score, 6)
-                            ),
-                            "generation_seconds": round(cell.generation_seconds, 3),
-                            "scoring_seconds": round(cell.scoring_seconds, 4),
-                            "worker_label": cell.worker_label,
-                            "scorer_model": cell.scorer_model,
-                            "completed_cells": progress.completed_cells,
-                            "total_cells": progress.total_cells,
-                            "total_prompts": progress.total_prompts,
-                            "total_slots": progress.total_slots,
-                            "image_data_url": image_to_png_data_url(cell.image),
-                            "partial_aggregates": serialize_aggregates(partial_aggs),
-                        }
+            for event in stream_benchmark_and_save_run(
+                effective_cfg,
+                registry,
+                resolved_adapter,
+                resolved_scorer,
+                runs_dir=config.runs_dir,
+                centroid_base_dir=centroid_base_dir,
+                execution_mode=effective_mode,
+                origin="local",
+                worker_pool=None if use_request_sink else worker_pool,
+                drain_failovers=_drain_request_failovers if use_request_sink else None,
+                gpu_cache=backend_cache if effective_mode == "gpu" else None,
+            ):
+                yield ndjson_line(
+                    _serialize_benchmark_event(
+                        event,
+                        suite_id=suite_id,
+                        suite_path=suite_path,
                     )
-
-                final_aggs = aggregate_benchmark_scores(collected)
-                scorer_model = (
-                    collected[-1].scorer_model if collected else resolved_scorer.model_name
                 )
-                outcome = BenchmarkRunOutcome(
-                    config=effective_cfg,
-                    slots=slots,
-                    cells=tuple(collected),
-                    aggregates=final_aggs,
-                    execution_mode=effective_mode,
-                    scorer_model=scorer_model,
-                    created_at=utc_now_iso(),
-                    missing_centroid_adapters=missing_centroids,
-                )
-            except (EvaluationError, InferenceError) as exc:
-                while emitted_failovers < len(failover_events):
-                    fo = failover_events[emitted_failovers]
-                    emitted_failovers += 1
-                    yield ndjson_line(serialize_failover_event(fo, include_slot_index=False))
-
-                saved_partial_run_id: str | None = None
-                partial_save_error: str | None = None
-                if collected:
-                    try:
-                        partial_aggs = aggregate_benchmark_scores(collected)
-                        scorer_model = collected[-1].scorer_model or resolved_scorer.model_name
-                        partial_title = f"[Partial] CLIP Benchmark: {effective_cfg.name}"
-                        partial_notes = (
-                            f"Partial Benchmark ({len(collected)}/{total_cells} cells completed): "
-                            f"{exc}"
-                        )
-                        partial_outcome = BenchmarkRunOutcome(
-                            config=effective_cfg,
-                            slots=slots,
-                            cells=tuple(collected),
-                            aggregates=partial_aggs,
-                            execution_mode=effective_mode,
-                            scorer_model=scorer_model,
-                            created_at=utc_now_iso(),
-                            missing_centroid_adapters=missing_centroids,
-                        )
-                        saved_partial = save_benchmark_outcome(
-                            partial_outcome,
-                            runs_dir=config.runs_dir,
-                            title=partial_title,
-                            notes=partial_notes,
-                            origin="local",
-                        )
-                        saved_partial_run_id = saved_partial.manifest.run_id
-                        yield ndjson_line(
-                            {
-                                "event": "benchmark_saved",
-                                "run_id": saved_partial_run_id,
-                                "partial": True,
-                                "completed_cells": len(collected),
-                                "total_cells": total_cells,
-                                "scorer_model": scorer_model,
-                                "missing_centroid_adapters": list(missing_centroids),
-                                "aggregates": serialize_aggregates(partial_aggs),
-                                "run": serialize_run_detail(saved_partial),
-                                "summary": serialize_run_summary(saved_partial),
-                            }
-                        )
-                    except (RunPersistenceError, OSError) as save_exc:
-                        saved_partial_run_id = None
-                        partial_save_error = str(save_exc)
-
-                yield ndjson_line(
-                    {
-                        "event": "error",
-                        "detail": str(exc),
-                        "completed_cells": len(collected),
-                        "total_cells": total_cells,
-                        "saved_run_id": saved_partial_run_id,
-                        "partial_saved": saved_partial_run_id is not None,
-                        "partial_save_error": partial_save_error,
-                    }
-                )
-                return
-
-            try:
-                saved_record = save_benchmark_outcome(
-                    outcome,
-                    runs_dir=config.runs_dir,
-                    origin="local",
-                )
-            except (RunPersistenceError, OSError) as save_exc:
-                yield ndjson_line(
-                    {
-                        "event": "error",
-                        "detail": f"All {total_cells} Benchmark cells completed, but saving Run "
-                        f"failed: {save_exc}",
-                        "completed_cells": len(collected),
-                        "total_cells": total_cells,
-                        "saved_run_id": None,
-                        "partial_saved": False,
-                    }
-                )
-                return
-
-            yield ndjson_line(
-                {
-                    "event": "benchmark_saved",
-                    "run_id": saved_record.manifest.run_id,
-                    "partial": False,
-                    "completed_cells": len(collected),
-                    "total_cells": total_cells,
-                    "scorer_model": scorer_model,
-                    "missing_centroid_adapters": list(missing_centroids),
-                    "aggregates": serialize_aggregates(final_aggs),
-                    "run": serialize_run_detail(saved_record),
-                    "summary": serialize_run_summary(saved_record),
-                }
-            )
 
         return StreamingResponse(
             _event_stream(),

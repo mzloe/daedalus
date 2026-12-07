@@ -37,11 +37,11 @@ from daedalus.ui.routers.benchmark import create_benchmark_router
 from daedalus.ui.routers.compare import create_compare_router
 from daedalus.ui.routers.ddpm import create_ddpm_router
 from daedalus.ui.routers.workers import (
-    WorkerPoolStore,
     create_workers_router,
     resolve_live_worker_status,
     serialize_worker_pool,
 )
+from daedalus.workers import GpuBackendCache, WorkerPoolStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -96,17 +96,20 @@ def create_studio_app(
     *,
     extension_routers: Mapping[StudioExtensionSlot, APIRouter] | None = None,
     worker_pool: WorkerPoolStore | None = None,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> FastAPI:
     """Create the thin FastAPI application serving Daedalus Studio UI and Run APIs."""
     resolved_registry = (
         registry if registry is not None else load_registry(config.registry_path)
     )
     pool_store = worker_pool if worker_pool is not None else WorkerPoolStore()
+    backend_cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
 
     app = _build_fastapi_instance()
     app.state.studio_config = config
     app.state.registry = resolved_registry
     app.state.worker_pool = pool_store
+    app.state.gpu_cache = backend_cache
     app.state.extension_prefixes = dict(STUDIO_EXTENSION_PREFIXES)
 
     def _load_current_runs() -> tuple[Any, ...]:
@@ -232,9 +235,19 @@ def create_studio_app(
     # #7 (workers), #8 (benchmark). Explicit extension_routers take precedence.
     mounted_routers: dict[StudioExtensionSlot, APIRouter] = {
         "ddpm": create_ddpm_router(config, resolved_registry, worker_pool=pool_store),
-        "compare": create_compare_router(config, resolved_registry, worker_pool=pool_store),
+        "compare": create_compare_router(
+            config,
+            resolved_registry,
+            worker_pool=pool_store,
+            gpu_cache=backend_cache,
+        ),
         "workers": create_workers_router(config, pool_store),
-        "benchmark": create_benchmark_router(config, resolved_registry, worker_pool=pool_store),
+        "benchmark": create_benchmark_router(
+            config,
+            resolved_registry,
+            worker_pool=pool_store,
+            gpu_cache=backend_cache,
+        ),
     }
     if extension_routers:
         mounted_routers.update(extension_routers)

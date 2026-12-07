@@ -760,7 +760,7 @@ def test_parse_ddpm_sample_result_rejects_malformed_metadata(
     from PIL import Image
 
     from daedalus.ddpm import parse_ddpm_sample_result
-    from daedalus.inference.worker import encode_image_base64_png
+    from daedalus.workers import encode_image_base64_png
 
     png_b64 = encode_image_base64_png(Image.new("RGB", (16, 16), (10, 20, 30)))
     metadata: dict[str, object] = {
@@ -824,7 +824,7 @@ def test_resolve_worker_checkpoint_path_downloads_from_hf_and_prefers_local(
         return str(downloaded_file)
 
     fake_hub = types.SimpleNamespace(hf_hub_download=_fake_download)
-    monkeypatch.setattr("daedalus.ddpm.worker_io.importlib.import_module", lambda name: fake_hub)
+    monkeypatch.setattr("daedalus.ddpm.checkpoint.importlib.import_module", lambda name: fake_hub)
 
     resolved_hf = resolve_worker_checkpoint_path(entry, base_dir=tmp_path)
     assert resolved_hf == downloaded_file.resolve()
@@ -888,16 +888,20 @@ def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> N
     import httpx
     from fastapi.testclient import TestClient
 
-    from daedalus.ddpm import DdpmSampleOptions, compare_remote_checkpoints_and_save_run
-    from daedalus.inference import (
+    from daedalus.ddpm import (
+        DdpmSampleOptions,
+        RemoteDdpmSampler,
+        sample_checkpoints_and_save_run,
+    )
+    from daedalus.inference import create_worker_app
+    from daedalus.registry import load_registry
+    from daedalus.runs import load_run
+    from daedalus.workers import (
         WorkerEndpoint,
         WorkerFailoverEvent,
         WorkerPoolEntry,
         WorkerPoolState,
-        create_worker_app,
     )
-    from daedalus.registry import load_registry
-    from daedalus.runs import load_run
 
     registry = load_registry("configs/registry.yaml")
     worker_app = create_worker_app(
@@ -940,14 +944,18 @@ def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> N
     failovers: list[WorkerFailoverEvent] = []
     opts = DdpmSampleOptions(ddim_steps=10, seed=42, grid_size="2x2", capture_strip=True)
     with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
-        record, results, updated_pool = compare_remote_checkpoints_and_save_run(
-            ["ddpm-sprites-e05", "ddpm-sprites-e50"],
-            pool_state=pool,
-            runs_dir=tmp_path / "remote_runs",
-            options=opts,
+        remote_sampler = RemoteDdpmSampler(
+            pool,
             client=http_client,
             on_failover=failovers.append,
         )
+        record, results = sample_checkpoints_and_save_run(
+            ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+            remote_sampler,
+            runs_dir=tmp_path / "remote_runs",
+            options=opts,
+        )
+        updated_pool = remote_sampler.pool_state
 
     assert len(failovers) == 1
     assert updated_pool.active_worker_id == "w2"
@@ -963,15 +971,16 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
     import httpx
     from fastapi.testclient import TestClient
 
-    from daedalus.inference import (
+    from daedalus.inference import create_worker_app
+    from daedalus.registry import load_registry
+    from daedalus.ui import StudioConfig, create_studio_app
+    from daedalus.workers import (
         WorkerEndpoint,
         WorkerHealth,
         WorkerPoolEntry,
         WorkerPoolState,
-        create_worker_app,
+        WorkerPoolStore,
     )
-    from daedalus.registry import load_registry
-    from daedalus.ui import StudioConfig, WorkerPoolStore, create_studio_app
 
     registry = load_registry("configs/registry.yaml")
     worker_app = create_worker_app(
@@ -1041,63 +1050,61 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
         ),
         active_worker_id="w2",
     )
-    store = WorkerPoolStore(
-        initial_state=healthy_pool,
-        client_factory=lambda timeout: httpx.Client(
-            transport=httpx.MockTransport(_dispatch),
-            timeout=timeout,
-        ),
-    )
-    studio_app = create_studio_app(
-        StudioConfig(
-            mode="local",
-            registry_path=Path("configs/registry.yaml"),
-            runs_dir=tmp_path / "studio_runs",
-            showcase_dir=tmp_path / "studio_runs" / "showcase",
-        ),
-        registry=registry_with_local,
-        worker_pool=store,
-    )
-    studio_client = TestClient(studio_app)
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        store = WorkerPoolStore(
+            initial_state=healthy_pool,
+            client=http_client,
+        )
+        studio_app = create_studio_app(
+            StudioConfig(
+                mode="local",
+                registry_path=Path("configs/registry.yaml"),
+                runs_dir=tmp_path / "studio_runs",
+                showcase_dir=tmp_path / "studio_runs" / "showcase",
+            ),
+            registry=registry_with_local,
+            worker_pool=store,
+        )
+        studio_client = TestClient(studio_app)
 
-    list_resp = studio_client.get("/api/ddpm/checkpoints")
-    assert list_resp.status_code == 200
-    list_data = list_resp.json()
-    assert list_data["worker_connected"] is True
-    assert list_data["remote_available_count"] == expected_hf_count
-    by_id = {c["id"]: c for c in list_data["checkpoints"]}
-    assert by_id["ddpm-fashion-e30"]["remote_available"] is True
-    assert by_id["ddpm-fashion-e30"]["selectable_on_worker"] is True
-    assert by_id["ddpm-local-only-e01"]["remote_available"] is False
-    assert by_id["ddpm-local-only-e01"]["selectable_on_worker"] is False
+        list_resp = studio_client.get("/api/ddpm/checkpoints")
+        assert list_resp.status_code == 200
+        list_data = list_resp.json()
+        assert list_data["worker_connected"] is True
+        assert list_data["remote_available_count"] == expected_hf_count
+        by_id = {c["id"]: c for c in list_data["checkpoints"]}
+        assert by_id["ddpm-fashion-e30"]["remote_available"] is True
+        assert by_id["ddpm-fashion-e30"]["selectable_on_worker"] is True
+        assert by_id["ddpm-local-only-e01"]["remote_available"] is False
+        assert by_id["ddpm-local-only-e01"]["selectable_on_worker"] is False
 
-    # Local-only checkpoint rejected on execution_target="remote" with 400
-    local_on_remote = studio_client.post(
-        "/api/ddpm/compare",
-        json={
-            "checkpoint_ids": ["ddpm-local-only-e01"],
-            "execution_target": "remote",
-        },
-    )
-    assert local_on_remote.status_code == 400
+        # Local-only checkpoint rejected on execution_target="remote" with 400
+        local_on_remote = studio_client.post(
+            "/api/ddpm/compare",
+            json={
+                "checkpoint_ids": ["ddpm-local-only-e01"],
+                "execution_target": "remote",
+            },
+        )
+        assert local_on_remote.status_code == 400
 
-    # HF checkpoints succeed on execution_target="remote"
-    cmp_resp = studio_client.post(
-        "/api/ddpm/compare",
-        json={
-            "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
-            "seed": 42,
-            "ddim_steps": 10,
-            "grid_size": "2x2",
-            "capture_strip": True,
-            "execution_target": "remote",
-        },
-    )
-    assert cmp_resp.status_code == 200
-    cmp_data = cmp_resp.json()
-    assert cmp_data["parameters"]["execution_mode"] == "remote"
-    assert len(cmp_data["slots"]) == 2
-    assert all(s["worker_label"] == "Backup T4" for s in cmp_data["slots"])
+        # HF checkpoints succeed on execution_target="remote"
+        cmp_resp = studio_client.post(
+            "/api/ddpm/compare",
+            json={
+                "checkpoint_ids": ["ddpm-sprites-e05", "ddpm-sprites-e50"],
+                "seed": 42,
+                "ddim_steps": 10,
+                "grid_size": "2x2",
+                "capture_strip": True,
+                "execution_target": "remote",
+            },
+        )
+        assert cmp_resp.status_code == 200
+        cmp_data = cmp_resp.json()
+        assert cmp_data["parameters"]["execution_mode"] == "remote"
+        assert len(cmp_data["slots"]) == 2
+        assert all(s["worker_label"] == "Backup T4" for s in cmp_data["slots"])
 
     # Empty Worker Pool rejects execution_target="remote" cleanly with 503
     no_worker_client = TestClient(
@@ -1119,4 +1126,147 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
         },
     )
     assert no_worker_resp.status_code == 503
+
+
+def test_unified_ddpm_sampler_seam_local_mock_and_remote(tmp_path: Path) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from daedalus.ddpm import (
+        DdpmSampleOptions,
+        DdpmSampler,
+        LocalDdpmSampler,
+        MockDdpmSampler,
+        RemoteDdpmSampler,
+        ScratchCheckpointMeta,
+        resolve_checkpoint_base_dir,
+        sample_checkpoints_and_save_run,
+        save_scratch_checkpoint,
+    )
+    from daedalus.inference import create_worker_app
+    from daedalus.registry import load_registry
+    from daedalus.workers import WorkerEndpoint, WorkerPoolEntry, WorkerPoolState, WorkerPoolStore
+
+    # resolve_checkpoint_base_dir resolves repo root from configs/registry.yaml or sibling dir
+    configs_reg = tmp_path / "repo" / "configs" / "registry.yaml"
+    configs_reg.parent.mkdir(parents=True)
+    configs_reg.write_text("", encoding="utf-8")
+    assert resolve_checkpoint_base_dir(configs_reg) == (tmp_path / "repo").resolve()
+    custom_reg = tmp_path / "custom" / "registry.yaml"
+    custom_reg.parent.mkdir(parents=True)
+    custom_reg.write_text("", encoding="utf-8")
+    assert resolve_checkpoint_base_dir(custom_reg) == (tmp_path / "custom").resolve()
+
+    # 1. LocalDdpmSampler adapter over a real .pt Scratch Checkpoint
+    ckpt_path = tmp_path / "local_e02.pt"
+    model = DdpmUNet(in_channels=1, base_channels=8)
+    save_scratch_checkpoint(
+        ckpt_path,
+        model=model,
+        meta=ScratchCheckpointMeta(
+            in_channels=1,
+            image_size=16,
+            base_channels=8,
+            noise_schedule="cosine",
+            timesteps=20,
+            epoch=2,
+            dataset="fashion_mnist",
+            loss=0.12,
+            name="Fashion Local E2",
+        ),
+    )
+    local_sampler = LocalDdpmSampler(
+        checkpoint_paths={"fashion-e02": ckpt_path},
+        labels={"fashion-e02": "Fashion Local E2"},
+        device="cpu",
+    )
+    assert isinstance(local_sampler, DdpmSampler)
+    assert local_sampler.execution_mode == "local"
+
+    opts = DdpmSampleOptions(ddim_steps=4, seed=77, grid_size="1x1", capture_strip=True)
+    local_run, local_results = sample_checkpoints_and_save_run(
+        ["fashion-e02"],
+        local_sampler,
+        runs_dir=tmp_path / "runs_local",
+        options=opts,
+    )
+    assert len(local_results) == 1
+    assert local_results[0].device == "cpu"
+    assert local_results[0].worker_label == "local-cpu"
+    assert local_results[0].strip_image is not None
+    assert local_run.manifest.parameters.execution_mode == "local"
+
+    # 2. MockDdpmSampler adapter over Registry entries (no weights required)
+    registry = load_registry("configs/registry.yaml")
+    mock_sampler = MockDdpmSampler(registry, worker_label="mock-seam")
+    assert isinstance(mock_sampler, DdpmSampler)
+    assert mock_sampler.execution_mode == "local"
+
+    mock_run, mock_results = sample_checkpoints_and_save_run(
+        ["ddpm-sprites-e05"],
+        mock_sampler,
+        runs_dir=tmp_path / "runs_mock",
+        options=opts,
+    )
+    assert len(mock_results) == 1
+    assert mock_results[0].device == "mock"
+    assert mock_results[0].worker_label == "mock-seam"
+    assert mock_results[0].meta.loss is None
+    assert mock_run.manifest.parameters.execution_mode == "local"
+
+    # 3. RemoteDdpmSampler adapter over WorkerPoolStore + explicit httpx.Client
+    worker_app = create_worker_app(
+        registry=registry,
+        token="seam-token",
+        mock=True,
+        worker_label="Seam T4",
+    )
+    worker_client = TestClient(worker_app)
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        res = worker_client.request(
+            request.method,
+            request.url.path,
+            content=request.content,
+            headers=dict(request.headers),
+        )
+        return httpx.Response(
+            status_code=res.status_code,
+            headers=dict(res.headers),
+            content=res.content,
+            request=request,
+        )
+
+    pool_store = WorkerPoolStore(
+        initial_state=WorkerPoolState(
+            entries=(
+                WorkerPoolEntry(
+                    endpoint=WorkerEndpoint(
+                        "w-seam", "http://seam-worker.local", "seam-token", "Seam T4"
+                    )
+                ),
+            ),
+            active_worker_id="w-seam",
+        )
+    )
+    with httpx.Client(transport=httpx.MockTransport(_dispatch)) as http_client:
+        remote_sampler = RemoteDdpmSampler(pool_store, client=http_client)
+        assert isinstance(remote_sampler, DdpmSampler)
+        assert remote_sampler.execution_mode == "remote"
+
+        remote_run, remote_results = sample_checkpoints_and_save_run(
+            ["ddpm-sprites-e05"],
+            remote_sampler,
+            runs_dir=tmp_path / "runs_remote",
+            options=opts,
+        )
+        assert len(remote_results) == 1
+        assert remote_results[0].worker_label == "Seam T4"
+        assert remote_run.manifest.parameters.execution_mode == "remote"
+        assert ("compute_target", "remote") in remote_run.manifest.parameters.extra
+
+    # Empty WorkerPoolStore surfaces DdpmError cleanly from RemoteDdpmSampler
+    empty_remote = RemoteDdpmSampler(WorkerPoolStore())
+    with pytest.raises(DdpmError, match="No remote GPU Workers"):
+        empty_remote.sample("ddpm-sprites-e05", opts)
 

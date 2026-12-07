@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from typing import Literal
 from urllib.parse import quote
 
+from daedalus.inference.planner import format_slot_label
+from daedalus.inference.records import ResolvedAdapter
 from daedalus.registry import Registry
 from daedalus.runs import (
     RunOrigin,
@@ -171,19 +173,6 @@ def build_run_asset_url(
     return base
 
 
-def _short_adapter_label(name: str, strength: float) -> str:
-    lower = name.lower()
-    if "pokemon" in lower:
-        short = "Pokemon"
-    elif "league" in lower or "lol" in lower:
-        short = "LoL Splash"
-    elif "anime" in lower:
-        short = "Anime"
-    else:
-        short = name.split(" ")[0]
-    return f"{short} · {strength:g}"
-
-
 def build_default_slots(registry: Registry) -> tuple[DefaultSlotSpec, ...]:
     """Derive clean default Comparison Slots from the loaded Registry."""
     if not registry.base_models:
@@ -192,7 +181,7 @@ def build_default_slots(registry: Registry) -> tuple[DefaultSlotSpec, ...]:
     slots: list[DefaultSlotSpec] = [
         DefaultSlotSpec(
             slot_index=0,
-            label="SDXL Base" if primary_base.architecture == "sdxl" else primary_base.name,
+            label=format_slot_label(primary_base, ()),
             base_model_id=primary_base.id,
             adapters=(),
         )
@@ -204,7 +193,10 @@ def build_default_slots(registry: Registry) -> tuple[DefaultSlotSpec, ...]:
         slots.append(
             DefaultSlotSpec(
                 slot_index=idx,
-                label=_short_adapter_label(adapter.name, adapter.default_strength),
+                label=format_slot_label(
+                    primary_base,
+                    (ResolvedAdapter(adapter=adapter, strength=adapter.default_strength),),
+                ),
                 base_model_id=primary_base.id,
                 adapters=(
                     SlotAdapterDraft(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,11 +17,18 @@ from daedalus.evaluation.metrics import (
     select_benchmark_slots,
 )
 from daedalus.evaluation.records import (
+    BenchmarkCellCompletedEvent,
     BenchmarkCellResult,
+    BenchmarkFailedEvent,
+    BenchmarkFailoverEvent,
     BenchmarkProgressEvent,
     BenchmarkRunOutcome,
+    BenchmarkRunSavedEvent,
+    BenchmarkStartedEvent,
+    BenchmarkStreamEvent,
     ClipScorer,
     ClipScoreRequest,
+    ClipScoreResult,
     EvaluationError,
 )
 from daedalus.inference.engine import SlotGenerator
@@ -46,6 +53,7 @@ from daedalus.runs import (
     RunManifest,
     RunOrigin,
     RunParameters,
+    RunPersistenceError,
     RunRecord,
     RunSlotConfig,
     RunSlotOutput,
@@ -53,6 +61,15 @@ from daedalus.runs import (
     resolve_run_asset,
     save_run,
 )
+from daedalus.workers import (
+    GpuBackendCache,
+    WorkerFailoverEvent,
+    WorkerPoolExhaustedError,
+    WorkerPoolStore,
+    utc_now_iso,
+)
+
+BenchmarkFailoverDrainer = Callable[[], Sequence[WorkerFailoverEvent]]
 
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -156,11 +173,25 @@ def _invoke_generator(
         if isinstance(adapter, InferenceAdapter):
             return adapter.generate_slot(request)
         return adapter(request)
-    except InferenceError:
+    except (InferenceError, EvaluationError, WorkerPoolExhaustedError):
         raise
     except Exception as exc:
         raise EvaluationError(
             f"Generation failed for Slot '{request.slot.label}': {exc}"
+        ) from exc
+
+
+def _invoke_scorer(
+    scorer: ClipScorer,
+    request: ClipScoreRequest,
+) -> ClipScoreResult:
+    try:
+        return scorer.score(request)
+    except (InferenceError, EvaluationError, WorkerPoolExhaustedError):
+        raise
+    except Exception as exc:
+        raise EvaluationError(
+            f"CLIP scoring failed for Slot '{request.slot_label}': {exc}"
         ) from exc
 
 
@@ -175,6 +206,7 @@ def run_benchmark_stream(
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
     merge_suite_centroids: bool = True,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> Iterator[BenchmarkProgressEvent]:
     """Execute a Benchmark prompt suite sequentially across Slots, yielding live cell events."""
     filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
@@ -230,6 +262,9 @@ def run_benchmark_stream(
                 resolution=config.resolution,
                 capture_strip=False,
             )
+            if gpu_cache is not None:
+                gpu_cache.evict_clip_scorer()
+                gpu_cache.evict_sdxl_pipelines(keep_base_model_id=slot.base_model.id)
             gen_result = _invoke_generator(adapter, gen_request)
 
             target_centroid, target_adapter_id = _resolve_slot_style_target(
@@ -246,7 +281,9 @@ def run_benchmark_stream(
                 adapter_ids=tuple(a.adapter.id for a in slot.adapters),
                 adapter_strengths=tuple(a.strength for a in slot.adapters),
             )
-            score_result = scorer.score(score_request)
+            if gpu_cache is not None:
+                gpu_cache.evict_sdxl_pipelines()
+            score_result = _invoke_scorer(scorer, score_request)
 
             cell = BenchmarkCellResult(
                 prompt_index=prompt_idx,
@@ -498,3 +535,239 @@ def save_benchmark_outcome(
         cell.image.save(dest, format="PNG")
 
     return record
+
+
+def _resolve_benchmark_failover_drainer(
+    *,
+    worker_pool: WorkerPoolStore | None,
+    drain_failovers: BenchmarkFailoverDrainer | None,
+    adapter: InferenceAdapter | SlotGenerator,
+    scorer: ClipScorer,
+) -> tuple[BenchmarkFailoverDrainer | None, bool]:
+    """Return `(drainer, clear_before_start)` for draining Benchmark Worker failovers."""
+    if drain_failovers is not None:
+        return drain_failovers, False
+    if worker_pool is not None:
+        return worker_pool.drain_failovers, True
+
+    stores: list[WorkerPoolStore] = []
+    for candidate in (adapter, scorer):
+        store = getattr(candidate, "pool_store", None)
+        if isinstance(store, WorkerPoolStore) and store not in stores:
+            stores.append(store)
+    if not stores:
+        return None, False
+    if len(stores) == 1:
+        return stores[0].drain_failovers, True
+
+    def _drain_all() -> tuple[WorkerFailoverEvent, ...]:
+        events: list[WorkerFailoverEvent] = []
+        for store in stores:
+            events.extend(store.drain_failovers())
+        return tuple(events)
+
+    return _drain_all, True
+
+
+def stream_benchmark_and_save_run(
+    config: BenchmarkConfig,
+    registry: Registry,
+    adapter: InferenceAdapter | SlotGenerator,
+    scorer: ClipScorer,
+    *,
+    runs_dir: Path | str,
+    max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
+    centroids: Mapping[str, Sequence[float]] | None = None,
+    centroid_base_dir: Path | None = None,
+    merge_suite_centroids: bool = True,
+    execution_mode: str = "mock",
+    title: str | None = None,
+    notes: str = "",
+    origin: RunOrigin = "local",
+    worker_pool: WorkerPoolStore | None = None,
+    drain_failovers: BenchmarkFailoverDrainer | None = None,
+    gpu_cache: GpuBackendCache | None = None,
+) -> Iterator[BenchmarkStreamEvent]:
+    """Execute a Benchmark suite, emit lifecycle events, and persist a full or partial Run."""
+    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
+    if max_prompts is not None:
+        if isinstance(max_prompts, bool) or max_prompts < 1:
+            raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
+        effective_config = replace(filtered_config, prompts=filtered_config.prompts[:max_prompts])
+    else:
+        effective_config = filtered_config
+
+    if not effective_config.prompts:
+        raise EvaluationError(
+            f"Benchmark suite '{effective_config.name}' has no prompts to evaluate."
+        )
+
+    slots = resolve_benchmark_slots(effective_config, registry)
+    total_prompts = len(effective_config.prompts)
+    total_slots = len(slots)
+    total_cells = total_prompts * total_slots
+
+    try:
+        if centroids is not None and not merge_suite_centroids:
+            resolved_centroids: dict[str, tuple[float, ...]] = {
+                aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
+            }
+        else:
+            resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+            if centroids is not None:
+                for aid, vec in centroids.items():
+                    resolved_centroids[aid] = tuple(float(x) for x in vec)
+    except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:
+        yield BenchmarkFailedEvent(
+            detail=str(exc),
+            completed_cells=0,
+            total_cells=total_cells,
+            saved_record=None,
+            partial_save_error=None,
+        )
+        return
+
+    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
+
+    failover_drainer, clear_before_start = _resolve_benchmark_failover_drainer(
+        worker_pool=worker_pool,
+        drain_failovers=drain_failovers,
+        adapter=adapter,
+        scorer=scorer,
+    )
+    if clear_before_start and failover_drainer is not None:
+        failover_drainer()
+
+    yield BenchmarkStartedEvent(
+        config=effective_config,
+        slots=slots,
+        execution_mode=execution_mode,
+        scorer_model=scorer.model_name,
+        total_prompts=total_prompts,
+        total_slots=total_slots,
+        total_cells=total_cells,
+        missing_centroid_adapters=missing_centroids,
+    )
+
+    collected: list[BenchmarkCellResult] = []
+    try:
+        for progress in run_benchmark_stream(
+            effective_config,
+            registry,
+            adapter,
+            scorer,
+            centroids=resolved_centroids,
+            merge_suite_centroids=False,
+            gpu_cache=gpu_cache,
+        ):
+            if failover_drainer is not None:
+                for fo in failover_drainer():
+                    yield BenchmarkFailoverEvent(failover=fo)
+
+            cell = progress.cell
+            collected.append(cell)
+            partial_aggs = aggregate_benchmark_scores(collected)
+            yield BenchmarkCellCompletedEvent(
+                cell=cell,
+                completed_cells=progress.completed_cells,
+                total_cells=progress.total_cells,
+                total_prompts=progress.total_prompts,
+                total_slots=progress.total_slots,
+                partial_aggregates=partial_aggs,
+            )
+    except (EvaluationError, InferenceError, WorkerPoolExhaustedError) as exc:
+        if failover_drainer is not None:
+            for fo in failover_drainer():
+                yield BenchmarkFailoverEvent(failover=fo)
+
+        saved_partial: RunRecord | None = None
+        partial_save_error: str | None = None
+        if collected:
+            try:
+                partial_aggs = aggregate_benchmark_scores(collected)
+                scorer_model = collected[-1].scorer_model or scorer.model_name
+                base_title = (title or "").strip() or f"CLIP Benchmark: {effective_config.name}"
+                partial_title = (
+                    base_title if base_title.startswith("[Partial]") else f"[Partial] {base_title}"
+                )
+                partial_notes = (
+                    f"Partial Benchmark ({len(collected)}/{total_cells} cells completed): {exc}"
+                )
+                partial_outcome = BenchmarkRunOutcome(
+                    config=effective_config,
+                    slots=slots,
+                    cells=tuple(collected),
+                    aggregates=partial_aggs,
+                    execution_mode=execution_mode,
+                    scorer_model=scorer_model,
+                    created_at=utc_now_iso(),
+                    missing_centroid_adapters=missing_centroids,
+                )
+                saved_partial = save_benchmark_outcome(
+                    partial_outcome,
+                    runs_dir=runs_dir,
+                    title=partial_title,
+                    notes=partial_notes,
+                    origin=origin,
+                )
+                yield BenchmarkRunSavedEvent(
+                    record=saved_partial,
+                    outcome=partial_outcome,
+                    partial=True,
+                    completed_cells=len(collected),
+                    total_cells=total_cells,
+                )
+            except (RunPersistenceError, OSError) as save_exc:
+                saved_partial = None
+                partial_save_error = str(save_exc)
+
+        yield BenchmarkFailedEvent(
+            detail=str(exc),
+            completed_cells=len(collected),
+            total_cells=total_cells,
+            saved_record=saved_partial,
+            partial_save_error=partial_save_error,
+        )
+        return
+
+    final_aggs = aggregate_benchmark_scores(collected)
+    scorer_model = collected[-1].scorer_model if collected else scorer.model_name
+    outcome = BenchmarkRunOutcome(
+        config=effective_config,
+        slots=slots,
+        cells=tuple(collected),
+        aggregates=final_aggs,
+        execution_mode=execution_mode,
+        scorer_model=scorer_model,
+        created_at=utc_now_iso(),
+        missing_centroid_adapters=missing_centroids,
+    )
+    try:
+        saved_record = save_benchmark_outcome(
+            outcome,
+            runs_dir=runs_dir,
+            title=title,
+            notes=notes,
+            origin=origin,
+        )
+    except (RunPersistenceError, OSError) as save_exc:
+        yield BenchmarkFailedEvent(
+            detail=(
+                f"All {total_cells} Benchmark cells completed, but saving Run failed: "
+                f"{save_exc}"
+            ),
+            completed_cells=len(collected),
+            total_cells=total_cells,
+            saved_record=None,
+            partial_save_error=None,
+        )
+        return
+
+    yield BenchmarkRunSavedEvent(
+        record=saved_record,
+        outcome=outcome,
+        partial=False,
+        completed_cells=len(collected),
+        total_cells=total_cells,
+    )

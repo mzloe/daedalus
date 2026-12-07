@@ -2,38 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from PIL import Image
 
 from daedalus.inference.records import ResolvedSlot
-from daedalus.inference.remote import WorkerFailure
 from daedalus.registry import BenchmarkConfig
+from daedalus.runs.records import RunRecord
+from daedalus.workers.records import WorkerFailoverEvent
 
 
 class EvaluationError(RuntimeError):
     """Raised when CLIP scoring, cosine math, or Benchmark execution fails validation or IO."""
-
-
-class ScoreWorkerPoolExhaustedError(EvaluationError):
-    """Raised when every configured remote Worker fails to execute a CLIP `/v1/score` request."""
-
-    def __init__(self, failures: Sequence[WorkerFailure]) -> None:
-        self.failures: tuple[WorkerFailure, ...] = tuple(failures)
-        if not self.failures:
-            message = "No remote GPU Workers are configured in the Worker Pool for CLIP scoring."
-        else:
-            lines = [
-                f"  - {f.worker_label} ({f.url}): {f.reason}"
-                for f in self.failures
-            ]
-            message = (
-                f"All {len(self.failures)} configured Worker(s) failed CLIP scoring:\n"
-                + "\n".join(lines)
-            )
-        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -121,6 +102,78 @@ class BenchmarkRunOutcome:
     scorer_model: str = "mock-clip-ViT-B-32"
     created_at: str = ""
     missing_centroid_adapters: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BenchmarkStartedEvent:
+    """Lifecycle event emitted once before Benchmark cell execution begins."""
+
+    config: BenchmarkConfig
+    slots: tuple[ResolvedSlot, ...]
+    execution_mode: str
+    scorer_model: str
+    total_prompts: int
+    total_slots: int
+    total_cells: int
+    missing_centroid_adapters: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BenchmarkFailoverEvent:
+    """Lifecycle event emitted when remote Worker dispatch fails over during a Benchmark."""
+
+    failover: WorkerFailoverEvent
+
+
+@dataclass(frozen=True)
+class BenchmarkCellCompletedEvent:
+    """Lifecycle event emitted after one (prompt, Slot) cell finishes generation and scoring."""
+
+    cell: BenchmarkCellResult
+    completed_cells: int
+    total_cells: int
+    total_prompts: int
+    total_slots: int
+    partial_aggregates: tuple[BenchmarkSlotAggregate, ...] = ()
+
+
+@dataclass(frozen=True)
+class BenchmarkRunSavedEvent:
+    """Lifecycle event emitted after a complete or partial Benchmark Run is saved to disk."""
+
+    record: RunRecord
+    outcome: BenchmarkRunOutcome
+    partial: bool
+    completed_cells: int
+    total_cells: int
+
+
+@dataclass(frozen=True)
+class BenchmarkFailedEvent:
+    """Lifecycle event emitted when Benchmark execution or Run persistence fails."""
+
+    detail: str
+    completed_cells: int
+    total_cells: int
+    saved_record: RunRecord | None = None
+    partial_save_error: str | None = None
+
+    @property
+    def partial_saved(self) -> bool:
+        return self.saved_record is not None
+
+    @property
+    def saved_run_id(self) -> str | None:
+        return self.saved_record.manifest.run_id if self.saved_record is not None else None
+
+
+BenchmarkStreamEvent = (
+    BenchmarkStartedEvent
+    | BenchmarkFailoverEvent
+    | BenchmarkCellCompletedEvent
+    | BenchmarkRunSavedEvent
+    | BenchmarkFailedEvent
+)
 
 
 @runtime_checkable

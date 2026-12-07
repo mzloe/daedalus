@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -17,17 +18,16 @@ from daedalus.evaluation.records import (
     ClipScoreRequest,
     ClipScoreResult,
     EvaluationError,
-    ScoreWorkerPoolExhaustedError,
 )
-from daedalus.inference.remote import (
+from daedalus.lora.centroid import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
+from daedalus.workers import (
     WorkerEndpoint,
     WorkerFailoverEvent,
     WorkerPoolState,
-    coerce_worker_pool_state,
+    WorkerPoolStore,
     post_worker_json_with_failover,
     validate_worker_timeout,
 )
-from daedalus.lora.centroid import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 
 DEFAULT_SCORE_TIMEOUT_SECONDS = 60.0
 
@@ -198,6 +198,7 @@ class OpenClipScorer:
         self._clip_model_name = model_name
         self._pretrained = pretrained
         self._requested_device = device
+        self._lock = threading.Lock()
         self._model: Any = None
         self._preprocess: Any = None
         self._tokenizer: Any = None
@@ -207,7 +208,27 @@ class OpenClipScorer:
     def model_name(self) -> str:
         return f"{self._clip_model_name}/{self._pretrained}"
 
-    def _ensure_loaded(self) -> None:
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._model is not None
+
+    def unload(self) -> None:
+        """Release the loaded OpenCLIP model from GPU VRAM."""
+        with self._lock:
+            self._model = None
+            self._preprocess = None
+            self._tokenizer = None
+            self._device = None
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _ensure_loaded_locked(self) -> None:
         if self._model is not None:
             return
         try:
@@ -234,82 +255,89 @@ class OpenClipScorer:
         self._tokenizer = tokenizer
         self._device = resolved_device
 
+    def _ensure_loaded(self) -> None:
+        with self._lock:
+            self._ensure_loaded_locked()
+
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Encode image & prompt with OpenCLIP and compute cosine similarities."""
         prompt = request.prompt.strip()
         if not prompt:
             raise EvaluationError("ClipScoreRequest.prompt must be a non-empty string.")
 
-        self._ensure_loaded()
-        import torch
+        with self._lock:
+            self._ensure_loaded_locked()
+            import torch
 
-        started = time.perf_counter()
-        if self._device is None:
-            raise EvaluationError("OpenCLIP device was not initialized.")
-        image_tensor = self._preprocess(request.image.convert("RGB")).unsqueeze(0).to(self._device)
-        text_tokens = self._tokenizer([prompt]).to(self._device)
+            started = time.perf_counter()
+            if self._device is None:
+                raise EvaluationError("OpenCLIP device was not initialized.")
+            image_tensor = (
+                self._preprocess(request.image.convert("RGB")).unsqueeze(0).to(self._device)
+            )
+            text_tokens = self._tokenizer([prompt]).to(self._device)
 
-        with torch.no_grad():
-            image_features = self._model.encode_image(image_tensor)
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            text_features = self._model.encode_text(text_tokens)
-            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+            with torch.no_grad():
+                image_features = self._model.encode_image(image_tensor)
+                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+                text_features = self._model.encode_text(text_tokens)
+                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
 
-        image_vec = image_features[0].detach().cpu().numpy().astype(np.float64)
-        text_vec = text_features[0].detach().cpu().numpy().astype(np.float64)
+            image_vec = image_features[0].detach().cpu().numpy().astype(np.float64)
+            text_vec = text_features[0].detach().cpu().numpy().astype(np.float64)
 
-        clip_text = cosine_similarity(image_vec, text_vec)
-        clip_style: float | None = None
-        if request.style_centroid is not None:
-            clip_style = cosine_similarity(image_vec, request.style_centroid)
+            clip_text = cosine_similarity(image_vec, text_vec)
+            clip_style: float | None = None
+            if request.style_centroid is not None:
+                clip_style = cosine_similarity(image_vec, request.style_centroid)
 
-        elapsed = round(time.perf_counter() - started, 4)
-        return ClipScoreResult(
-            clip_text_score=round(clip_text, 6),
-            clip_style_score=None if clip_style is None else round(clip_style, 6),
-            scorer_model=self.model_name,
-            elapsed_seconds=elapsed,
-            worker_label=f"openclip-{self._device}",
-        )
+            elapsed = round(time.perf_counter() - started, 4)
+            return ClipScoreResult(
+                clip_text_score=round(clip_text, 6),
+                clip_style_score=None if clip_style is None else round(clip_style, 6),
+                scorer_model=self.model_name,
+                elapsed_seconds=elapsed,
+                worker_label=f"openclip-{self._device}",
+            )
 
 
 class RemoteWorkerClipScorer:
-    """ClipScorer sending one authenticated HTTP POST /v1/score per image across a Worker pool."""
+    """ClipScorer sending one authenticated HTTP POST /v1/score per image via WorkerPoolStore."""
 
     def __init__(
         self,
-        pool: WorkerPoolState | Sequence[WorkerEndpoint],
+        pool: WorkerPoolStore | WorkerPoolState | Sequence[WorkerEndpoint],
         *,
         timeout_seconds: float = DEFAULT_SCORE_TIMEOUT_SECONDS,
         client: httpx.Client | None = None,
-        client_factory: Callable[[float], httpx.Client] | None = None,
         on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
-        on_state_change: Callable[[WorkerPoolState], None] | None = None,
     ) -> None:
         self._timeout_seconds = validate_worker_timeout(timeout_seconds)
-        self._pool_state = coerce_worker_pool_state(pool)
+        self._pool_store = (
+            pool if isinstance(pool, WorkerPoolStore) else WorkerPoolStore(pool, client=client)
+        )
         self._client = client
-        self._client_factory = client_factory
         self._on_failover = on_failover
-        self._on_state_change = on_state_change
         self._last_scorer_model = "remote-worker-clip"
 
     @property
-    def pool_state(self) -> WorkerPoolState:
-        return self._pool_state
+    def pool_store(self) -> WorkerPoolStore:
+        """Return the shared WorkerPoolStore backing this scorer."""
+        return self._pool_store
 
-    def set_pool_state(self, new_state: WorkerPoolState) -> None:
-        """Synchronize the scorer's pool snapshot from a shared coordinator or peer adapter."""
-        self._pool_state = new_state
+    @property
+    def pool_state(self) -> WorkerPoolState:
+        """Return the current immutable WorkerPoolState snapshot from the shared store."""
+        return self._pool_store.state
 
     @property
     def model_name(self) -> str:
         return self._last_scorer_model
 
-    def _update_state(self, new_state: WorkerPoolState) -> None:
-        self._pool_state = new_state
-        if self._on_state_change is not None:
-            self._on_state_change(new_state)
+    def _handle_failover(self, event: WorkerFailoverEvent) -> None:
+        self._pool_store.record_failover(event)
+        if self._on_failover is not None:
+            self._on_failover(event)
 
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Dispatch one short authenticated `POST /v1/score` with automatic Worker failover."""
@@ -319,21 +347,20 @@ class RemoteWorkerClipScorer:
         )
 
         payload = serialize_score_request(request)
+        resolved_client = self._client if self._client is not None else self._pool_store.client
         resp = post_worker_json_with_failover(
-            self._pool_state,
+            self._pool_store.state,
             path="/v1/score",
             payload=payload,
             timeout_seconds=self._timeout_seconds,
-            client=self._client,
-            client_factory=self._client_factory,
-            on_failover=self._on_failover,
-            on_state_change=self._update_state,
+            client=resolved_client,
+            on_failover=self._handle_failover,
+            on_health_update=self._pool_store.apply_worker_health,
             slot_index=None,
             operation_label="CLIP score request",
             non_retriable_error=lambda ep, status, detail: EvaluationError(
                 f"Worker '{ep.label}' rejected CLIP score request (HTTP {status}): {detail}"
             ),
-            exhausted_error=ScoreWorkerPoolExhaustedError,
         )
         result = parse_score_result_payload(resp.data, fallback_worker_label=resp.endpoint.label)
         self._last_scorer_model = result.scorer_model

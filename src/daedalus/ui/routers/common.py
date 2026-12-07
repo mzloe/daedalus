@@ -1,19 +1,14 @@
-"""Shared NDJSON, image encoding, GPU cache, and execution-mode helpers for Studio routers."""
+"""Shared NDJSON, failover serialization, and execution-mode helpers for Studio routers."""
 
 from __future__ import annotations
 
-import base64
-import io
 import json
-from collections.abc import Callable, Mapping, Sequence
-
-from PIL import Image
+from collections.abc import Mapping, Sequence
 
 from daedalus.evaluation import (
     ClipScorer,
     EvaluationError,
     MockClipScorer,
-    OpenClipScorer,
     RemoteWorkerClipScorer,
     probe_openclip_availability,
 )
@@ -24,26 +19,28 @@ from daedalus.inference import (
     MockAdapter,
     RemoteWorkerAdapter,
     ResolvedSlot,
-    SdxlCudaAdapter,
-    SlotGenerationRequest,
-    SlotGenerationResult,
     SlotGenerator,
-    WorkerFailoverEvent,
-    WorkerPoolState,
     probe_cuda_sdxl_availability,
 )
 from daedalus.lora.errors import MissingGpuDependenciesError
-from daedalus.registry import BaseModel, Registry
+from daedalus.registry import Registry
 from daedalus.ui.records import StudioConfig
-from daedalus.ui.routers.workers import WorkerPoolStore
+from daedalus.workers import (
+    GpuBackendCache,
+    WorkerFailoverEvent,
+    WorkerPoolStore,
+    image_to_png_data_url,
+)
 
-
-def image_to_png_data_url(image: Image.Image) -> str:
-    """Encode a PIL Image as an inline `data:image/png;base64,...` URL."""
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+__all__ = [
+    "image_to_png_data_url",
+    "ndjson_line",
+    "probe_benchmark_availability",
+    "probe_compare_availability",
+    "resolve_benchmark_backends",
+    "resolve_compare_adapter",
+    "serialize_failover_event",
+]
 
 
 def ndjson_line(payload: Mapping[str, object]) -> str:
@@ -70,73 +67,6 @@ def serialize_failover_event(
     return payload
 
 
-class GpuBackendCache:
-    """Explicit cache holding local GPU SdxlCudaAdapters keyed by Base Model ID + OpenClipScorer."""
-
-    def __init__(
-        self,
-        *,
-        adapter_factory: Callable[[BaseModel], SdxlCudaAdapter] | None = None,
-        scorer_factory: Callable[[], OpenClipScorer] | None = None,
-    ) -> None:
-        self._sdxl_adapters: dict[str, SdxlCudaAdapter] = {}
-        self._clip_scorer: OpenClipScorer | None = None
-        self._adapter_factory = adapter_factory or (lambda bm: SdxlCudaAdapter(base_model=bm))
-        self._scorer_factory = scorer_factory or OpenClipScorer
-
-    @property
-    def cached_base_model_ids(self) -> tuple[str, ...]:
-        """Return Base Model IDs currently cached in this holder."""
-        return tuple(self._sdxl_adapters.keys())
-
-    def get_sdxl_adapter(self, base_model: BaseModel) -> SdxlCudaAdapter:
-        """Return the cached SdxlCudaAdapter, evicting other resident pipelines to cap VRAM."""
-        for existing_id, existing_adapter in self._sdxl_adapters.items():
-            if existing_id != base_model.id and existing_adapter.is_loaded:
-                existing_adapter.unload_pipeline()
-        cached = self._sdxl_adapters.get(base_model.id)
-        if cached is None:
-            cached = self._adapter_factory(base_model)
-            self._sdxl_adapters[base_model.id] = cached
-        return cached
-
-    def resolve_sdxl_adapter_for_slots(
-        self,
-        slots: Sequence[ResolvedSlot],
-        registry: Registry,
-    ) -> InferenceAdapter | SlotGenerator:
-        """Resolve a local GPU adapter matching the requested Slot Base Model(s)."""
-        requested: list[BaseModel] = []
-        seen_ids: set[str] = set()
-        for slot in slots:
-            if slot.base_model.id not in seen_ids:
-                seen_ids.add(slot.base_model.id)
-                requested.append(slot.base_model)
-
-        if not requested:
-            if not registry.base_models:
-                raise InferenceError("No Base Model is registered in the Registry.")
-            return self.get_sdxl_adapter(registry.base_models[0])
-
-        if len(requested) == 1:
-            return self.get_sdxl_adapter(requested[0])
-
-        # Pre-populate cache entries for every requested Base Model and dispatch per Slot.
-        for base_model in requested:
-            self.get_sdxl_adapter(base_model)
-
-        def _dispatch_by_base_model(request: SlotGenerationRequest) -> SlotGenerationResult:
-            return self.get_sdxl_adapter(request.slot.base_model).generate_slot(request)
-
-        return _dispatch_by_base_model
-
-    def get_clip_scorer(self) -> OpenClipScorer:
-        """Return the cached local OpenClipScorer, creating it on first request."""
-        if self._clip_scorer is None:
-            self._clip_scorer = self._scorer_factory()
-        return self._clip_scorer
-
-
 def _unavailable_mode_reason(mode: str, *, surface: str) -> str:
     if mode == "local":
         return (
@@ -147,6 +77,64 @@ def _unavailable_mode_reason(mode: str, *, surface: str) -> str:
         "No remote GPU Worker is connected yet. "
         "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
     )
+
+
+def probe_compare_availability(
+    config: StudioConfig,
+    registry: Registry,
+    *,
+    override_adapter: InferenceAdapter | SlotGenerator | None = None,
+    worker_pool: WorkerPoolStore | None = None,
+) -> tuple[bool, str, str | None]:
+    """Read-only capability check for `/api/compare/plan` (never touches or evicts GPU VRAM)."""
+    if override_adapter is not None:
+        return True, config.mode, None
+    if worker_pool is not None and worker_pool.state.entries:
+        return True, "remote", None
+    if config.mode == "mock":
+        return True, "mock", None
+    if config.mode in {"local", "remote"}:
+        return False, config.mode, _unavailable_mode_reason(config.mode, surface="SDXL Comparisons")
+
+    available, reason = probe_cuda_sdxl_availability()
+    if not available:
+        return False, "gpu", reason
+    if not registry.base_models:
+        return False, "gpu", "No Base Model is registered in the Registry."
+    return True, "gpu", None
+
+
+def probe_benchmark_availability(
+    config: StudioConfig,
+    registry: Registry,
+    *,
+    override_adapter: InferenceAdapter | SlotGenerator | None = None,
+    override_scorer: ClipScorer | None = None,
+    worker_pool: WorkerPoolStore | None = None,
+) -> tuple[bool, str, str | None]:
+    """Read-only capability check for `/api/benchmark/suites` (never touches or evicts GPU VRAM)."""
+    if override_adapter is not None and override_scorer is not None:
+        return True, config.mode, None
+    if worker_pool is not None and worker_pool.state.entries:
+        return True, "remote", None
+    if config.mode == "mock":
+        return True, "mock", None
+    if config.mode in {"local", "remote"}:
+        return (
+            False,
+            config.mode,
+            _unavailable_mode_reason(config.mode, surface="CLIP Benchmarks"),
+        )
+
+    cuda_ok, cuda_reason = probe_cuda_sdxl_availability()
+    if not cuda_ok:
+        return False, "gpu", cuda_reason
+    clip_ok, clip_reason = probe_openclip_availability()
+    if not clip_ok:
+        return False, "gpu", clip_reason
+    if not registry.base_models:
+        return False, "gpu", "No Base Model is registered in the Registry."
+    return True, "gpu", None
 
 
 def resolve_compare_adapter(
@@ -163,12 +151,8 @@ def resolve_compare_adapter(
     if override_adapter is not None:
         return override_adapter, config.mode, None
     if worker_pool is not None and worker_pool.state.entries:
-        remote = RemoteWorkerAdapter(
-            worker_pool.state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=worker_pool.set_state,
-        )
+        on_failover = failover_sink.append if failover_sink is not None else None
+        remote = RemoteWorkerAdapter(worker_pool, on_failover=on_failover)
         return remote, "remote", None
     if config.mode == "mock":
         return MockAdapter(), "mock", None
@@ -201,29 +185,9 @@ def resolve_benchmark_backends(
     if override_adapter is not None and override_scorer is not None:
         return override_adapter, override_scorer, config.mode, None
     if worker_pool is not None and worker_pool.state.entries:
-        remote_adapter: RemoteWorkerAdapter | None = None
-        remote_scorer: RemoteWorkerClipScorer | None = None
-
-        def _sync_pool_state(new_state: WorkerPoolState) -> None:
-            worker_pool.set_state(new_state)
-            if remote_adapter is not None:
-                remote_adapter.set_pool_state(new_state)
-            if remote_scorer is not None:
-                remote_scorer.set_pool_state(new_state)
-
-        initial_state = worker_pool.state
-        remote_adapter = RemoteWorkerAdapter(
-            initial_state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=_sync_pool_state,
-        )
-        remote_scorer = RemoteWorkerClipScorer(
-            initial_state,
-            client_factory=worker_pool.client_factory,
-            on_failover=(failover_sink.append if failover_sink is not None else None),
-            on_state_change=_sync_pool_state,
-        )
+        on_failover = failover_sink.append if failover_sink is not None else None
+        remote_adapter = RemoteWorkerAdapter(worker_pool, on_failover=on_failover)
+        remote_scorer = RemoteWorkerClipScorer(worker_pool, on_failover=on_failover)
         return remote_adapter, remote_scorer, "remote", None
     if config.mode == "mock":
         return MockAdapter(), MockClipScorer(), "mock", None
@@ -245,7 +209,7 @@ def resolve_benchmark_backends(
     cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
     try:
         gpu_adapter = cache.resolve_sdxl_adapter_for_slots(slots, registry)
-        gpu_scorer = cache.get_clip_scorer()
+        gpu_scorer = cache.get_clip_scorer(evict=False)
         return gpu_adapter, gpu_scorer, "gpu", None
     except (
         MissingGpuRuntimeError,
