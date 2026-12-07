@@ -1361,6 +1361,34 @@ def test_stream_benchmark_and_save_run_complete_failover_vram_eviction_and_parti
     assert not zero_dir.exists() or list(zero_dir.iterdir()) == []
 
 
+def test_stream_benchmark_corrupt_centroid_emits_failed_event_cleanly(tmp_path: Path) -> None:
+    """S5 regression: corrupt centroid JSON yields BenchmarkFailedEvent instead of crashing."""
+    from daedalus.evaluation import BenchmarkFailedEvent, stream_benchmark_and_save_run
+
+    registry = _make_registry(tmp_path)
+    (tmp_path / "pokemon_centroid.json").write_text("{not valid json!!!", encoding="utf-8")
+    config = _make_benchmark_config()
+
+    events = list(
+        stream_benchmark_and_save_run(
+            config,
+            registry,
+            MockAdapter(canvas_size=64),
+            MockClipScorer(),
+            runs_dir=tmp_path / "runs",
+            max_prompts=1,
+            slot_indices=[0, 1],
+            execution_mode="mock",
+        )
+    )
+    assert len(events) == 1
+    assert isinstance(events[0], BenchmarkFailedEvent)
+    assert events[0].partial_saved is False
+    assert events[0].completed_cells == 0
+    assert events[0].detail
+
+
+
 
 
 

@@ -39,11 +39,13 @@ from daedalus.ui.presenter import serialize_run_detail, serialize_run_summary
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
     ndjson_line,
+    probe_benchmark_availability,
     resolve_benchmark_backends,
     serialize_failover_event,
 )
 from daedalus.workers import (
     GpuBackendCache,
+    WorkerFailoverEvent,
     WorkerPoolStore,
     image_to_png_data_url,
 )
@@ -257,17 +259,12 @@ def create_benchmark_router(
     @router.get("/suites")
     def api_list_suites() -> dict[str, object]:
         suites = discover_benchmark_suites(config, registry)
-        probe_slots = resolve_benchmark_slots(suites[0][2], registry) if suites else ()
-        resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
-            resolve_benchmark_backends(
-                config,
-                registry,
-                slots=probe_slots,
-                override_adapter=adapter,
-                override_scorer=scorer,
-                worker_pool=worker_pool,
-                gpu_cache=backend_cache,
-            )
+        execution_available, effective_mode, unavailable_reason = probe_benchmark_availability(
+            config,
+            registry,
+            override_adapter=adapter,
+            override_scorer=scorer,
+            worker_pool=worker_pool,
         )
         return {
             "suites": [
@@ -275,7 +272,7 @@ def create_benchmark_router(
                 for suite_id, path, bench_cfg in suites
             ],
             "mode": effective_mode,
-            "execution_available": resolved_adapter is not None and resolved_scorer is not None,
+            "execution_available": execution_available,
             "unavailable_reason": unavailable_reason,
         }
 
@@ -354,6 +351,7 @@ def create_benchmark_router(
         )
         slots = resolve_benchmark_slots(effective_cfg, registry)
 
+        request_failovers: list[WorkerFailoverEvent] = []
         resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
             resolve_benchmark_backends(
                 config,
@@ -363,6 +361,7 @@ def create_benchmark_router(
                 override_scorer=scorer,
                 worker_pool=worker_pool,
                 gpu_cache=backend_cache,
+                failover_sink=request_failovers,
             )
         )
         if resolved_adapter is None or resolved_scorer is None:
@@ -374,6 +373,15 @@ def create_benchmark_router(
 
         centroid_base_dir = resolve_centroid_base_dir(config.registry_path)
 
+        def _drain_request_failovers() -> tuple[WorkerFailoverEvent, ...]:
+            if not request_failovers:
+                return ()
+            drained = tuple(request_failovers)
+            request_failovers.clear()
+            return drained
+
+        use_request_sink = adapter is None and scorer is None and effective_mode == "remote"
+
         def _event_stream() -> Iterator[str]:
             for event in stream_benchmark_and_save_run(
                 effective_cfg,
@@ -384,7 +392,8 @@ def create_benchmark_router(
                 centroid_base_dir=centroid_base_dir,
                 execution_mode=effective_mode,
                 origin="local",
-                worker_pool=worker_pool,
+                worker_pool=None if use_request_sink else worker_pool,
+                drain_failovers=_drain_request_failovers if use_request_sink else None,
                 gpu_cache=backend_cache if effective_mode == "gpu" else None,
             ):
                 yield ndjson_line(

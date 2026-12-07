@@ -44,6 +44,7 @@ from daedalus.runs import (
     update_run_blind_state,
 )
 from daedalus.workers import (
+    GpuBackendCache,
     WorkerFailoverEvent,
     WorkerPoolExhaustedError,
     WorkerPoolStore,
@@ -289,6 +290,7 @@ def stream_comparison_and_save_run(
     notes: str = "",
     worker_pool: WorkerPoolStore | None = None,
     drain_failovers: FailoverDrainer | None = None,
+    gpu_cache: GpuBackendCache | None = None,
 ) -> Iterator[ComparisonStreamEvent]:
     """Execute a Comparison sequentially, emit lifecycle events, and save full or partial Run."""
     total_slots = len(plan.slots)
@@ -317,6 +319,9 @@ def stream_comparison_and_save_run(
                 slot_index=slot.slot_index,
                 total_slots=total_slots,
             )
+            if gpu_cache is not None:
+                gpu_cache.evict_clip_scorer()
+                gpu_cache.evict_sdxl_pipelines(keep_base_model_id=slot.base_model.id)
             result = next(stream)
             if failover_drainer is not None:
                 for fo in failover_drainer():

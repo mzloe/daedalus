@@ -344,6 +344,7 @@ def _post_with_open_client(
     timeout_seconds: float,
     on_failover: Callable[[WorkerFailoverEvent], None] | None,
     on_state_change: Callable[[WorkerPoolState], None] | None,
+    on_health_update: Callable[[str, WorkerHealth, str | None], object] | None,
     slot_index: int | None,
     operation_label: str,
     non_retriable_error: Callable[[WorkerEndpoint, int, str], Exception] | None,
@@ -385,9 +386,12 @@ def _post_with_open_client(
             checked_at=utc_now_iso(),
         )
         next_state = update_worker_health(current_state, endpoint.worker_id, unhealthy)
-        if next_endpoint is not None:
-            next_state = activate_worker_in_pool(next_state, next_endpoint.worker_id)
+        next_active_id = next_endpoint.worker_id if next_endpoint is not None else None
+        if next_active_id is not None:
+            next_state = activate_worker_in_pool(next_state, next_active_id)
         _commit_state(next_state)
+        if on_health_update is not None:
+            on_health_update(endpoint.worker_id, unhealthy, next_active_id)
 
         if next_endpoint is not None:
             event = WorkerFailoverEvent(
@@ -502,6 +506,8 @@ def _post_with_open_client(
             next_state = update_worker_health(current_state, endpoint.worker_id, updated_health)
             next_state = activate_worker_in_pool(next_state, endpoint.worker_id)
             _commit_state(next_state)
+            if on_health_update is not None:
+                on_health_update(endpoint.worker_id, updated_health, endpoint.worker_id)
             return WorkerJsonResponse(
                 endpoint=endpoint,
                 data=data,
@@ -550,6 +556,7 @@ def post_worker_json_with_failover(
     client: httpx.Client | None = None,
     on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
     on_state_change: Callable[[WorkerPoolState], None] | None = None,
+    on_health_update: Callable[[str, WorkerHealth, str | None], object] | None = None,
     slot_index: int | None = None,
     operation_label: str = "Request",
     non_retriable_error: Callable[[WorkerEndpoint, int, str], Exception] | None = None,
@@ -564,6 +571,7 @@ def post_worker_json_with_failover(
             timeout_seconds=timeout_seconds,
             on_failover=on_failover,
             on_state_change=on_state_change,
+            on_health_update=on_health_update,
             slot_index=slot_index,
             operation_label=operation_label,
             non_retriable_error=non_retriable_error,
@@ -577,6 +585,7 @@ def post_worker_json_with_failover(
             timeout_seconds=timeout_seconds,
             on_failover=on_failover,
             on_state_change=on_state_change,
+            on_health_update=on_health_update,
             slot_index=slot_index,
             operation_label=operation_label,
             non_retriable_error=non_retriable_error,

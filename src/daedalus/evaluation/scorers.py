@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.util
+import threading
 import time
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -197,6 +198,7 @@ class OpenClipScorer:
         self._clip_model_name = model_name
         self._pretrained = pretrained
         self._requested_device = device
+        self._lock = threading.Lock()
         self._model: Any = None
         self._preprocess: Any = None
         self._tokenizer: Any = None
@@ -208,23 +210,25 @@ class OpenClipScorer:
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        with self._lock:
+            return self._model is not None
 
     def unload(self) -> None:
         """Release the loaded OpenCLIP model from GPU VRAM."""
-        self._model = None
-        self._preprocess = None
-        self._tokenizer = None
-        self._device = None
-        try:
-            import torch
+        with self._lock:
+            self._model = None
+            self._preprocess = None
+            self._tokenizer = None
+            self._device = None
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
-    def _ensure_loaded(self) -> None:
+    def _ensure_loaded_locked(self) -> None:
         if self._model is not None:
             return
         try:
@@ -251,43 +255,50 @@ class OpenClipScorer:
         self._tokenizer = tokenizer
         self._device = resolved_device
 
+    def _ensure_loaded(self) -> None:
+        with self._lock:
+            self._ensure_loaded_locked()
+
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Encode image & prompt with OpenCLIP and compute cosine similarities."""
         prompt = request.prompt.strip()
         if not prompt:
             raise EvaluationError("ClipScoreRequest.prompt must be a non-empty string.")
 
-        self._ensure_loaded()
-        import torch
+        with self._lock:
+            self._ensure_loaded_locked()
+            import torch
 
-        started = time.perf_counter()
-        if self._device is None:
-            raise EvaluationError("OpenCLIP device was not initialized.")
-        image_tensor = self._preprocess(request.image.convert("RGB")).unsqueeze(0).to(self._device)
-        text_tokens = self._tokenizer([prompt]).to(self._device)
+            started = time.perf_counter()
+            if self._device is None:
+                raise EvaluationError("OpenCLIP device was not initialized.")
+            image_tensor = (
+                self._preprocess(request.image.convert("RGB")).unsqueeze(0).to(self._device)
+            )
+            text_tokens = self._tokenizer([prompt]).to(self._device)
 
-        with torch.no_grad():
-            image_features = self._model.encode_image(image_tensor)
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            text_features = self._model.encode_text(text_tokens)
-            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+            with torch.no_grad():
+                image_features = self._model.encode_image(image_tensor)
+                image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+                text_features = self._model.encode_text(text_tokens)
+                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
 
-        image_vec = image_features[0].detach().cpu().numpy().astype(np.float64)
-        text_vec = text_features[0].detach().cpu().numpy().astype(np.float64)
+            image_vec = image_features[0].detach().cpu().numpy().astype(np.float64)
+            text_vec = text_features[0].detach().cpu().numpy().astype(np.float64)
 
-        clip_text = cosine_similarity(image_vec, text_vec)
-        clip_style: float | None = None
-        if request.style_centroid is not None:
-            clip_style = cosine_similarity(image_vec, request.style_centroid)
+            clip_text = cosine_similarity(image_vec, text_vec)
+            clip_style: float | None = None
+            if request.style_centroid is not None:
+                clip_style = cosine_similarity(image_vec, request.style_centroid)
 
-        elapsed = round(time.perf_counter() - started, 4)
-        return ClipScoreResult(
-            clip_text_score=round(clip_text, 6),
-            clip_style_score=None if clip_style is None else round(clip_style, 6),
-            scorer_model=self.model_name,
-            elapsed_seconds=elapsed,
-            worker_label=f"openclip-{self._device}",
-        )
+            elapsed = round(time.perf_counter() - started, 4)
+            return ClipScoreResult(
+                clip_text_score=round(clip_text, 6),
+                clip_style_score=None if clip_style is None else round(clip_style, 6),
+                scorer_model=self.model_name,
+                elapsed_seconds=elapsed,
+                worker_label=f"openclip-{self._device}",
+            )
 
 
 class RemoteWorkerClipScorer:
@@ -344,7 +355,7 @@ class RemoteWorkerClipScorer:
             timeout_seconds=self._timeout_seconds,
             client=resolved_client,
             on_failover=self._handle_failover,
-            on_state_change=self._pool_store.set_state,
+            on_health_update=self._pool_store.apply_worker_health,
             slot_index=None,
             operation_label="CLIP score request",
             non_retriable_error=lambda ep, status, detail: EvaluationError(

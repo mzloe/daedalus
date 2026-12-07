@@ -79,7 +79,7 @@ class RemoteWorkerAdapter:
             timeout_seconds=self._timeout_seconds,
             client=resolved_client,
             on_failover=self._handle_failover,
-            on_state_change=self._pool_store.set_state,
+            on_health_update=self._pool_store.apply_worker_health,
             slot_index=request.slot.slot_index,
             operation_label="Slot generation",
             non_retriable_error=lambda ep, status, detail: InferenceError(

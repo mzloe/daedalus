@@ -39,11 +39,13 @@ from daedalus.ui.presenter import (
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
     ndjson_line,
+    probe_compare_availability,
     resolve_compare_adapter,
     serialize_failover_event,
 )
 from daedalus.workers import (
     GpuBackendCache,
+    WorkerFailoverEvent,
     WorkerPoolStore,
     image_to_png_data_url,
 )
@@ -170,18 +172,16 @@ def create_compare_router(
         except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
+        execution_available, effective_mode, unavailable_reason = probe_compare_availability(
             config,
             registry,
-            slots=plan.slots,
             override_adapter=adapter,
             worker_pool=worker_pool,
-            gpu_cache=backend_cache,
         )
         return _serialize_plan(
             plan,
             mode=effective_mode,
-            execution_available=resolved_adapter is not None,
+            execution_available=execution_available,
             unavailable_reason=unavailable_reason,
         )
 
@@ -195,6 +195,7 @@ def create_compare_router(
         except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        request_failovers: list[WorkerFailoverEvent] = []
         resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
             config,
             registry,
@@ -202,6 +203,7 @@ def create_compare_router(
             override_adapter=adapter,
             worker_pool=worker_pool,
             gpu_cache=backend_cache,
+            failover_sink=request_failovers,
         )
         if resolved_adapter is None:
             raise HTTPException(
@@ -210,6 +212,15 @@ def create_compare_router(
                 or "No inference adapter is available for live Comparison execution.",
             )
 
+        def _drain_request_failovers() -> tuple[WorkerFailoverEvent, ...]:
+            if not request_failovers:
+                return ()
+            drained = tuple(request_failovers)
+            request_failovers.clear()
+            return drained
+
+        use_request_sink = adapter is None and effective_mode == "remote"
+
         def _event_stream() -> Iterator[str]:
             for event in stream_comparison_and_save_run(
                 plan,
@@ -217,7 +228,9 @@ def create_compare_router(
                 runs_dir=config.runs_dir,
                 execution_mode=effective_mode,
                 origin="local",
-                worker_pool=worker_pool,
+                worker_pool=None if use_request_sink else worker_pool,
+                drain_failovers=_drain_request_failovers if use_request_sink else None,
+                gpu_cache=backend_cache if effective_mode == "gpu" else None,
             ):
                 yield ndjson_line(_serialize_comparison_event(event))
 

@@ -604,20 +604,31 @@ def stream_benchmark_and_save_run(
         )
 
     slots = resolve_benchmark_slots(effective_config, registry)
-    if centroids is not None and not merge_suite_centroids:
-        resolved_centroids: dict[str, tuple[float, ...]] = {
-            aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
-        }
-    else:
-        resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-        if centroids is not None:
-            for aid, vec in centroids.items():
-                resolved_centroids[aid] = tuple(float(x) for x in vec)
-
-    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
     total_prompts = len(effective_config.prompts)
     total_slots = len(slots)
     total_cells = total_prompts * total_slots
+
+    try:
+        if centroids is not None and not merge_suite_centroids:
+            resolved_centroids: dict[str, tuple[float, ...]] = {
+                aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
+            }
+        else:
+            resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+            if centroids is not None:
+                for aid, vec in centroids.items():
+                    resolved_centroids[aid] = tuple(float(x) for x in vec)
+    except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:
+        yield BenchmarkFailedEvent(
+            detail=str(exc),
+            completed_cells=0,
+            total_cells=total_cells,
+            saved_record=None,
+            partial_save_error=None,
+        )
+        return
+
+    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
 
     failover_drainer, clear_before_start = _resolve_benchmark_failover_drainer(
         worker_pool=worker_pool,

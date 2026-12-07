@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -452,3 +453,123 @@ def test_gpu_backend_cache_vram_eviction_across_sdxl_clip_and_cli_path() -> None
         "load_clip",
         "unload_clip",
     ]
+
+
+def test_gpu_cache_lazy_resolution_and_read_only_probes_do_not_evict_vram(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S1 regression: read-only probes and lazy backend resolution must not evict warm SDXL."""
+    from daedalus.ui.records import StudioConfig
+    from daedalus.ui.routers.common import (
+        probe_benchmark_availability,
+        probe_compare_availability,
+        resolve_benchmark_backends,
+    )
+
+    registry = _sample_registry()
+    base_a, base_b = registry.base_models
+    evictions: list[str] = []
+
+    class _WarmSdxl(SdxlCudaAdapter):
+        def __init__(self, *, base_model: BaseModel) -> None:
+            super().__init__(base_model=base_model, worker_label=f"gpu-{base_model.id}")
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def preload(self) -> None:
+            self._loaded = True
+
+        def unload_pipeline(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                evictions.append(self.config.base_model_id)
+
+    class _DummyClip(OpenClipScorer):
+        pass
+
+    cache = GpuBackendCache(
+        adapter_factory=lambda bm: _WarmSdxl(base_model=bm),
+        scorer_factory=_DummyClip,
+    )
+    adapter_a = cache.get_sdxl_adapter(base_a)
+    adapter_a.preload()
+    assert adapter_a.is_loaded is True
+
+    monkeypatch.setattr(
+        "daedalus.ui.routers.common.probe_cuda_sdxl_availability",
+        lambda: (True, None),
+    )
+    monkeypatch.setattr(
+        "daedalus.ui.routers.common.probe_openclip_availability",
+        lambda: (True, None),
+    )
+    cfg = StudioConfig(
+        mode="gpu",
+        registry_path=tmp_path / "registry.yaml",
+        runs_dir=tmp_path / "runs",
+        showcase_dir=tmp_path / "runs/showcase",
+    )
+
+    # Read-only probes (used by /api/compare/plan and /api/benchmark/suites) never touch VRAM
+    assert probe_compare_availability(cfg, registry)[0] is True
+    assert probe_benchmark_availability(cfg, registry)[0] is True
+    assert adapter_a.is_loaded is True
+    assert evictions == []
+
+    # Resolving multi-slot benchmark backends does NOT evict warm SDXL Base A before cell 1 runs
+    slot_a = ResolvedSlot(slot_index=0, label="Base A", base_model=base_a)
+    slot_b = ResolvedSlot(slot_index=1, label="Base B", base_model=base_b)
+    _, _, mode, reason = resolve_benchmark_backends(
+        cfg,
+        registry,
+        slots=(slot_a, slot_b),
+        gpu_cache=cache,
+    )
+    assert mode == "gpu"
+    assert reason is None
+    assert adapter_a.is_loaded is True
+    assert evictions == []
+
+
+def test_remote_pool_delta_health_update_preserves_concurrent_worker_mutations() -> None:
+    """S3 regression: concurrent add/remove during an in-flight POST must not be clobbered."""
+    ep1 = WorkerEndpoint("w1", "http://w1.example", "tok-1", "W1")
+    ep2 = WorkerEndpoint("w2", "http://w2.example", "tok-2", "W2")
+    ep3 = WorkerEndpoint("w3", "http://w3.example", "tok-3", "W3")
+    store = WorkerPoolStore((ep1, ep2))
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "w1.example":
+            # Simulate concurrent user action while POST to w1 is in flight:
+            # user removes w1 and adds brand-new w3 via /api/workers!
+            store.remove_worker("w1")
+            store.mutate(lambda s: add_worker_to_pool(s, ep3))
+            return httpx.Response(503, json={"detail": "overloaded"}, request=request)
+        if request.url.host == "w2.example":
+            return httpx.Response(
+                200,
+                json={"worker_label": "W2", "ok": True},
+                request=request,
+            )
+        raise AssertionError(f"Unexpected host {request.url.host}")
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        resp = post_worker_json_with_failover(
+            store.state,
+            path="/v1/test",
+            payload={},
+            timeout_seconds=10.0,
+            client=client,
+            on_health_update=store.apply_worker_health,
+        )
+
+    assert resp.endpoint.worker_id == "w2"
+    live_ids = [entry.endpoint.worker_id for entry in store.state.entries]
+    assert "w1" not in live_ids  # Removed worker was NOT resurrected!
+    assert "w3" in live_ids  # Concurrently added worker was NOT deleted!
+    assert store.state.active_worker_id == "w2"
+

@@ -500,7 +500,7 @@ def _setup_benchmark_backends(
     # Local GPU mode: share GpuBackendCache with Studio for clean Base Model / CLIP VRAM eviction.
     cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
     adapter = cache.resolve_sdxl_adapter_for_slots(slots, registry)
-    scorer = cache.get_clip_scorer()
+    scorer = cache.get_clip_scorer(evict=False)
     return adapter, scorer, mode
 
 

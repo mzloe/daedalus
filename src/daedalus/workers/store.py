@@ -79,6 +79,25 @@ class WorkerPoolStore:
             self._state = updated
             return updated
 
+    def apply_worker_health(
+        self,
+        worker_id: str,
+        health: WorkerHealth,
+        activate_worker_id: str | None = None,
+    ) -> WorkerPoolState:
+        """Apply a targeted health/active-Worker delta against the latest live state under lock."""
+        with self._lock:
+            updated = self._state
+            if find_worker_entry(updated, worker_id) is not None:
+                updated = update_worker_health(updated, worker_id, health)
+            if (
+                activate_worker_id is not None
+                and find_worker_entry(updated, activate_worker_id) is not None
+            ):
+                updated = activate_worker_in_pool(updated, activate_worker_id)
+            self._state = updated
+            return updated
+
     def record_failover(self, event: WorkerFailoverEvent) -> None:
         """Append a failover notice to the thread-safe failover buffer."""
         with self._lock:

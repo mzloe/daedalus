@@ -35,6 +35,8 @@ from daedalus.workers import (
 __all__ = [
     "image_to_png_data_url",
     "ndjson_line",
+    "probe_benchmark_availability",
+    "probe_compare_availability",
     "resolve_benchmark_backends",
     "resolve_compare_adapter",
     "serialize_failover_event",
@@ -75,6 +77,64 @@ def _unavailable_mode_reason(mode: str, *, surface: str) -> str:
         "No remote GPU Worker is connected yet. "
         "Attach a Worker URL & token in Worker Pool or launch with 'daedalus ui --mock'."
     )
+
+
+def probe_compare_availability(
+    config: StudioConfig,
+    registry: Registry,
+    *,
+    override_adapter: InferenceAdapter | SlotGenerator | None = None,
+    worker_pool: WorkerPoolStore | None = None,
+) -> tuple[bool, str, str | None]:
+    """Read-only capability check for `/api/compare/plan` (never touches or evicts GPU VRAM)."""
+    if override_adapter is not None:
+        return True, config.mode, None
+    if worker_pool is not None and worker_pool.state.entries:
+        return True, "remote", None
+    if config.mode == "mock":
+        return True, "mock", None
+    if config.mode in {"local", "remote"}:
+        return False, config.mode, _unavailable_mode_reason(config.mode, surface="SDXL Comparisons")
+
+    available, reason = probe_cuda_sdxl_availability()
+    if not available:
+        return False, "gpu", reason
+    if not registry.base_models:
+        return False, "gpu", "No Base Model is registered in the Registry."
+    return True, "gpu", None
+
+
+def probe_benchmark_availability(
+    config: StudioConfig,
+    registry: Registry,
+    *,
+    override_adapter: InferenceAdapter | SlotGenerator | None = None,
+    override_scorer: ClipScorer | None = None,
+    worker_pool: WorkerPoolStore | None = None,
+) -> tuple[bool, str, str | None]:
+    """Read-only capability check for `/api/benchmark/suites` (never touches or evicts GPU VRAM)."""
+    if override_adapter is not None and override_scorer is not None:
+        return True, config.mode, None
+    if worker_pool is not None and worker_pool.state.entries:
+        return True, "remote", None
+    if config.mode == "mock":
+        return True, "mock", None
+    if config.mode in {"local", "remote"}:
+        return (
+            False,
+            config.mode,
+            _unavailable_mode_reason(config.mode, surface="CLIP Benchmarks"),
+        )
+
+    cuda_ok, cuda_reason = probe_cuda_sdxl_availability()
+    if not cuda_ok:
+        return False, "gpu", cuda_reason
+    clip_ok, clip_reason = probe_openclip_availability()
+    if not clip_ok:
+        return False, "gpu", clip_reason
+    if not registry.base_models:
+        return False, "gpu", "No Base Model is registered in the Registry."
+    return True, "gpu", None
 
 
 def resolve_compare_adapter(
@@ -149,7 +209,7 @@ def resolve_benchmark_backends(
     cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
     try:
         gpu_adapter = cache.resolve_sdxl_adapter_for_slots(slots, registry)
-        gpu_scorer = cache.get_clip_scorer()
+        gpu_scorer = cache.get_clip_scorer(evict=False)
         return gpu_adapter, gpu_scorer, "gpu", None
     except (
         MissingGpuRuntimeError,

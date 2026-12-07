@@ -78,11 +78,17 @@ class GpuBackendCache:
             self._evict_sdxl_locked()
             self._evict_clip_locked()
 
-    def get_sdxl_adapter(self, base_model: BaseModel) -> SdxlCudaAdapter:
-        """Return cached SdxlCudaAdapter, evicting CLIP and other resident SDXL pipelines."""
+    def get_sdxl_adapter(
+        self,
+        base_model: BaseModel,
+        *,
+        evict: bool = True,
+    ) -> SdxlCudaAdapter:
+        """Return cached SdxlCudaAdapter; optionally evict CLIP & other SDXL pipelines."""
         with self._lock:
-            self._evict_clip_locked()
-            self._evict_sdxl_locked(keep_base_model_id=base_model.id)
+            if evict:
+                self._evict_clip_locked()
+                self._evict_sdxl_locked(keep_base_model_id=base_model.id)
             cached = self._sdxl_adapters.get(base_model.id)
             if cached is None:
                 cached = self._adapter_factory(base_model)
@@ -94,7 +100,7 @@ class GpuBackendCache:
         slots: Sequence[ResolvedSlot],
         registry: Registry,
     ) -> InferenceAdapter | SlotGenerator:
-        """Resolve a local GPU adapter matching the requested Slot Base Model(s)."""
+        """Resolve local GPU adapter(s) for Slots without evicting resident VRAM eagerly."""
         from daedalus.inference.records import InferenceError
 
         requested: list[BaseModel] = []
@@ -107,23 +113,24 @@ class GpuBackendCache:
         if not requested:
             if not registry.base_models:
                 raise InferenceError("No Base Model is registered in the Registry.")
-            return self.get_sdxl_adapter(registry.base_models[0])
+            return self.get_sdxl_adapter(registry.base_models[0], evict=False)
 
         if len(requested) == 1:
-            return self.get_sdxl_adapter(requested[0])
+            return self.get_sdxl_adapter(requested[0], evict=False)
 
         for base_model in requested:
-            self.get_sdxl_adapter(base_model)
+            self.get_sdxl_adapter(base_model, evict=False)
 
         def _dispatch_by_base_model(request: SlotGenerationRequest) -> SlotGenerationResult:
-            return self.get_sdxl_adapter(request.slot.base_model).generate_slot(request)
+            return self.get_sdxl_adapter(request.slot.base_model, evict=True).generate_slot(request)
 
         return _dispatch_by_base_model
 
-    def get_clip_scorer(self) -> OpenClipScorer:
-        """Return cached OpenClipScorer, evicting resident SDXL pipelines to free VRAM."""
+    def get_clip_scorer(self, *, evict: bool = True) -> OpenClipScorer:
+        """Return cached OpenClipScorer; optionally evict resident SDXL pipelines to free VRAM."""
         with self._lock:
-            self._evict_sdxl_locked()
+            if evict:
+                self._evict_sdxl_locked()
             if self._clip_scorer is None:
                 self._clip_scorer = self._scorer_factory()
             return self._clip_scorer
