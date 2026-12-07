@@ -4,13 +4,13 @@
 
 ## Sub-features
 
-- `check-sh-baseline` runs the full offline repo gate via `./scripts/check.sh`: `ruff check . .agents/skills/verify-daedalus/scripts/verify_daedalus.py`, `mypy src tests`, `node --check src/daedalus/ui/static/js/*.js`, `node --test tests/js/*.test.mjs`, `pytest`, and dynamic `configs/*.yaml` globbing into `daedalus validate`.
+- `check-sh-baseline` runs the full offline repo gate via `./scripts/check.sh` (`ruff check . .agents/skills/verify-daedalus/scripts/verify_daedalus.py`, `mypy src tests`, `node --test tests/js/*.test.mjs`, `pytest` including per-file `node --check` in `tests/test_frontend_static.py`, and dynamic `configs/*.yaml` globbing into `daedalus validate`), plus `./scripts/check.sh --fast` (skips `pytest`, runs per-file `node --check` directly for fast inner-loop checks).
 - `cli-validate-repo-configs` validates all 8 repository YAML configs cleanly with exit code `0`.
 - `cli-validate-reject-invalid` exits with code `1` and prints field-level diagnostics to `stderr` when a YAML file has duplicate IDs or unknown Base Model / Style Adapter references.
 
 ## How to get to it (user POV)
 
-- Run `./scripts/check.sh` from the repository root for the full baseline check, or `uv run daedalus validate` (with optional `--registry`, `--ddpm`, `--lora`, `--benchmark` flags) for targeted config validation.
+- Run `./scripts/check.sh` from the repository root for the full baseline check, `./scripts/check.sh --fast` for fast static + JS + config checks without `pytest`, or `uv run daedalus validate` (with optional `--registry`, `--ddpm`, `--lora`, `--benchmark` flags) for targeted config validation.
 
 ## Driving it with CLI
 
