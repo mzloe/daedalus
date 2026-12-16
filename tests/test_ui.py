@@ -222,9 +222,7 @@ def test_studio_serves_index_static_assets_and_health(tmp_path: Path) -> None:
     assert 'id="sidebar-recent-runs"' in index_resp.text
     assert "gradio" not in index_resp.text.lower()
 
-    css_resp = client.get("/static/styles.css")
-    assert css_resp.status_code == 200
-    assert "/static/css/tokens.css" in css_resp.text
+    assert "/static/css/tokens.css" in index_resp.text
 
     tokens_resp = client.get("/static/css/tokens.css")
     assert tokens_resp.status_code == 200

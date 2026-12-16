@@ -58,10 +58,22 @@ class GpuBackendCache:
         scorer_factory: Callable[[], OpenClipScorer] | None = None,
     ) -> None:
         self._lock = threading.Lock()
+        self._execution_lock = threading.Lock()
         self._sdxl_adapters: dict[str, SdxlCudaAdapter] = {}
         self._clip_scorer: OpenClipScorer | None = None
         self._adapter_factory = adapter_factory or _default_sdxl_adapter_factory
         self._scorer_factory = scorer_factory or _default_clip_scorer_factory
+
+    @property
+    def execution_lock(self) -> threading.Lock:
+        """Per-Worker GPU execution lock serializing generate/score and OOM eviction.
+
+        Kept separate from ``_lock`` so lightweight ``/health`` probes never stall
+        behind an active inference or scoring call. Worker route handlers acquire
+        ``execution_lock`` around cache lookups, execution, and OOM eviction; when
+        holding both locks, always acquire ``execution_lock`` before ``_lock``.
+        """
+        return self._execution_lock
 
     @property
     def cached_base_model_ids(self) -> tuple[str, ...]:

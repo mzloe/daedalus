@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    from daedalus.evaluation.engine import BenchmarkFailoverDrainer
     from daedalus.evaluation.records import ClipScorer
     from daedalus.inference.engine import SlotGenerator
     from daedalus.inference.records import InferenceAdapter, ResolvedSlot
@@ -448,8 +449,8 @@ def _setup_benchmark_backends(
     slots: Sequence[ResolvedSlot],
     *,
     gpu_cache: GpuBackendCache | None = None,
-) -> tuple[InferenceAdapter | SlotGenerator, ClipScorer, str]:
-    """Resolve CLI Benchmark (adapter, scorer, mode) via unified daedalus.workers execution."""
+) -> tuple[InferenceAdapter | SlotGenerator, ClipScorer, str, BenchmarkFailoverDrainer | None]:
+    """Resolve CLI Benchmark (adapter, scorer, mode, drain_failovers) via daedalus.workers."""
     from daedalus.workers import (
         WorkerPoolStore,
         resolve_execution_backends,
@@ -498,7 +499,12 @@ def _setup_benchmark_backends(
             resolved.unavailable_reason
             or f"No Benchmark inference/scoring backend is available for mode '{mode}'."
         )
-    return resolved.adapter, resolved.scorer, resolved.effective_mode
+    return (
+        resolved.adapter,
+        resolved.scorer,
+        resolved.effective_mode,
+        resolved.drain_failovers,
+    )
 
 
 def _handle_benchmark(args: argparse.Namespace) -> int:
@@ -554,7 +560,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
     failed_event: BenchmarkFailedEvent | None = None
 
     try:
-        adapter, scorer, mode = _setup_benchmark_backends(
+        adapter, scorer, mode, drain_failovers = _setup_benchmark_backends(
             args,
             registry,
             plan.slots,
@@ -569,6 +575,7 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
             runs_dir=args.runs_dir,
             execution_mode=mode,
             origin="local",
+            drain_failovers=drain_failovers,
             gpu_cache=gpu_cache if mode == "gpu" else None,
         ):
             if isinstance(event, BenchmarkStartedEvent):

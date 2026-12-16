@@ -277,14 +277,15 @@ def create_score_router(
                 result = static_scorer.score(score_request)
             else:
                 assert gpu_cache is not None
-                active_scorer = gpu_cache.get_clip_scorer(evict=False)
-                try:
-                    result = active_scorer.score(score_request)
-                except Exception as exc:
-                    if not is_cuda_oom_error(exc):
-                        raise
-                    gpu_cache.evict_sdxl_pipelines()
-                    result = active_scorer.score(score_request)
+                with gpu_cache.execution_lock:
+                    active_scorer = gpu_cache.get_clip_scorer(evict=False)
+                    try:
+                        result = active_scorer.score(score_request)
+                    except Exception as exc:
+                        if not is_cuda_oom_error(exc):
+                            raise
+                        gpu_cache.evict_sdxl_pipelines()
+                        result = active_scorer.score(score_request)
         except EvaluationError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:

@@ -994,4 +994,163 @@ def test_worker_generate_roundtrip_preserves_apply_trigger_words_false(tmp_path:
     ]
 
 
+def test_worker_gpu_execution_lock_serializes_generate_and_score_oom_eviction(
+    tmp_path: Path,
+) -> None:
+    """Concurrent /v1/score OOM waits for /v1/generate while /health stays live."""
+    import threading
 
+    from daedalus.evaluation.records import ClipScoreRequest, ClipScoreResult
+    from daedalus.inference import SlotGenerationResult
+    from daedalus.workers import GpuBackendCache, encode_image_base64_png
+
+    registry = _sample_registry(tmp_path)
+    events: list[str] = []
+    gen_entered = threading.Event()
+    allow_gen_finish = threading.Event()
+
+    class _BlockingSdxlAdapter:
+        def __init__(self, base_model: BaseModel) -> None:
+            self.label = f"gpu-{base_model.id}"
+            self.is_loaded = True
+
+        def unload_pipeline(self) -> None:
+            self.is_loaded = False
+            events.append("evict_sdxl")
+
+        def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
+            events.append("gen_start")
+            gen_entered.set()
+            assert allow_gen_finish.wait(timeout=5.0), "generate_slot timed out waiting for release"
+            assert self.is_loaded is True, "SDXL pipeline evicted while generate_slot was active"
+            events.append("gen_end")
+            return SlotGenerationResult(
+                slot=request.slot,
+                image=Image.new("RGB", (64, 64), (80, 120, 160)),
+                worker_label=self.label,
+            )
+
+    class _OomOnceScorer:
+        def __init__(self) -> None:
+            self.is_loaded = False
+            self.failed_once = False
+
+        def unload(self) -> None:
+            self.is_loaded = False
+
+        def score(self, request: ClipScoreRequest) -> ClipScoreResult:
+            self.is_loaded = True
+            if not self.failed_once:
+                self.failed_once = True
+                events.append("score_oom")
+                raise RuntimeError("CUDA out of memory while scoring")
+            events.append("score_ok")
+            return ClipScoreResult(
+                clip_text_score=0.33,
+                clip_style_score=None,
+                scorer_model="fake-openclip",
+            )
+
+    cache = GpuBackendCache(
+        adapter_factory=lambda bm: _BlockingSdxlAdapter(bm),  # type: ignore[arg-type,return-value]
+        scorer_factory=lambda: _OomOnceScorer(),  # type: ignore[arg-type,return-value]
+    )
+    token = "tok-gpu-exec-lock"
+    app = create_worker_app(
+        registry=registry,
+        token=token,
+        gpu_cache=cache,
+        mock=False,
+        worker_label="worker-gpu-lock",
+    )
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+    png_b64 = encode_image_base64_png(Image.new("RGB", (32, 32), (10, 20, 30)))
+
+    gen_status: list[int] = []
+    score_status: list[int] = []
+
+    def _run_generate() -> None:
+        resp = client.post("/v1/generate", json=_valid_generate_payload(), headers=auth)
+        gen_status.append(resp.status_code)
+
+    def _run_score() -> None:
+        resp = client.post(
+            "/v1/score",
+            json={
+                "image_png_base64": png_b64,
+                "prompt": "a flame-tailed fox",
+                "style_adapter_id": None,
+                "slot_label": "SDXL Base",
+            },
+            headers=auth,
+        )
+        score_status.append(resp.status_code)
+
+    t_gen = threading.Thread(target=_run_generate)
+    t_gen.start()
+    assert gen_entered.wait(timeout=5.0), "generate request did not start"
+
+    # /health must remain non-blocking while execution_lock is held
+    health_resp = client.get("/health", headers=auth)
+    assert health_resp.status_code == 200
+    assert health_resp.json()["pipeline_loaded"] is True
+
+    t_score = threading.Thread(target=_run_score)
+    t_score.start()
+    # Give /v1/score a brief window to attempt acquiring execution_lock; it must wait.
+    allow_gen_finish.wait(timeout=0.05)
+    assert events == ["gen_start"]
+
+    allow_gen_finish.set()
+    t_gen.join(timeout=5.0)
+    t_score.join(timeout=5.0)
+
+    assert gen_status == [200]
+    assert score_status == [200]
+    assert events == ["gen_start", "gen_end", "score_oom", "evict_sdxl", "score_ok"]
+
+
+def test_launch_worker_preload_skips_when_registry_has_no_base_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`launch_worker(..., preload=True)` skips preload if Registry has no Base Models."""
+    import uvicorn
+
+    from daedalus.workers import WorkerConfig, launch_worker
+
+    empty_registry = tmp_path / "empty_registry.yaml"
+    empty_registry.write_text(
+        "base_models: []\nstyle_adapters: []\nscratch_checkpoints: []\n",
+        encoding="utf-8",
+    )
+
+    preload_calls: list[str] = []
+    captured_apps: list[Any] = []
+
+    def _fail_if_preloaded(self: Any) -> None:
+        preload_calls.append("called")
+
+    monkeypatch.setattr(SdxlCudaAdapter, "preload", _fail_if_preloaded)
+    monkeypatch.setattr(
+        uvicorn,
+        "run",
+        lambda app, **_kwargs: captured_apps.append(app),
+    )
+
+    launch_worker(
+        WorkerConfig(
+            registry_path=empty_registry,
+            token="tok-empty-preload",
+            mock=False,
+            preload=True,
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert preload_calls == []
+    assert "Skipping --preload" in captured.out
+    assert len(captured_apps) == 1
+    assert captured_apps[0].state.primary_base is None

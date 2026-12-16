@@ -85,18 +85,16 @@ def resolve_centroid_base_dir(registry_path: Path | str) -> Path:
     return resolve_registry_project_root(registry_path)
 
 
-def plan_benchmark(
+def _validate_and_resolve_benchmark_slots(
     config: BenchmarkConfig,
     registry: Registry,
     *,
     max_prompts: int | None = None,
     slot_indices: Sequence[int] | None = None,
     slot_selectors: Sequence[str] | None = None,
-    centroids: Mapping[str, Sequence[float]] | None = None,
-    centroid_base_dir: Path | None = None,
     apply_trigger_words: bool = True,
-) -> BenchmarkPlan:
-    """Validate, filter, resolve Slots, and load centroids once into an immutable BenchmarkPlan."""
+) -> tuple[BenchmarkConfig, tuple[ResolvedSlot, ...]]:
+    """Validate Benchmark inputs, apply Slot/prompt filters, and resolve Slots once."""
     if not isinstance(apply_trigger_words, bool):
         raise EvaluationError("apply_trigger_words must be a boolean.")
     filtered_config = select_benchmark_slots(
@@ -121,6 +119,18 @@ def plan_benchmark(
         registry,
         apply_trigger_words=apply_trigger_words,
     )
+    return effective_config, slots
+
+
+def _build_benchmark_plan(
+    effective_config: BenchmarkConfig,
+    slots: tuple[ResolvedSlot, ...],
+    *,
+    centroids: Mapping[str, Sequence[float]] | None = None,
+    centroid_base_dir: Path | None = None,
+    apply_trigger_words: bool = True,
+) -> BenchmarkPlan:
+    """Load suite CLIP centroids, merge overrides, and assemble an immutable BenchmarkPlan."""
     resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
     if centroids is not None:
         for aid, vec in centroids.items():
@@ -131,6 +141,35 @@ def plan_benchmark(
         slots=slots,
         centroids=tuple(resolved_centroids.items()),
         missing_centroid_adapters=missing,
+        apply_trigger_words=apply_trigger_words,
+    )
+
+
+def plan_benchmark(
+    config: BenchmarkConfig,
+    registry: Registry,
+    *,
+    max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
+    slot_selectors: Sequence[str] | None = None,
+    centroids: Mapping[str, Sequence[float]] | None = None,
+    centroid_base_dir: Path | None = None,
+    apply_trigger_words: bool = True,
+) -> BenchmarkPlan:
+    """Validate, filter, resolve Slots, and load centroids once into an immutable BenchmarkPlan."""
+    effective_config, slots = _validate_and_resolve_benchmark_slots(
+        config,
+        registry,
+        max_prompts=max_prompts,
+        slot_indices=slot_indices,
+        slot_selectors=slot_selectors,
+        apply_trigger_words=apply_trigger_words,
+    )
+    return _build_benchmark_plan(
+        effective_config,
+        slots,
+        centroids=centroids,
+        centroid_base_dir=centroid_base_dir,
         apply_trigger_words=apply_trigger_words,
     )
 
@@ -660,37 +699,20 @@ def stream_benchmark_and_save_run(
     else:
         if registry is None:
             raise EvaluationError("Registry is required when passing a raw BenchmarkConfig.")
-        filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
-        if max_prompts is not None:
-            if isinstance(max_prompts, bool) or not isinstance(max_prompts, int) or max_prompts < 1:
-                raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
-            effective_config = replace(
-                filtered_config, prompts=filtered_config.prompts[:max_prompts]
-            )
-        else:
-            effective_config = filtered_config
-        if not effective_config.prompts:
-            raise EvaluationError(
-                f"Benchmark suite '{effective_config.name}' has no prompts to evaluate."
-            )
-        prelim_slots = resolve_benchmark_slots(
-            effective_config,
+        effective_config, prelim_slots = _validate_and_resolve_benchmark_slots(
+            config,
             registry,
+            max_prompts=max_prompts,
+            slot_indices=slot_indices,
             apply_trigger_words=apply_trigger_words,
         )
         prelim_total_cells = len(effective_config.prompts) * len(prelim_slots)
         try:
-            resolved_centroids = load_suite_centroids(prelim_slots, base_dir=centroid_base_dir)
-            if centroids is not None:
-                for aid, vec in centroids.items():
-                    resolved_centroids[aid] = tuple(float(x) for x in vec)
-            plan = BenchmarkPlan(
-                config=effective_config,
-                slots=prelim_slots,
-                centroids=tuple(resolved_centroids.items()),
-                missing_centroid_adapters=find_missing_suite_centroids(
-                    prelim_slots, resolved_centroids
-                ),
+            plan = _build_benchmark_plan(
+                effective_config,
+                prelim_slots,
+                centroids=centroids,
+                centroid_base_dir=centroid_base_dir,
                 apply_trigger_words=apply_trigger_words,
             )
         except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:

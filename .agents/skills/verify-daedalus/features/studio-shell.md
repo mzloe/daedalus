@@ -1,6 +1,6 @@
 # Studio Shell & Worker Pool
 
-The Studio Shell frames all Daedalus workflows as a full-bleed FastAPI web application styled by 9 modular stylesheets under `src/daedalus/ui/static/css/` (`tokens.css`, `shell.css`, `controls.css`, `generate.css`, `compare.css`, `gallery.css`, `benchmark.css`, `ddpm.css`, `modals.css`, linked directly in `index.html` and mirrored via `@import` in `styles.css`): a collapsible `252px` deep-obsidian left sidebar (`#sidebar`), a slim `52px` context-aware top bar (`#workspace-header`), and a dominant dark charcoal canvas (`#workspace-canvas`, ~82% of desktop width) with a pinned bottom Worker Pool status button (`#worker-status-btn`) opening `#worker-modal`.
+The Studio Shell frames all Daedalus workflows as a full-bleed FastAPI web application styled by 9 modular stylesheets under `src/daedalus/ui/static/css/` (`tokens.css`, `shell.css`, `controls.css`, `generate.css`, `compare.css`, `gallery.css`, `benchmark.css`, `ddpm.css`, `modals.css`, linked directly in `index.html`): a collapsible `252px` deep-obsidian left sidebar (`#sidebar`), a slim `52px` context-aware top bar (`#workspace-header`), and a dominant dark charcoal canvas (`#workspace-canvas`, ~82% of desktop width) with a pinned bottom Worker Pool status button (`#worker-status-btn`) opening `#worker-modal`.
 
 ## Sub-features
 

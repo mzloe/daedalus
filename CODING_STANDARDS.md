@@ -34,7 +34,7 @@ Consult this file **during code review only**. Mechanical style, imports, lint r
 - Every visible control must earn its place; tuck secondary generation knobs behind progressive disclosure (`Parameters` popovers) rather than cluttering the canvas.
 - Guard invalid or unavailable actions inline before submitting requests that would fail with raw HTTP `400`/`503` responses, and clear stale error banners immediately when the user recovers or switches context.
 - Confirm visual polish, readable contrast, natural image framing, and zero clipping at both `1024×768` and `1440×900` against [docs/design/studio-ui-reference.md](docs/design/studio-ui-reference.md).
-- Keep new Studio frontend features modular in dedicated ES modules or scoped CSS sections rather than growing `styles.css` or per-workspace JS monoliths.
+- Keep new Studio frontend features modular in dedicated ES modules or scoped CSS files under `src/daedalus/ui/static/css/` rather than growing per-workspace JS monoliths.
 
 ## 6. Honest Evidence & Doc Hygiene
 

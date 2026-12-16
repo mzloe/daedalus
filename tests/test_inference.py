@@ -781,7 +781,9 @@ def test_multi_base_model_gpu_cache_selects_requested_base_model(
     )
     monkeypatch.setattr("daedalus.inference.SdxlCudaAdapter", _FakeCudaAdapter)
     cli_args = argparse.Namespace(mock=False, mode="gpu", worker_url=None, worker_token=None)
-    cli_adapter, _cli_scorer, cli_mode = _setup_benchmark_backends(cli_args, registry, (slot_b,))
+    cli_adapter, _cli_scorer, cli_mode, _cli_drainer = _setup_benchmark_backends(
+        cli_args, registry, (slot_b,)
+    )
     assert cli_mode == "gpu"
     assert isinstance(cli_adapter, SdxlCudaAdapter)
     assert cli_adapter.config.base_model_id == "sdxl-base-b"
