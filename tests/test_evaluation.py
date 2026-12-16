@@ -1476,9 +1476,24 @@ def test_plan_benchmark_and_stream_with_apply_trigger_words_toggle(tmp_path: Pat
     assert [s.slot.apply_trigger_words for s in reloaded.manifest.slots] == [False, False]
 
 
+def test_stream_benchmark_raw_config_rejects_non_bool_apply_trigger_words(tmp_path: Path) -> None:
+    """Raw BenchmarkConfig streaming preserves the boolean guard on apply_trigger_words."""
+    from typing import Any, cast
 
+    from daedalus.evaluation import stream_benchmark_and_save_run
 
-
-
-
-
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+    with pytest.raises(EvaluationError, match="apply_trigger_words must be a boolean"):
+        list(
+            stream_benchmark_and_save_run(
+                config,
+                registry,
+                MockAdapter(canvas_size=64),
+                MockClipScorer(),
+                runs_dir=tmp_path / "invalid_trigger_runs",
+                max_prompts=1,
+                slot_indices=[0],
+                apply_trigger_words=cast(Any, "no"),
+            )
+        )

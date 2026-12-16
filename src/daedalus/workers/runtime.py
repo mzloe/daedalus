@@ -172,6 +172,7 @@ def create_worker_app(
     app.state.worker_mode = resolved_mode
     app.state.worker_label = resolved_label
     app.state.adapter = primary_adapter
+    app.state.primary_base = primary_base
     app.state.gpu_cache = shared_gpu_cache
     app.state.base_dir = base_dir
     app.state.auth_dependency = require_auth
@@ -278,15 +279,21 @@ def launch_worker(config: WorkerConfig) -> None:
         base_model_id=config.base_model_id,
     )
     if config.preload and not config.mock and hasattr(app.state.adapter, "preload"):
-        print(
-            f"[worker] Preloading Base Model '{app.state.adapter.config.base_model_location}' "
-            "into GPU VRAM before accepting HTTP requests...",
-            flush=True,
-        )
-        t0 = time.perf_counter()
-        app.state.adapter.preload()
-        elapsed = time.perf_counter() - t0
-        print(f"[worker] SDXL pipeline ready in GPU VRAM ({elapsed:.1f}s).", flush=True)
+        if app.state.primary_base is None:
+            print(
+                "[worker] Skipping --preload: no Base Model is registered in the Registry.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[worker] Preloading Base Model '{app.state.adapter.config.base_model_location}' "
+                "into GPU VRAM before accepting HTTP requests...",
+                flush=True,
+            )
+            t0 = time.perf_counter()
+            app.state.adapter.preload()
+            elapsed = time.perf_counter() - t0
+            print(f"[worker] SDXL pipeline ready in GPU VRAM ({elapsed:.1f}s).", flush=True)
 
     mode_tag = "MOCK" if config.mock else "CUDA SDXL"
     display_host = "127.0.0.1" if config.host == "0.0.0.0" else config.host

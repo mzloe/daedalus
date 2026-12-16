@@ -12,7 +12,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "ui" / "static"
 JS_DIR = STATIC_DIR / "js"
 CSS_DIR = STATIC_DIR / "css"
-STYLES_CSS_PATH = STATIC_DIR / "styles.css"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
 
 EXPECTED_CSS_MODULES = (
@@ -55,7 +54,7 @@ def _discover_js_files() -> list[Path]:
 
 
 def _discover_css_files() -> list[Path]:
-    return [STYLES_CSS_PATH, *sorted(CSS_DIR.glob("*.css"))]
+    return sorted(CSS_DIR.glob("*.css"))
 
 
 def _read_all_css_text() -> str:
@@ -159,7 +158,7 @@ def test_ui_js_file_passes_node_syntax_check(js_path: Path) -> None:
     )
 
 
-def test_styles_css_has_no_undefined_css_variables() -> None:
+def test_css_has_no_undefined_css_variables() -> None:
     css_text = _read_all_css_text()
     extra_sources = [INDEX_HTML_PATH.read_text(encoding="utf-8")] + [
         path.read_text(encoding="utf-8") for path in JS_FILES
@@ -195,12 +194,14 @@ def test_modular_css_motion_and_accessibility_invariants() -> None:
         f"Expected modular CSS files {EXPECTED_CSS_MODULES}, found {sorted(discovered_names)}"
     )
 
+    assert not (STATIC_DIR / "styles.css").exists(), (
+        "Legacy unused styles.css should stay removed; index.html links modular css/*.css directly"
+    )
+
     html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
-    manifest_text = STYLES_CSS_PATH.read_text(encoding="utf-8")
     for name in EXPECTED_CSS_MODULES:
         href = f"/static/css/{name}"
         assert href in html_text, f"index.html missing <link> for {href}"
-        assert href in manifest_text, f"styles.css manifest missing @import for {href}"
 
     offenders: dict[str, list[str]] = {}
     for path in css_files:

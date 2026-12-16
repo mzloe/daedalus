@@ -416,13 +416,14 @@ def test_gpu_backend_cache_vram_eviction_across_sdxl_clip_and_cli_path(
     slot_b = ResolvedSlot(slot_index=1, label="Base B", base_model=base_b)
     cli_args = argparse.Namespace(mock=False, mode="gpu", worker_url=None, worker_token=None)
 
-    cli_adapter, cli_scorer, cli_mode = _setup_benchmark_backends(
+    cli_adapter, cli_scorer, cli_mode, cli_drainer = _setup_benchmark_backends(
         cli_args,
         registry,
         (slot_a, slot_b),
         gpu_cache=cache,
     )
     assert cli_mode == "gpu"
+    assert cli_drainer is None
     assert callable(cli_adapter)
 
     req_a = SlotGenerationRequest(

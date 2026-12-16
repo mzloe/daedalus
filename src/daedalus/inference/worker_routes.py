@@ -224,18 +224,19 @@ def create_generate_router(
                 result = static_adapter.generate_slot(slot_request)
             else:
                 assert gpu_cache is not None
-                active_adapter = gpu_cache.get_sdxl_adapter(
-                    slot_request.slot.base_model,
-                    evict=True,
-                    evict_clip=False,
-                )
-                try:
-                    result = active_adapter.generate_slot(slot_request)
-                except Exception as exc:
-                    if not is_cuda_oom_error(exc):
-                        raise
-                    gpu_cache.evict_clip_scorer()
-                    result = active_adapter.generate_slot(slot_request)
+                with gpu_cache.execution_lock:
+                    active_adapter = gpu_cache.get_sdxl_adapter(
+                        slot_request.slot.base_model,
+                        evict=True,
+                        evict_clip=False,
+                    )
+                    try:
+                        result = active_adapter.generate_slot(slot_request)
+                    except Exception as exc:
+                        if not is_cuda_oom_error(exc):
+                            raise
+                        gpu_cache.evict_clip_scorer()
+                        result = active_adapter.generate_slot(slot_request)
         except InferenceError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:

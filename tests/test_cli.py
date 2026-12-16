@@ -359,7 +359,7 @@ def test_cli_benchmark_exits_3_and_saves_partial_run_on_mid_suite_worker_failure
             monkeypatch.setattr(
                 cli_main_mod,
                 "_setup_benchmark_backends",
-                lambda _args, _reg, _slots, gpu_cache=None: (adapter, scorer, "remote"),
+                lambda _args, _reg, _slots, gpu_cache=None: (adapter, scorer, "remote", None),
             )
             rc = main(
                 [
@@ -447,4 +447,93 @@ def test_cli_benchmark_no_trigger_words_flag_persists_false_in_manifest(
     assert reloaded.manifest.parameters.apply_trigger_words is False
     assert reloaded.manifest.slots
     assert all(slot.slot.apply_trigger_words is False for slot in reloaded.manifest.slots)
+
+
+def test_cli_benchmark_remote_forwards_and_drains_failover_sink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI remote Benchmark drains the request-scoped failover sink and prints [failover] lines."""
+    import argparse
+    import importlib
+
+    cli_main_mod = importlib.import_module("daedalus.cli.main")
+    from daedalus.evaluation import MockClipScorer
+    from daedalus.inference import MockAdapter, SlotGenerationRequest, SlotGenerationResult
+    from daedalus.registry import load_registry
+    from daedalus.workers import WorkerFailoverEvent
+
+    registry = load_registry("configs/registry.yaml")
+    # 1. _setup_benchmark_backends returns a non-None drain_failovers callable in remote mode
+    remote_args = argparse.Namespace(
+        mock=False,
+        mode="remote",
+        worker_url=["http://w1.local:8001", "http://w2.local:8002"],
+        worker_token=["tok-shared"],
+    )
+    _adapter, _scorer, resolved_mode, resolved_drainer = cli_main_mod._setup_benchmark_backends(
+        remote_args, registry, ()
+    )
+    assert resolved_mode == "remote"
+    assert callable(resolved_drainer)
+
+    # 2. _handle_benchmark forwards drain_failovers so the per-request list is emptied & printed
+    sink: list[WorkerFailoverEvent] = []
+    mock_adapter = MockAdapter(canvas_size=64, worker_label="Worker 2")
+    call_count = 0
+
+    def _adapter_recording_failover(req: SlotGenerationRequest) -> SlotGenerationResult:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            sink.append(
+                WorkerFailoverEvent(
+                    from_worker_id="w1",
+                    from_worker_label="Worker 1",
+                    to_worker_id="w2",
+                    to_worker_label="Worker 2",
+                    reason="HTTP 502",
+                    slot_index=0,
+                )
+            )
+        return mock_adapter.generate_slot(req)
+
+    def _drain() -> tuple[WorkerFailoverEvent, ...]:
+        drained = tuple(sink)
+        sink.clear()
+        return drained
+
+    monkeypatch.setattr(
+        cli_main_mod,
+        "_setup_benchmark_backends",
+        lambda _args, _reg, _slots, gpu_cache=None: (
+            _adapter_recording_failover,
+            MockClipScorer(),
+            "remote",
+            _drain,
+        ),
+    )
+
+    runs_dir = tmp_path / "cli_failover_drain_runs"
+    rc = main(
+        [
+            "benchmark",
+            "--config",
+            "configs/benchmark_styles.yaml",
+            "--registry",
+            "configs/registry.yaml",
+            "--mode",
+            "remote",
+            "--max-prompts",
+            "1",
+            "--runs-dir",
+            str(runs_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert sink == []
+    assert "[failover] Worker 1 -> Worker 2: HTTP 502" in captured.err
+
 
