@@ -201,17 +201,6 @@ export function runDdpmComparison({
  * ========================================================================== */
 
 /**
- * Validate and dry-run plan an N-way Comparison (returns resolved Slots & Blind assignment).
- */
-export function planComparison(payload) {
-  return requestJson("/api/compare/plan", {
-    method: "POST",
-    body: payload,
-    fallbackError: "Comparison plan failed",
-  });
-}
-
-/**
  * Execute a live N-way Comparison and stream NDJSON per-Slot progress events.
  */
 export function streamComparisonRun(payload, { onEvent, signal } = {}) {

@@ -311,6 +311,10 @@ body:has(#view-compare.is-active:not(.is-hero)) .toast-container {
   bottom: 168px;
 }
 
+body:has(#view-generate.is-active:not(.is-hero) #generate-ddpm-composer:not([hidden])) .toast-container {
+  bottom: 212px;
+}
+
 body:has(#view-ddpm.is-active) .toast-container {
   bottom: 184px;
 }

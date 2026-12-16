@@ -130,12 +130,28 @@ test("slotHasTriggerWords, getSlotTriggerWords, and formatSlotLabel handle trigg
   assert.deepEqual(
     getSlotTriggerWords(
       [
-        { adapter_id: "lol-splash", strength: 0.8 },
         { adapter_id: "pokemon-lora", strength: 0.5 },
+        { adapter_id: "lol-splash", strength: 0.8 },
       ],
       SAMPLE_REGISTRY
     ),
     ["lol_splash_art", "pkmn_sprite"]
+  );
+  // Case-insensitive dedup mirrors backend apply_slot_trigger_words
+  assert.deepEqual(
+    getSlotTriggerWords(
+      [
+        { adapter_id: "a1", strength: 0.9 },
+        { adapter_id: "a2", strength: 0.4 },
+      ],
+      {
+        style_adapters: [
+          { id: "a1", trigger_word: "Pokemon Style" },
+          { id: "a2", trigger_word: "pokemon style" },
+        ],
+      }
+    ),
+    ["Pokemon Style"]
   );
   assert.equal(
     formatSlotLabel("sdxl-base-1.0", [{ adapter_id: "lol-splash", strength: 0.8 }], SAMPLE_REGISTRY, {

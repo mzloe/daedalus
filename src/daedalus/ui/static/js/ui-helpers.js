@@ -22,14 +22,25 @@ export function formatCheckpointShortName(name, fallback = "Scratch DDPM") {
 
 export function getSlotTriggerWords(adapters, registry) {
   const styleAdapters = registry?.style_adapters || [];
+  const active = (adapters || [])
+    .map((ref, idx) => {
+      const strength = Number(ref?.strength ?? 0);
+      if (strength <= 0) return null;
+      const adapter = styleAdapters.find((a) => a.id === ref.adapter_id);
+      const word = typeof adapter?.trigger_word === "string" ? adapter.trigger_word.trim() : "";
+      return word ? { idx, strength, word } : null;
+    })
+    .filter(Boolean);
+
+  active.sort((a, b) => (b.strength !== a.strength ? b.strength - a.strength : a.idx - b.idx));
+
+  const seen = new Set();
   const words = [];
-  for (const ref of adapters || []) {
-    if (Number(ref?.strength ?? 0) <= 0) continue;
-    const adapter = styleAdapters.find((a) => a.id === ref.adapter_id);
-    const word = typeof adapter?.trigger_word === "string" ? adapter.trigger_word.trim() : "";
-    if (word && !words.includes(word)) {
-      words.push(word);
-    }
+  for (const item of active) {
+    const lower = item.word.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    words.push(item.word);
   }
   return words;
 }
@@ -614,8 +625,4 @@ export function renderNoticeBanner(el, notice) {
   if (typeof notice.onDismiss === "function") {
     el.querySelector("[data-notice-dismiss]")?.addEventListener("click", notice.onDismiss);
   }
-}
-
-export function clearNoticeBanner(el) {
-  renderNoticeBanner(el, null);
 }

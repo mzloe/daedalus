@@ -290,7 +290,7 @@ export function showToast(message, { duration = 2600 } = {}) {
   let startedAt = 0;
   let dismissTimer = null;
   let removeTimer = null;
-  let isPaused = false;
+  let pointerPaused = false;
   let isLeaving = false;
 
   const clearTimers = () => {
@@ -324,16 +324,7 @@ export function showToast(message, { duration = 2600 } = {}) {
     removeTimer = window.setTimeout(finalizeRemove, 260);
   };
 
-  const schedule = () => {
-    if (isLeaving || isPaused || document.hidden) return;
-    clearTimers();
-    startedAt = Date.now();
-    dismissTimer = window.setTimeout(dismiss, remainingMs);
-  };
-
-  const pause = () => {
-    if (isLeaving || isPaused) return;
-    isPaused = true;
+  const pauseTimer = () => {
     if (dismissTimer !== null) {
       const elapsed = Date.now() - startedAt;
       remainingMs = Math.max(400, remainingMs - elapsed);
@@ -342,25 +333,39 @@ export function showToast(message, { duration = 2600 } = {}) {
     }
   };
 
-  const resume = () => {
-    if (isLeaving || !isPaused) return;
-    isPaused = false;
+  const schedule = () => {
+    if (isLeaving || pointerPaused || document.hidden) return;
+    clearTimers();
+    startedAt = Date.now();
+    dismissTimer = window.setTimeout(dismiss, remainingMs);
+  };
+
+  const onPointerPause = () => {
+    if (isLeaving || pointerPaused) return;
+    pointerPaused = true;
+    pauseTimer();
+  };
+
+  const onPointerResume = () => {
+    if (isLeaving || !pointerPaused) return;
+    pointerPaused = false;
     schedule();
   };
 
   function onVisibilityChange() {
+    if (isLeaving) return;
     if (document.hidden) {
-      pause();
-    } else {
-      resume();
+      pauseTimer();
+    } else if (!pointerPaused && dismissTimer === null) {
+      schedule();
     }
   }
 
   toast._cleanupToast = cleanup;
-  toast.addEventListener("mouseenter", pause);
-  toast.addEventListener("mouseleave", resume);
-  toast.addEventListener("focusin", pause);
-  toast.addEventListener("focusout", resume);
+  toast.addEventListener("mouseenter", onPointerPause);
+  toast.addEventListener("mouseleave", onPointerResume);
+  toast.addEventListener("focusin", onPointerPause);
+  toast.addEventListener("focusout", onPointerResume);
   toast.addEventListener("click", dismiss);
   toast.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape" || evt.key === "Enter" || evt.key === " ") {
