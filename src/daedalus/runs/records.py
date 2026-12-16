@@ -31,6 +31,7 @@ class RunSlotConfig:
     base_model_id: str | None = None
     adapters: tuple[RunAdapterRef, ...] = ()
     scratch_checkpoint_id: str | None = None
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class RunParameters:
     guidance_scale: float = 7.5
     resolution: int = 1024
     capture_strip: bool = False
+    apply_trigger_words: bool = True
     execution_mode: str = "local"
     extra: tuple[tuple[str, str], ...] = ()
 

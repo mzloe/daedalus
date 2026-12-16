@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createLightboxRegistry,
   evaluateCompareGuard,
   evaluateDdpmGenerateGuard,
   evaluateDdpmRunState,
@@ -12,11 +13,14 @@ import {
   formatHeaderComputeLabel,
   formatSlotLabel,
   formatWorkerHealthSummary,
+  getSlotTriggerWords,
   isCheckpointReadyForTarget,
+  renderDenoisingStripsHtml,
   resolveBenchmarkNoticeState,
   resolveDdpmComputeTarget,
   resolveGenerateComputeTarget,
   resolveRemoteDotStatus,
+  slotHasTriggerWords,
 } from "../../src/daedalus/ui/static/js/ui-helpers.js";
 
 const SAMPLE_REGISTRY = {
@@ -25,8 +29,18 @@ const SAMPLE_REGISTRY = {
     { id: "custom-base", name: "Custom Diffusion", architecture: "custom" },
   ],
   style_adapters: [
-    { id: "pokemon-lora", name: "Pokemon Sprites Style Adapter", base_model_id: "sdxl-base-1.0" },
-    { id: "lol-splash", name: "League of Legends Splash", base_model_id: "sdxl-base-1.0" },
+    {
+      id: "pokemon-lora",
+      name: "Pokemon Sprites Style Adapter",
+      base_model_id: "sdxl-base-1.0",
+      trigger_word: "pkmn_sprite",
+    },
+    {
+      id: "lol-splash",
+      name: "League of Legends Splash",
+      base_model_id: "sdxl-base-1.0",
+      trigger_word: "lol_splash_art",
+    },
     { id: "anime-style", name: "Anime Cel Shading", base_model_id: "sdxl-base-1.0" },
   ],
 };
@@ -86,6 +100,57 @@ test("formatComposerParamsSummary formats resolution, steps, seed, and optional 
   assert.equal(
     formatComposerParamsSummary({ resolution: 1024, steps: 30, seed: 7, capture_strip: true }),
     "1024px · 30 steps · Seed 7 · Strip"
+  );
+  assert.equal(
+    formatComposerParamsSummary({
+      resolution: 768,
+      steps: 25,
+      seed: 42,
+      capture_strip: false,
+      apply_trigger_words: false,
+    }),
+    "768px · 25 steps · Seed 42 · Triggers off"
+  );
+});
+
+test("slotHasTriggerWords, getSlotTriggerWords, and formatSlotLabel handle trigger-word state", () => {
+  assert.equal(
+    slotHasTriggerWords([{ adapter_id: "lol-splash", strength: 0.8 }], SAMPLE_REGISTRY),
+    true
+  );
+  assert.equal(
+    slotHasTriggerWords([{ adapter_id: "lol-splash", strength: 0 }], SAMPLE_REGISTRY),
+    false
+  );
+  assert.equal(
+    slotHasTriggerWords([{ adapter_id: "anime-style", strength: 0.8 }], SAMPLE_REGISTRY),
+    false
+  );
+  assert.deepEqual(
+    getSlotTriggerWords(
+      [
+        { adapter_id: "lol-splash", strength: 0.8 },
+        { adapter_id: "pokemon-lora", strength: 0.5 },
+      ],
+      SAMPLE_REGISTRY
+    ),
+    ["lol_splash_art", "pkmn_sprite"]
+  );
+  assert.equal(
+    formatSlotLabel("sdxl-base-1.0", [{ adapter_id: "lol-splash", strength: 0.8 }], SAMPLE_REGISTRY, {
+      applyTriggerWords: false,
+    }),
+    "LoL Splash · 0.8 (no trigger)"
+  );
+  // Adapter with no trigger word does not append (no trigger)
+  assert.equal(
+    formatSlotLabel(
+      "sdxl-base-1.0",
+      [{ adapter_id: "anime-style", strength: 0.8 }],
+      SAMPLE_REGISTRY,
+      { applyTriggerWords: false }
+    ),
+    "Anime · 0.8"
   );
 });
 
@@ -404,4 +469,66 @@ test("resolveBenchmarkNoticeState prioritizes errors over unavailable notice", (
     }),
     null
   );
+});
+
+test("createLightboxRegistry registers items sequentially and supports URL deduplication", () => {
+  const plain = createLightboxRegistry();
+  assert.equal(plain.register("", "ignored"), -1);
+  assert.equal(plain.register("/a.png", "First"), 0);
+  assert.equal(plain.register("/a.png", "Duplicate allowed"), 1);
+  assert.equal(plain.size, 2);
+  assert.deepEqual(plain.items, [
+    { url: "/a.png", caption: "First" },
+    { url: "/a.png", caption: "Duplicate allowed" },
+  ]);
+
+  const dedup = createLightboxRegistry({ deduplicateByUrl: true });
+  assert.equal(dedup.register("/a.png", "First"), 0);
+  assert.equal(dedup.register("/b.png", "Second"), 1);
+  assert.equal(dedup.register("/a.png", "Again"), 0);
+  assert.equal(dedup.getIndex("/b.png"), 1);
+  assert.equal(dedup.getIndex("/missing.png"), -1);
+  assert.equal(dedup.size, 2);
+});
+
+test("renderDenoisingStripsHtml renders section, cards-only, and escaped markup cleanly", () => {
+  assert.equal(renderDenoisingStripsHtml([]), "");
+  assert.equal(renderDenoisingStripsHtml([{ url: "" }]), "");
+
+  const fullHtml = renderDenoisingStripsHtml(
+    [
+      {
+        url: "/strips/s0.png",
+        caption: 'Model A <script>"x"</script>',
+        dataIndex: 3,
+      },
+    ],
+    {
+      sectionId: "compare-strips-section",
+      listId: "compare-strips-list",
+      title: "Denoising Progression Strips",
+      hint: "t=1000 → t=0",
+      dataAttr: "data-arena-lb",
+    }
+  );
+  assert.match(fullHtml, /id="compare-strips-section"/);
+  assert.match(fullHtml, /id="compare-strips-list"/);
+  assert.match(fullHtml, /data-arena-lb="3"/);
+  assert.match(fullHtml, /&lt;script&gt;&quot;x&quot;&lt;\/script&gt;/);
+  assert.doesNotMatch(fullHtml, /<script>/);
+
+  const cardsOnly = renderDenoisingStripsHtml(
+    [{ url: "/strips/g0.png", caption: "Strip 0", dataIndex: 5 }],
+    { includeSection: false, dataAttr: "data-lb-index" }
+  );
+  assert.doesNotMatch(cardsOnly, /section-heading/);
+  assert.match(cardsOnly, /data-lb-index="5"/);
+
+  const singleWithId = renderDenoisingStripsHtml(
+    [{ url: "/strips/one.png", caption: "Single", buttonId: "generate-strip-btn", dataIndex: 1 }],
+    { sectionId: "generate-strips-section", wrapList: false, dataAttr: "data-gen-lb" }
+  );
+  assert.match(singleWithId, /id="generate-strips-section"/);
+  assert.match(singleWithId, /id="generate-strip-btn"/);
+  assert.doesNotMatch(singleWithId, /class="run-strips"/);
 });

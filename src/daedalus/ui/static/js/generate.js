@@ -9,6 +9,14 @@
 
 import { runDdpmComparison, streamComparisonRun } from "./api.js";
 import {
+  bindDdpmComposerControls,
+  bindSdxlComposerControls,
+  positionAnchoredPopover,
+  renderStarterPromptChips,
+  syncDdpmComposerControls,
+  syncSdxlComposerControls,
+} from "./composer-controls.js";
+import {
   buildAdapterOptionsHtml,
   emit,
   escapeHtml,
@@ -21,17 +29,46 @@ import {
   state,
 } from "./state.js";
 import {
-  autoSizeTextarea,
+  createLightboxRegistry,
   evaluateDdpmGenerateGuard,
   evaluateSdxlGenerateGuard,
   formatCheckpointShortName,
-  formatComposerParamsSummary,
   formatSlotLabel,
+  renderDenoisingStripsHtml,
   renderNoticeBanner,
   resolveGenerateComputeTarget,
   resolveRemoteDotStatus,
 } from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
+
+const GENERATE_SDXL_IDS = Object.freeze({
+  prompt: "generate-prompt",
+  negativePrompt: "gen-param-negative-prompt",
+  seed: "gen-param-seed",
+  seedRandom: "gen-param-seed-random",
+  steps: "gen-param-steps",
+  stepsValue: "gen-param-steps-value",
+  cfg: "gen-param-cfg",
+  cfgValue: "gen-param-cfg-value",
+  resolutionGroup: "gen-param-resolution",
+  captureStrip: "gen-param-denoising-strip",
+  triggerWords: "generate-trigger-words",
+  summary: "generate-params-summary",
+  submit: "generate-submit",
+  settingsBtn: "generate-settings-btn",
+  settingsPopover: "generate-settings-popover",
+  closeSettingsBtn: "generate-close-settings-btn",
+});
+
+const GENERATE_DDPM_IDS = Object.freeze({
+  seed: "gen-ddpm-seed",
+  seedRandom: "gen-ddpm-seed-random",
+  steps: "gen-ddpm-steps",
+  stepsValue: "gen-ddpm-steps-value",
+  gridSizeGroup: "gen-ddpm-grid-size",
+  captureStrip: "gen-ddpm-strip",
+  submit: "generate-ddpm-submit",
+});
 
 let activeAbortController = null;
 let blendSectionExpanded = false;
@@ -57,6 +94,7 @@ function getCurrentModelLabel() {
   return formatSlotLabel(g.baseModelId, g.adapters, state.registry, {
     sdxlBaseLabel: "SDXL 1.0 Base",
     missingBaseLabel: "SDXL Base",
+    applyTriggerWords: g.params.apply_trigger_words !== false,
   });
 }
 
@@ -107,14 +145,7 @@ export function setGenerateModelPopoverOpen(isOpen) {
   if (!pop || !btn) return;
   if (isOpen) {
     renderGenerateModelPopover();
-    const rect = btn.getBoundingClientRect();
-    const popWidth = 396;
-    const clampedLeft = Math.min(
-      Math.max(rect.left, 16),
-      Math.max(16, window.innerWidth - popWidth - 16)
-    );
-    pop.style.top = `${rect.bottom + 8}px`;
-    pop.style.left = `${clampedLeft}px`;
+    positionAnchoredPopover(pop, btn.getBoundingClientRect(), { width: 396 });
   }
   pop.hidden = !isOpen;
   btn.classList.toggle("is-open", isOpen);
@@ -441,24 +472,14 @@ function renderGenerateNotice() {
 }
 
 export function renderGenerateStarterChips() {
-  const container = document.getElementById("generate-starter-chips");
-  if (!container) return;
-  container.innerHTML = (state.starterPrompts || [])
-    .map(
-      (item, idx) =>
-        `<button class="starter-chip" type="button" data-gen-starter="${idx}">${escapeHtml(item.label)}</button>`
-    )
-    .join("");
-
-  container.querySelectorAll("[data-gen-starter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.genStarter);
-      const starter = state.starterPrompts[idx];
-      if (!starter) return;
+  renderStarterPromptChips("generate-starter-chips", state.starterPrompts, {
+    dataAttr: "genStarter",
+    dataAttrHtml: "data-gen-starter",
+    onSelect: (starter) => {
       state.generate.params.prompt = starter.prompt;
       syncGenerateComposerControls();
       document.getElementById("generate-prompt")?.focus();
-    });
+    },
   });
 }
 
@@ -509,58 +530,15 @@ export function syncGenerateComposerControls() {
   }
 
   // Sync SDXL composer inputs
-  const p = g.params;
-  const promptEl = document.getElementById("generate-prompt");
-  if (promptEl && promptEl.value !== p.prompt) {
-    promptEl.value = p.prompt;
-    autoSizeTextarea(promptEl);
-  }
-  const negEl = document.getElementById("gen-param-negative-prompt");
-  if (negEl && negEl.value !== p.negative_prompt) negEl.value = p.negative_prompt;
-  const seedEl = document.getElementById("gen-param-seed");
-  if (seedEl && document.activeElement !== seedEl) seedEl.value = String(p.seed);
-  const stepsEl = document.getElementById("gen-param-steps");
-  const stepsVal = document.getElementById("gen-param-steps-value");
-  if (stepsEl) stepsEl.value = String(p.steps);
-  if (stepsVal) stepsVal.textContent = String(p.steps);
-  const cfgEl = document.getElementById("gen-param-cfg");
-  const cfgVal = document.getElementById("gen-param-cfg-value");
-  if (cfgEl) cfgEl.value = String(p.guidance_scale);
-  if (cfgVal) cfgVal.textContent = String(p.guidance_scale);
-  document.querySelectorAll("#gen-param-resolution .seg-btn").forEach((btn) => {
-    const val = Number(btn.dataset.resolution);
-    btn.classList.toggle("is-active", p.resolution <= 768 ? val === 768 : val === 1024);
+  syncSdxlComposerControls(GENERATE_SDXL_IDS, g.params, {
+    running: g.running,
   });
-  const stripEl = document.getElementById("gen-param-denoising-strip");
-  if (stripEl) stripEl.checked = Boolean(p.capture_strip);
-
-  const summaryEl = document.getElementById("generate-params-summary");
-  if (summaryEl) {
-    summaryEl.textContent = formatComposerParamsSummary(p);
-  }
   const activeChip = document.getElementById("generate-active-model-chip");
   if (activeChip) activeChip.textContent = getCurrentModelLabel();
 
-  const submitBtn = document.getElementById("generate-submit");
-  if (submitBtn) {
-    submitBtn.disabled = Boolean(g.running);
-    submitBtn.classList.toggle("is-running", Boolean(g.running));
-    submitBtn.classList.toggle("is-ready", !g.running && Boolean(p.prompt.trim()));
-  }
-
   // Sync DDPM composer inputs
   const dp = g.ddpmParams;
-  const dSeed = document.getElementById("gen-ddpm-seed");
-  if (dSeed && document.activeElement !== dSeed) dSeed.value = String(dp.seed);
-  const dSteps = document.getElementById("gen-ddpm-steps");
-  const dStepsVal = document.getElementById("gen-ddpm-steps-value");
-  if (dSteps) dSteps.value = String(dp.ddimSteps);
-  if (dStepsVal) dStepsVal.textContent = String(dp.ddimSteps);
-  document.querySelectorAll("#gen-ddpm-grid-size .seg-btn").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.grid === dp.gridSize);
-  });
-  const dStrip = document.getElementById("gen-ddpm-strip");
-  if (dStrip) dStrip.checked = Boolean(dp.captureStrip);
+  syncDdpmComposerControls(GENERATE_DDPM_IDS, dp);
 
   const dSummary = document.getElementById("gen-ddpm-summary");
   const ckpt = getSelectedCheckpoint();
@@ -663,26 +641,34 @@ function renderGenerateResult() {
       </div>
     `;
 
+  const lightbox = createLightboxRegistry();
+  const imgLbIdx = result.imageUrl
+    ? lightbox.register(result.imageUrl, `${result.modelLabel} · ${result.prompt}`)
+    : -1;
+  const stripLbIdx = result.stripUrl
+    ? lightbox.register(result.stripUrl, `${result.modelLabel} · Denoising progression`)
+    : -1;
+
   const stripHtml = result.stripUrl
-    ? `
-      <div id="generate-strips-section" class="compare-strips-section">
-        <div class="section-heading">
-          <h2>Denoising Progression Strip</h2>
-          <span class="section-hint">Noise → final image · Click to zoom</span>
-        </div>
-        <div class="strip-card">
-          <div class="strip-caption">${escapeHtml(result.modelLabel)} · Denoising progression</div>
-          <button
-            id="generate-strip-btn"
-            class="strip-image-btn"
-            type="button"
-            title="Open denoising strip in Lightbox"
-          >
-            <img src="${escapeHtml(result.stripUrl)}" alt="${escapeHtml(result.modelLabel)} denoising progression" />
-          </button>
-        </div>
-      </div>
-    `
+    ? renderDenoisingStripsHtml(
+        [
+          {
+            url: result.stripUrl,
+            caption: `${result.modelLabel} · Denoising progression`,
+            alt: `${result.modelLabel} denoising progression`,
+            buttonId: "generate-strip-btn",
+            dataIndex: stripLbIdx,
+          },
+        ],
+        {
+          sectionId: "generate-strips-section",
+          sectionClass: "compare-strips-section",
+          wrapList: false,
+          title: "Denoising Progression Strip",
+          hint: "Noise → final image · Click to zoom",
+          dataAttr: "data-gen-lb",
+        }
+      )
     : "";
 
   feed.innerHTML = `
@@ -721,19 +707,14 @@ function renderGenerateResult() {
     </div>
   `;
 
-  const lbItems = [];
-  if (result.imageUrl) {
-    lbItems.push({ url: result.imageUrl, caption: `${result.modelLabel} · ${result.prompt}` });
-  }
-  if (result.stripUrl) {
-    lbItems.push({ url: result.stripUrl, caption: `${result.modelLabel} · Denoising progression` });
-  }
   feed.querySelector("#generate-result-img-btn")?.addEventListener("click", () => {
-    if (lbItems.length) openLightbox(lbItems, 0);
+    if (imgLbIdx >= 0) openLightbox(lightbox.items, imgLbIdx);
   });
-  feed.querySelector("#generate-strip-btn")?.addEventListener("click", () => {
-    if (lbItems.length > 1) openLightbox(lbItems, 1);
-    else if (lbItems.length) openLightbox(lbItems, 0);
+  feed.querySelectorAll("[data-gen-lb]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lbIdx = Number(btn.dataset.genLb);
+      if (lbIdx >= 0) openLightbox(lightbox.items, lbIdx);
+    });
   });
   feed.querySelector("#generate-inspect-btn")?.addEventListener("click", () => {
     if (result.runId) {
@@ -780,6 +761,7 @@ async function submitSdxlGeneration() {
   setGenerateModelPopoverOpen(false);
 
   const modelLabel = getCurrentModelLabel();
+  const applyTriggerWords = g.params.apply_trigger_words !== false;
   const payload = {
     prompt,
     negative_prompt: g.params.negative_prompt || "",
@@ -788,6 +770,7 @@ async function submitSdxlGeneration() {
     guidance_scale: Number(g.params.guidance_scale),
     resolution: Number(g.params.resolution),
     capture_strip: Boolean(g.params.capture_strip),
+    apply_trigger_words: applyTriggerWords,
     blind_mode: false,
     slots: [
       {
@@ -797,6 +780,7 @@ async function submitSdxlGeneration() {
           strength: Number(a.strength),
         })),
         label: modelLabel,
+        apply_trigger_words: applyTriggerWords,
       },
     ],
   };
@@ -1009,94 +993,20 @@ export function bindGenerateEvents() {
   });
 
   // SDXL Prompt Composer bindings
-  const promptEl = document.getElementById("generate-prompt");
-  promptEl?.addEventListener("input", () => {
-    state.generate.params.prompt = promptEl.value;
-    autoSizeTextarea(promptEl);
-    syncGenerateComposerControls();
+  bindSdxlComposerControls(GENERATE_SDXL_IDS, () => state.generate.params, {
+    onChange: syncGenerateComposerControls,
+    onSubmit: submitSdxlGeneration,
+    onSetSettingsOpen: setGenerateSettingsOpen,
+    onTriggerWordsChange: () => {
+      renderGenerateHeader();
+    },
   });
-  promptEl?.addEventListener("keydown", (evt) => {
-    if ((evt.metaKey || evt.ctrlKey) && evt.key === "Enter") {
-      evt.preventDefault();
-      submitSdxlGeneration();
-    }
-  });
-
-  const toggleSettings = (evt) => {
-    evt.stopPropagation();
-    const pop = document.getElementById("generate-settings-popover");
-    setGenerateSettingsOpen(Boolean(pop?.hidden));
-  };
-  document.getElementById("generate-settings-btn")?.addEventListener("click", toggleSettings);
-  document.getElementById("generate-params-summary")?.addEventListener("click", toggleSettings);
-  document.getElementById("generate-close-settings-btn")?.addEventListener("click", () => {
-    setGenerateSettingsOpen(false);
-  });
-
-  document.getElementById("gen-param-negative-prompt")?.addEventListener("input", (evt) => {
-    state.generate.params.negative_prompt = evt.target.value;
-  });
-  document.getElementById("gen-param-seed")?.addEventListener("input", (evt) => {
-    const val = Number.parseInt(evt.target.value, 10);
-    if (!Number.isNaN(val) && val >= 0) {
-      state.generate.params.seed = val;
-      syncGenerateComposerControls();
-    }
-  });
-  document.getElementById("gen-param-seed-random")?.addEventListener("click", () => {
-    state.generate.params.seed = Math.floor(Math.random() * 999999) + 1;
-    syncGenerateComposerControls();
-  });
-  document.getElementById("gen-param-steps")?.addEventListener("input", (evt) => {
-    state.generate.params.steps = Number.parseInt(evt.target.value, 10);
-    syncGenerateComposerControls();
-  });
-  document.getElementById("gen-param-cfg")?.addEventListener("input", (evt) => {
-    state.generate.params.guidance_scale = Number.parseFloat(evt.target.value);
-    syncGenerateComposerControls();
-  });
-  document.querySelectorAll("#gen-param-resolution .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.generate.params.resolution = Number(btn.dataset.resolution);
-      syncGenerateComposerControls();
-    });
-  });
-  document.getElementById("gen-param-denoising-strip")?.addEventListener("change", (evt) => {
-    state.generate.params.capture_strip = Boolean(evt.target.checked);
-    syncGenerateComposerControls();
-  });
-  document.getElementById("generate-submit")?.addEventListener("click", submitSdxlGeneration);
 
   // DDPM Composer bindings
-  document.getElementById("gen-ddpm-seed")?.addEventListener("input", (evt) => {
-    const val = Number.parseInt(evt.target.value, 10);
-    if (!Number.isNaN(val) && val >= 0) {
-      state.generate.ddpmParams.seed = Math.min(val, 2147483647);
-      syncGenerateComposerControls();
-    }
+  bindDdpmComposerControls(GENERATE_DDPM_IDS, () => state.generate.ddpmParams, {
+    onChange: syncGenerateComposerControls,
+    onSubmit: submitDdpmGeneration,
   });
-  document.getElementById("gen-ddpm-seed-random")?.addEventListener("click", () => {
-    state.generate.ddpmParams.seed = Math.floor(Math.random() * 999999) + 1;
-    syncGenerateComposerControls();
-  });
-  document.getElementById("gen-ddpm-steps")?.addEventListener("input", (evt) => {
-    const val = Number.parseInt(evt.target.value, 10);
-    if (!Number.isNaN(val)) {
-      state.generate.ddpmParams.ddimSteps = val;
-      syncGenerateComposerControls();
-    }
-  });
-  document.querySelectorAll("#gen-ddpm-grid-size .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.generate.ddpmParams.gridSize = btn.dataset.grid || "2x2";
-      syncGenerateComposerControls();
-    });
-  });
-  document.getElementById("gen-ddpm-strip")?.addEventListener("change", (evt) => {
-    state.generate.ddpmParams.captureStrip = Boolean(evt.target.checked);
-    syncGenerateComposerControls();
-  });
-  document.getElementById("generate-ddpm-submit")?.addEventListener("click", submitDdpmGeneration);
 
   on(EVENTS.WORKERS_CHANGED, handleGenerateWorkerPoolUpdated);
   on(EVENTS.CHECKPOINTS_UPDATED, handleGenerateCheckpointsUpdated);

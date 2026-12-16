@@ -15,7 +15,6 @@ from daedalus.inference import (
     ComparisonRequest,
     RemoteWorkerAdapter,
     SlotSpec,
-    create_worker_app,
     plan_comparison,
     run_comparison_stream,
 )
@@ -32,6 +31,7 @@ from daedalus.workers import (
     WorkerValidationError,
     activate_worker_in_pool,
     add_worker_to_pool,
+    create_worker_app,
     mask_worker_token,
     normalize_worker_url,
     order_workers_for_attempt,

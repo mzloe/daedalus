@@ -21,6 +21,7 @@ from daedalus.evaluation.records import (
     BenchmarkCellResult,
     BenchmarkFailedEvent,
     BenchmarkFailoverEvent,
+    BenchmarkPlan,
     BenchmarkProgressEvent,
     BenchmarkRunOutcome,
     BenchmarkRunSavedEvent,
@@ -42,7 +43,7 @@ from daedalus.inference.records import (
 )
 from daedalus.lora.centroid import load_centroid
 from daedalus.lora.errors import LoraPipelineError
-from daedalus.registry import BenchmarkConfig, Registry
+from daedalus.registry import BenchmarkConfig, Registry, resolve_registry_project_root
 from daedalus.runs import (
     DEFAULT_BENCHMARK_CSV_RELPATH,
     DEFAULT_BENCHMARK_JSON_RELPATH,
@@ -81,10 +82,57 @@ def _safe_file_slug(raw: str) -> str:
 
 def resolve_centroid_base_dir(registry_path: Path | str) -> Path:
     """Resolve the project root directory used for relative Style Adapter centroid paths."""
-    parent = Path(registry_path).resolve().parent
-    if parent.name == "configs" and parent.parent.is_dir():
-        return parent.parent
-    return parent
+    return resolve_registry_project_root(registry_path)
+
+
+def plan_benchmark(
+    config: BenchmarkConfig,
+    registry: Registry,
+    *,
+    max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
+    slot_selectors: Sequence[str] | None = None,
+    centroids: Mapping[str, Sequence[float]] | None = None,
+    centroid_base_dir: Path | None = None,
+    apply_trigger_words: bool = True,
+) -> BenchmarkPlan:
+    """Validate, filter, resolve Slots, and load centroids once into an immutable BenchmarkPlan."""
+    if not isinstance(apply_trigger_words, bool):
+        raise EvaluationError("apply_trigger_words must be a boolean.")
+    filtered_config = select_benchmark_slots(
+        config,
+        slot_indices=slot_indices,
+        slot_selectors=slot_selectors,
+    )
+    if max_prompts is not None:
+        if isinstance(max_prompts, bool) or not isinstance(max_prompts, int) or max_prompts < 1:
+            raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
+        effective_config = replace(filtered_config, prompts=filtered_config.prompts[:max_prompts])
+    else:
+        effective_config = filtered_config
+
+    if not effective_config.prompts:
+        raise EvaluationError(
+            f"Benchmark suite '{effective_config.name}' has no prompts to evaluate."
+        )
+
+    slots = resolve_benchmark_slots(
+        effective_config,
+        registry,
+        apply_trigger_words=apply_trigger_words,
+    )
+    resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
+    if centroids is not None:
+        for aid, vec in centroids.items():
+            resolved_centroids[aid] = tuple(float(x) for x in vec)
+    missing = find_missing_suite_centroids(slots, resolved_centroids)
+    return BenchmarkPlan(
+        config=effective_config,
+        slots=slots,
+        centroids=tuple(resolved_centroids.items()),
+        missing_centroid_adapters=missing,
+        apply_trigger_words=apply_trigger_words,
+    )
 
 
 def load_suite_centroids(
@@ -195,9 +243,36 @@ def _invoke_scorer(
         ) from exc
 
 
+def _coerce_benchmark_plan(
+    config_or_plan: BenchmarkPlan | BenchmarkConfig,
+    registry: Registry | None,
+    *,
+    max_prompts: int | None = None,
+    slot_indices: Sequence[int] | None = None,
+    slot_selectors: Sequence[str] | None = None,
+    centroids: Mapping[str, Sequence[float]] | None = None,
+    centroid_base_dir: Path | None = None,
+    apply_trigger_words: bool = True,
+) -> BenchmarkPlan:
+    if isinstance(config_or_plan, BenchmarkPlan):
+        return config_or_plan
+    if registry is None:
+        raise EvaluationError("Registry is required when passing a raw BenchmarkConfig.")
+    return plan_benchmark(
+        config_or_plan,
+        registry,
+        max_prompts=max_prompts,
+        slot_indices=slot_indices,
+        slot_selectors=slot_selectors,
+        centroids=centroids,
+        centroid_base_dir=centroid_base_dir,
+        apply_trigger_words=apply_trigger_words,
+    )
+
+
 def run_benchmark_stream(
-    config: BenchmarkConfig,
-    registry: Registry,
+    config: BenchmarkPlan | BenchmarkConfig,
+    registry: Registry | None,
     adapter: InferenceAdapter | SlotGenerator,
     scorer: ClipScorer,
     *,
@@ -205,36 +280,22 @@ def run_benchmark_stream(
     slot_indices: Sequence[int] | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
-    merge_suite_centroids: bool = True,
+    apply_trigger_words: bool = True,
     gpu_cache: GpuBackendCache | None = None,
 ) -> Iterator[BenchmarkProgressEvent]:
     """Execute a Benchmark prompt suite sequentially across Slots, yielding live cell events."""
-    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
-    if max_prompts is not None:
-        if isinstance(max_prompts, bool) or max_prompts < 1:
-            raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
-        prompts = filtered_config.prompts[:max_prompts]
-    else:
-        prompts = filtered_config.prompts
-
-    if not prompts:
-        raise EvaluationError(
-            f"Benchmark suite '{filtered_config.name}' has no prompts to evaluate."
-        )
-
-    slots = resolve_benchmark_slots(filtered_config, registry)
-    if centroids is not None and not merge_suite_centroids:
-        resolved_centroids: dict[str, tuple[float, ...]] = {
-            aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
-        }
-    else:
-        resolved_centroids = load_suite_centroids(
-            slots,
-            base_dir=centroid_base_dir,
-        )
-        if centroids is not None:
-            for aid, vec in centroids.items():
-                resolved_centroids[aid] = tuple(float(x) for x in vec)
+    plan = _coerce_benchmark_plan(
+        config,
+        registry,
+        max_prompts=max_prompts,
+        slot_indices=slot_indices,
+        centroids=centroids,
+        centroid_base_dir=centroid_base_dir,
+        apply_trigger_words=apply_trigger_words,
+    )
+    prompts = plan.config.prompts
+    slots = plan.slots
+    resolved_centroids = plan.centroids_map
 
     # Unique ordered adapter IDs referenced anywhere in the suite
     suite_adapter_ids: list[str] = []
@@ -243,24 +304,29 @@ def run_benchmark_stream(
             if a.adapter.id not in suite_adapter_ids:
                 suite_adapter_ids.append(a.adapter.id)
 
-    total_prompts = len(prompts)
-    total_slots = len(slots)
-    total_cells = total_prompts * total_slots
+    total_prompts = plan.total_prompts
+    total_slots = plan.total_slots
+    total_cells = plan.total_cells
     completed = 0
 
     for prompt_idx, prompt_entry in enumerate(prompts):
         # Deterministic per-prompt seed shared identically across all Slots
-        prompt_seed = config.seed + prompt_idx
+        prompt_seed = plan.config.seed + prompt_idx
         for slot in slots:
             gen_request = SlotGenerationRequest(
                 slot=slot,
-                prompt=apply_slot_trigger_words(prompt_entry.prompt, slot),
+                prompt=apply_slot_trigger_words(
+                    prompt_entry.prompt,
+                    slot,
+                    enabled=slot.apply_trigger_words,
+                ),
                 negative_prompt=prompt_entry.negative_prompt,
                 seed=prompt_seed,
-                steps=config.steps,
-                guidance_scale=config.guidance_scale,
-                resolution=config.resolution,
+                steps=plan.config.steps,
+                guidance_scale=plan.config.guidance_scale,
+                resolution=plan.config.resolution,
                 capture_strip=False,
+                apply_trigger_words=slot.apply_trigger_words,
             )
             if gpu_cache is not None:
                 gpu_cache.evict_clip_scorer()
@@ -311,8 +377,8 @@ def run_benchmark_stream(
 
 
 def run_benchmark(
-    config: BenchmarkConfig,
-    registry: Registry,
+    config: BenchmarkPlan | BenchmarkConfig,
+    registry: Registry | None,
     adapter: InferenceAdapter | SlotGenerator,
     scorer: ClipScorer,
     *,
@@ -320,45 +386,42 @@ def run_benchmark(
     slot_indices: Sequence[int] | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
+    apply_trigger_words: bool = True,
     execution_mode: str = "mock",
     created_at: str | None = None,
 ) -> BenchmarkRunOutcome:
     """Execute a full Benchmark suite and return an immutable BenchmarkRunOutcome."""
-    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
-    effective_config = (
-        replace(filtered_config, prompts=filtered_config.prompts[:max_prompts])
-        if max_prompts is not None
-        else filtered_config
+    plan = _coerce_benchmark_plan(
+        config,
+        registry,
+        max_prompts=max_prompts,
+        slot_indices=slot_indices,
+        centroids=centroids,
+        centroid_base_dir=centroid_base_dir,
+        apply_trigger_words=apply_trigger_words,
     )
-    slots = resolve_benchmark_slots(effective_config, registry)
-    resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-    if centroids is not None:
-        for aid, vec in centroids.items():
-            resolved_centroids[aid] = tuple(float(x) for x in vec)
-    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
     cells = tuple(
         event.cell
         for event in run_benchmark_stream(
-            effective_config,
+            plan,
             registry,
             adapter,
             scorer,
-            centroids=resolved_centroids,
-            merge_suite_centroids=False,
         )
     )
     aggregates = aggregate_benchmark_scores(cells)
     scorer_model = cells[-1].scorer_model if cells else scorer.model_name
     timestamp = created_at or datetime.now(UTC).isoformat().replace("+00:00", "Z")
     return BenchmarkRunOutcome(
-        config=effective_config,
-        slots=slots,
+        config=plan.config,
+        slots=plan.slots,
         cells=cells,
         aggregates=aggregates,
         execution_mode=execution_mode,
         scorer_model=scorer_model,
         created_at=timestamp,
-        missing_centroid_adapters=missing_centroids,
+        missing_centroid_adapters=plan.missing_centroid_adapters,
+        apply_trigger_words=plan.apply_trigger_words,
     )
 
 
@@ -402,6 +465,7 @@ def benchmark_outcome_to_manifest(
                         RunAdapterRef(adapter_id=a.adapter.id, strength=a.strength)
                         for a in slot.adapters
                     ),
+                    apply_trigger_words=slot.apply_trigger_words,
                 ),
                 image_relpath=f"slots/slot_{slot.slot_index:02d}.png",
                 elapsed_seconds=round(total_time_by_slot.get(slot.slot_index, 0.0), 3),
@@ -457,6 +521,7 @@ def benchmark_outcome_to_manifest(
             guidance_scale=cfg.guidance_scale,
             resolution=cfg.resolution,
             capture_strip=False,
+            apply_trigger_words=outcome.apply_trigger_words,
             execution_mode=outcome.execution_mode,
             extra=(
                 ("suite_name", cfg.name),
@@ -570,8 +635,8 @@ def _resolve_benchmark_failover_drainer(
 
 
 def stream_benchmark_and_save_run(
-    config: BenchmarkConfig,
-    registry: Registry,
+    config: BenchmarkPlan | BenchmarkConfig,
+    registry: Registry | None,
     adapter: InferenceAdapter | SlotGenerator,
     scorer: ClipScorer,
     *,
@@ -580,7 +645,7 @@ def stream_benchmark_and_save_run(
     slot_indices: Sequence[int] | None = None,
     centroids: Mapping[str, Sequence[float]] | None = None,
     centroid_base_dir: Path | None = None,
-    merge_suite_centroids: bool = True,
+    apply_trigger_words: bool = True,
     execution_mode: str = "mock",
     title: str | None = None,
     notes: str = "",
@@ -590,45 +655,54 @@ def stream_benchmark_and_save_run(
     gpu_cache: GpuBackendCache | None = None,
 ) -> Iterator[BenchmarkStreamEvent]:
     """Execute a Benchmark suite, emit lifecycle events, and persist a full or partial Run."""
-    filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
-    if max_prompts is not None:
-        if isinstance(max_prompts, bool) or max_prompts < 1:
-            raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
-        effective_config = replace(filtered_config, prompts=filtered_config.prompts[:max_prompts])
+    if isinstance(config, BenchmarkPlan):
+        plan = config
     else:
-        effective_config = filtered_config
-
-    if not effective_config.prompts:
-        raise EvaluationError(
-            f"Benchmark suite '{effective_config.name}' has no prompts to evaluate."
-        )
-
-    slots = resolve_benchmark_slots(effective_config, registry)
-    total_prompts = len(effective_config.prompts)
-    total_slots = len(slots)
-    total_cells = total_prompts * total_slots
-
-    try:
-        if centroids is not None and not merge_suite_centroids:
-            resolved_centroids: dict[str, tuple[float, ...]] = {
-                aid: tuple(float(x) for x in vec) for aid, vec in centroids.items()
-            }
+        if registry is None:
+            raise EvaluationError("Registry is required when passing a raw BenchmarkConfig.")
+        filtered_config = select_benchmark_slots(config, slot_indices=slot_indices)
+        if max_prompts is not None:
+            if isinstance(max_prompts, bool) or not isinstance(max_prompts, int) or max_prompts < 1:
+                raise EvaluationError(f"max_prompts must be >= 1, got {max_prompts!r}")
+            effective_config = replace(
+                filtered_config, prompts=filtered_config.prompts[:max_prompts]
+            )
         else:
-            resolved_centroids = load_suite_centroids(slots, base_dir=centroid_base_dir)
-            if centroids is not None:
-                for aid, vec in centroids.items():
-                    resolved_centroids[aid] = tuple(float(x) for x in vec)
-    except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:
-        yield BenchmarkFailedEvent(
-            detail=str(exc),
-            completed_cells=0,
-            total_cells=total_cells,
-            saved_record=None,
-            partial_save_error=None,
+            effective_config = filtered_config
+        if not effective_config.prompts:
+            raise EvaluationError(
+                f"Benchmark suite '{effective_config.name}' has no prompts to evaluate."
+            )
+        prelim_slots = resolve_benchmark_slots(
+            effective_config,
+            registry,
+            apply_trigger_words=apply_trigger_words,
         )
-        return
+        prelim_total_cells = len(effective_config.prompts) * len(prelim_slots)
+        try:
+            plan = plan_benchmark(
+                effective_config,
+                registry,
+                centroids=centroids,
+                centroid_base_dir=centroid_base_dir,
+                apply_trigger_words=apply_trigger_words,
+            )
+        except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:
+            yield BenchmarkFailedEvent(
+                detail=str(exc),
+                completed_cells=0,
+                total_cells=prelim_total_cells,
+                saved_record=None,
+                partial_save_error=None,
+            )
+            return
 
-    missing_centroids = find_missing_suite_centroids(slots, resolved_centroids)
+    effective_config = plan.config
+    slots = plan.slots
+    total_prompts = plan.total_prompts
+    total_slots = plan.total_slots
+    total_cells = plan.total_cells
+    missing_centroids = plan.missing_centroid_adapters
 
     failover_drainer, clear_before_start = _resolve_benchmark_failover_drainer(
         worker_pool=worker_pool,
@@ -648,17 +722,16 @@ def stream_benchmark_and_save_run(
         total_slots=total_slots,
         total_cells=total_cells,
         missing_centroid_adapters=missing_centroids,
+        apply_trigger_words=plan.apply_trigger_words,
     )
 
     collected: list[BenchmarkCellResult] = []
     try:
         for progress in run_benchmark_stream(
-            effective_config,
+            plan,
             registry,
             adapter,
             scorer,
-            centroids=resolved_centroids,
-            merge_suite_centroids=False,
             gpu_cache=gpu_cache,
         ):
             if failover_drainer is not None:
@@ -703,6 +776,7 @@ def stream_benchmark_and_save_run(
                     scorer_model=scorer_model,
                     created_at=utc_now_iso(),
                     missing_centroid_adapters=missing_centroids,
+                    apply_trigger_words=plan.apply_trigger_words,
                 )
                 saved_partial = save_benchmark_outcome(
                     partial_outcome,
@@ -742,6 +816,7 @@ def stream_benchmark_and_save_run(
         scorer_model=scorer_model,
         created_at=utc_now_iso(),
         missing_centroid_adapters=missing_centroids,
+        apply_trigger_words=plan.apply_trigger_words,
     )
     try:
         saved_record = save_benchmark_outcome(

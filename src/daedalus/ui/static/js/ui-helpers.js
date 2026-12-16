@@ -20,11 +20,29 @@ export function formatCheckpointShortName(name, fallback = "Scratch DDPM") {
     .replace(")", "");
 }
 
+export function getSlotTriggerWords(adapters, registry) {
+  const styleAdapters = registry?.style_adapters || [];
+  const words = [];
+  for (const ref of adapters || []) {
+    if (Number(ref?.strength ?? 0) <= 0) continue;
+    const adapter = styleAdapters.find((a) => a.id === ref.adapter_id);
+    const word = typeof adapter?.trigger_word === "string" ? adapter.trigger_word.trim() : "";
+    if (word && !words.includes(word)) {
+      words.push(word);
+    }
+  }
+  return words;
+}
+
+export function slotHasTriggerWords(adapters, registry) {
+  return getSlotTriggerWords(adapters, registry).length > 0;
+}
+
 export function formatSlotLabel(
   baseModelId,
   adapters,
   registry,
-  { sdxlBaseLabel = "SDXL Base", missingBaseLabel = null } = {}
+  { sdxlBaseLabel = "SDXL Base", missingBaseLabel = null, applyTriggerWords = true } = {}
 ) {
   const baseModels = registry?.base_models || [];
   const styleAdapters = registry?.style_adapters || [];
@@ -37,7 +55,11 @@ export function formatSlotLabel(
     const adapter = styleAdapters.find((a) => a.id === ref.adapter_id);
     return `${shortAdapterName(adapter || { id: ref.adapter_id })} · ${formatStrength(ref.strength)}`;
   });
-  return parts.join(" + ");
+  const baseLabel = parts.join(" + ");
+  if (applyTriggerWords === false && slotHasTriggerWords(adapters, registry)) {
+    return `${baseLabel} (no trigger)`;
+  }
+  return baseLabel;
 }
 
 export function formatAnonymousSlotLabel(displayIdx) {
@@ -47,10 +69,17 @@ export function formatAnonymousSlotLabel(displayIdx) {
   return `Model ${displayIdx + 1}`;
 }
 
-export function formatComposerParamsSummary({ resolution, steps, seed, capture_strip }) {
+export function formatComposerParamsSummary({
+  resolution,
+  steps,
+  seed,
+  capture_strip,
+  apply_trigger_words = true,
+}) {
   const resTag = Number(resolution) <= 768 ? "768px" : "1024px";
   const stripTag = capture_strip ? " · Strip" : "";
-  return `${resTag} · ${steps} steps · Seed ${seed}${stripTag}`;
+  const triggerTag = apply_trigger_words === false ? " · Triggers off" : "";
+  return `${resTag} · ${steps} steps · Seed ${seed}${stripTag}${triggerTag}`;
 }
 
 export function formatHeaderComputeLabel(workerStatus) {
@@ -331,6 +360,117 @@ export function resolveBenchmarkNoticeState({
     };
   }
   return null;
+}
+
+/* ============================================================================
+ * PURE LIGHTBOX REGISTRY & DENOISING-STRIP HTML BUILDER (ZERO DOM)
+ * ========================================================================== */
+
+/**
+ * Create a lightweight registry for Lightbox items with optional URL deduplication.
+ */
+export function createLightboxRegistry({ deduplicateByUrl = false } = {}) {
+  const items = [];
+  const indexByUrl = new Map();
+
+  function register(url, caption = "") {
+    if (!url) return -1;
+    if (deduplicateByUrl && indexByUrl.has(url)) {
+      return indexByUrl.get(url);
+    }
+    const idx = items.push({ url, caption: caption || "" }) - 1;
+    if (deduplicateByUrl) {
+      indexByUrl.set(url, idx);
+    }
+    return idx;
+  }
+
+  function getIndex(url) {
+    if (!url) return -1;
+    if (deduplicateByUrl) {
+      return indexByUrl.has(url) ? indexByUrl.get(url) : -1;
+    }
+    return items.findIndex((item) => item.url === url);
+  }
+
+  return {
+    items,
+    register,
+    getIndex,
+    get size() {
+      return items.length;
+    },
+  };
+}
+
+/**
+ * Render one or more Denoising Progression Strip cards (with optional section wrapper).
+ * Pure zero-DOM string builder shared across Generate, Compare, Scratch DDPM, and Gallery.
+ */
+export function renderDenoisingStripsHtml(
+  strips,
+  {
+    includeSection = true,
+    sectionId = "",
+    sectionClass = "compare-strips-section",
+    listId = "",
+    listClass = "run-strips",
+    wrapList = true,
+    title = "Denoising Progression Strips",
+    hint = "Intermediate sampling snapshots from noise to image",
+    cardClass = "strip-card",
+    buttonClass = "strip-image-btn",
+    dataAttr = "data-lb-index",
+    buttonTitle = "Open denoising strip in Lightbox",
+  } = {}
+) {
+  const validStrips = (Array.isArray(strips) ? strips : []).filter((s) =>
+    Boolean(s && (s.url || s.strip_url))
+  );
+  if (!validStrips.length) return "";
+
+  const cardsHtml = validStrips
+    .map((strip, idx) => {
+      const url = strip.url || strip.strip_url;
+      const caption = strip.caption || strip.label || "Denoising progression";
+      const alt = strip.alt || caption;
+      const idAttr = strip.buttonId ? ` id="${escapeHtml(strip.buttonId)}"` : "";
+      const dataIdx = strip.dataIndex !== undefined ? strip.dataIndex : idx;
+      const dataAttrHtml =
+        dataAttr && dataIdx !== null && dataIdx !== undefined
+          ? ` ${dataAttr}="${escapeHtml(dataIdx)}"`
+          : "";
+
+      return `
+        <div class="${escapeHtml(cardClass)}">
+          <div class="strip-caption">${escapeHtml(caption)}</div>
+          <button${idAttr} class="${escapeHtml(buttonClass)}" type="button"${dataAttrHtml} title="${escapeHtml(buttonTitle)}">
+            <img src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" />
+          </button>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (!includeSection) {
+    return cardsHtml;
+  }
+
+  const sectionIdAttr = sectionId ? ` id="${escapeHtml(sectionId)}"` : "";
+  const listIdAttr = listId ? ` id="${escapeHtml(listId)}"` : "";
+  const bodyHtml = wrapList
+    ? `<div${listIdAttr} class="${escapeHtml(listClass)}">${cardsHtml}</div>`
+    : cardsHtml;
+
+  return `
+    <div${sectionIdAttr} class="${escapeHtml(sectionClass)}">
+      <div class="section-heading">
+        <h2>${escapeHtml(title)}</h2>
+        ${hint ? `<span class="section-hint">${escapeHtml(hint)}</span>` : ""}
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
 }
 
 /* ============================================================================

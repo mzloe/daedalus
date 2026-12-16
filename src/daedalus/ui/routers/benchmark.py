@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -19,9 +18,7 @@ from daedalus.evaluation import (
     BenchmarkStreamEvent,
     ClipScorer,
     EvaluationError,
-    resolve_benchmark_slots,
-    resolve_centroid_base_dir,
-    select_benchmark_slots,
+    plan_benchmark,
     stream_benchmark_and_save_run,
 )
 from daedalus.inference import (
@@ -33,21 +30,22 @@ from daedalus.registry import (
     ConfigValidationError,
     Registry,
     load_benchmark_config,
+    resolve_registry_project_root,
     validate_benchmark_against_registry,
 )
 from daedalus.ui.presenter import serialize_run_detail, serialize_run_summary
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
     ndjson_line,
-    probe_benchmark_availability,
-    resolve_benchmark_backends,
+    ndjson_streaming_response,
     serialize_failover_event,
 )
 from daedalus.workers import (
     GpuBackendCache,
-    WorkerFailoverEvent,
     WorkerPoolStore,
     image_to_png_data_url,
+    probe_execution_availability,
+    resolve_execution_backends,
 )
 
 
@@ -191,6 +189,7 @@ def _serialize_benchmark_event(
             "total_slots": event.total_slots,
             "total_cells": event.total_cells,
             "missing_centroid_adapters": list(event.missing_centroid_adapters),
+            "apply_trigger_words": event.apply_trigger_words,
         }
     if isinstance(event, BenchmarkFailoverEvent):
         return serialize_failover_event(event.failover, include_slot_index=False)
@@ -259,21 +258,22 @@ def create_benchmark_router(
     @router.get("/suites")
     def api_list_suites() -> dict[str, object]:
         suites = discover_benchmark_suites(config, registry)
-        execution_available, effective_mode, unavailable_reason = probe_benchmark_availability(
-            config,
+        availability = probe_execution_availability(
+            config.mode,
             registry,
+            worker_pool=worker_pool,
             override_adapter=adapter,
             override_scorer=scorer,
-            worker_pool=worker_pool,
+            require_scorer=True,
         )
         return {
             "suites": [
                 serialize_benchmark_suite(suite_id, path, bench_cfg)
                 for suite_id, path, bench_cfg in suites
             ],
-            "mode": effective_mode,
-            "execution_available": execution_available,
-            "unavailable_reason": unavailable_reason,
+            "mode": availability.effective_mode,
+            "execution_available": availability.available,
+            "unavailable_reason": availability.unavailable_reason,
         }
 
     @router.post("/run")
@@ -329,71 +329,64 @@ def create_benchmark_router(
         suite_id, suite_path, bench_cfg = selected
 
         selected_slots_raw = body.get("selected_slot_indices")
-        filtered_cfg = bench_cfg
-        if selected_slots_raw is not None:
-            if not isinstance(selected_slots_raw, list):
-                raise HTTPException(
-                    status_code=400,
-                    detail="selected_slot_indices must be a non-empty list of integers or null.",
-                )
-            try:
-                filtered_cfg = select_benchmark_slots(
-                    bench_cfg,
-                    slot_indices=selected_slots_raw,
-                )
-            except EvaluationError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        effective_cfg = (
-            replace(filtered_cfg, prompts=filtered_cfg.prompts[:max_prompts])
-            if max_prompts is not None
-            else filtered_cfg
-        )
-        slots = resolve_benchmark_slots(effective_cfg, registry)
-
-        request_failovers: list[WorkerFailoverEvent] = []
-        resolved_adapter, resolved_scorer, effective_mode, unavailable_reason = (
-            resolve_benchmark_backends(
-                config,
-                registry,
-                slots=slots,
-                override_adapter=adapter,
-                override_scorer=scorer,
-                worker_pool=worker_pool,
-                gpu_cache=backend_cache,
-                failover_sink=request_failovers,
+        if selected_slots_raw is not None and not isinstance(selected_slots_raw, list):
+            raise HTTPException(
+                status_code=400,
+                detail="selected_slot_indices must be a non-empty list of integers or null.",
             )
+
+        apply_triggers_raw = body.get("apply_trigger_words", True)
+        if not isinstance(apply_triggers_raw, bool):
+            raise HTTPException(
+                status_code=400,
+                detail="apply_trigger_words must be a boolean.",
+            )
+
+        centroid_base_dir = resolve_registry_project_root(config.registry_path)
+        try:
+            plan = plan_benchmark(
+                bench_cfg,
+                registry,
+                max_prompts=max_prompts,
+                slot_indices=selected_slots_raw,
+                centroid_base_dir=centroid_base_dir,
+                apply_trigger_words=apply_triggers_raw,
+            )
+        except EvaluationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved = resolve_execution_backends(
+            config.mode,
+            registry,
+            slots=plan.slots,
+            worker_pool=worker_pool,
+            gpu_cache=backend_cache,
+            override_adapter=adapter,
+            override_scorer=scorer,
+            require_scorer=True,
         )
-        if resolved_adapter is None or resolved_scorer is None:
+        if resolved.adapter is None or resolved.scorer is None:
             raise HTTPException(
                 status_code=503,
-                detail=unavailable_reason
+                detail=resolved.unavailable_reason
                 or "No inference adapter / CLIP scorer is available for live Benchmark execution.",
             )
 
-        centroid_base_dir = resolve_centroid_base_dir(config.registry_path)
-
-        def _drain_request_failovers() -> tuple[WorkerFailoverEvent, ...]:
-            if not request_failovers:
-                return ()
-            drained = tuple(request_failovers)
-            request_failovers.clear()
-            return drained
-
-        use_request_sink = adapter is None and scorer is None and effective_mode == "remote"
+        resolved_adapter = resolved.adapter
+        resolved_scorer = resolved.scorer
+        effective_mode = resolved.effective_mode
 
         def _event_stream() -> Iterator[str]:
             for event in stream_benchmark_and_save_run(
-                effective_cfg,
+                plan,
                 registry,
                 resolved_adapter,
                 resolved_scorer,
                 runs_dir=config.runs_dir,
-                centroid_base_dir=centroid_base_dir,
                 execution_mode=effective_mode,
                 origin="local",
-                worker_pool=None if use_request_sink else worker_pool,
-                drain_failovers=_drain_request_failovers if use_request_sink else None,
+                worker_pool=None if resolved.uses_request_failover_sink else worker_pool,
+                drain_failovers=resolved.drain_failovers,
                 gpu_cache=backend_cache if effective_mode == "gpu" else None,
             ):
                 yield ndjson_line(
@@ -404,10 +397,6 @@ def create_benchmark_router(
                     )
                 )
 
-        return StreamingResponse(
-            _event_stream(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return ndjson_streaming_response(_event_stream())
 
     return router

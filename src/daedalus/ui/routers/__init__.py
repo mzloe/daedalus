@@ -4,8 +4,7 @@ from daedalus.ui.routers.benchmark import create_benchmark_router
 from daedalus.ui.routers.common import (
     image_to_png_data_url,
     ndjson_line,
-    resolve_benchmark_backends,
-    resolve_compare_adapter,
+    ndjson_streaming_response,
     serialize_failover_event,
 )
 from daedalus.ui.routers.compare import create_compare_router
@@ -23,8 +22,7 @@ __all__ = [
     "create_workers_router",
     "image_to_png_data_url",
     "ndjson_line",
-    "resolve_benchmark_backends",
-    "resolve_compare_adapter",
+    "ndjson_streaming_response",
     "resolve_live_worker_status",
     "serialize_failover_event",
     "serialize_worker_pool",

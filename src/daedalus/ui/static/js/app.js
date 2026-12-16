@@ -298,8 +298,15 @@ async function init() {
     state.registry = boot.registry || state.registry;
     state.counts = boot.counts || state.counts;
     state.starterPrompts = boot.starter_prompts || [];
-    state.slots = (boot.default_slots || []).map((s) => ({ ...s }));
     state.params = { ...state.params, ...(boot.default_parameters || {}) };
+    state.slots = (boot.default_slots || []).map((s) => ({
+      ...s,
+      apply_trigger_words:
+        typeof s.apply_trigger_words === "boolean" &&
+        s.apply_trigger_words !== (state.params.apply_trigger_words !== false)
+          ? s.apply_trigger_words
+          : null,
+    }));
     state.generate.baseModelId = state.registry.base_models?.[0]?.id || "sdxl-base-1.0";
     state.generate.params = { ...state.generate.params, ...(boot.default_parameters || {}) };
     state.allRuns = boot.runs || [];

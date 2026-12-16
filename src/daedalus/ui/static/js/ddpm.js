@@ -8,14 +8,27 @@
  */
 
 import { fetchDdpmCheckpoints, runDdpmComparison } from "./api.js";
+import { bindDdpmComposerControls, syncDdpmComposerControls } from "./composer-controls.js";
 import { emit, escapeHtml, EVENTS, hasHealthyRemoteWorkers, on, showToast, state } from "./state.js";
 import {
+  createLightboxRegistry,
   evaluateDdpmRunState,
   formatCheckpointShortName,
   isCheckpointReadyForTarget as isCheckpointReadyForTargetRule,
+  renderDenoisingStripsHtml,
   resolveDdpmComputeTarget,
 } from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
+
+const DDPM_COMPOSER_IDS = Object.freeze({
+  seed: "ddpm-seed",
+  seedRandom: "ddpm-seed-random",
+  steps: "ddpm-steps",
+  stepsValue: "ddpm-steps-value",
+  gridSizeGroup: "ddpm-grid-size",
+  captureStrip: "ddpm-capture-strip",
+  submit: "ddpm-run-btn",
+});
 
 function isCheckpointReadyForTarget(ckpt, target = state.ddpm.computeTarget) {
   return isCheckpointReadyForTargetRule(ckpt, target, hasHealthyRemoteWorkers());
@@ -222,26 +235,13 @@ function renderDdpmHeader() {
 }
 
 function renderDdpmControls() {
-  const seedInput = document.getElementById("ddpm-seed");
-  const stepsInput = document.getElementById("ddpm-steps");
-  const stepsVal = document.getElementById("ddpm-steps-value");
-  const stripToggle = document.getElementById("ddpm-capture-strip");
   const countEl = document.getElementById("ddpm-selected-count");
   const statusEl = document.getElementById("ddpm-run-status");
   const runBtn = document.getElementById("ddpm-run-btn");
   const runBtnLabel = document.getElementById("ddpm-run-btn-label");
   const resetBtn = document.getElementById("ddpm-reset-btn");
 
-  if (seedInput && document.activeElement !== seedInput) {
-    seedInput.value = String(state.ddpm.seed);
-  }
-  if (stepsInput) stepsInput.value = String(state.ddpm.ddimSteps);
-  if (stepsVal) stepsVal.textContent = String(state.ddpm.ddimSteps);
-  if (stripToggle) stripToggle.checked = Boolean(state.ddpm.captureStrip);
-
-  document.querySelectorAll("#ddpm-grid-size .seg-btn").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.grid === state.ddpm.gridSize);
-  });
+  syncDdpmComposerControls(DDPM_COMPOSER_IDS, state.ddpm);
 
   document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
     const active = btn.dataset.target === state.ddpm.computeTarget;
@@ -282,22 +282,7 @@ function renderDdpmControls() {
   }
 }
 
-function buildLightboxItemsFromRun(run) {
-  const items = [];
-  (run.slots || []).forEach((s) => {
-    if (s.image_url) {
-      items.push({ url: s.image_url, caption: s.caption || s.label });
-    }
-  });
-  (run.strips || []).forEach((st) => {
-    if (st.strip_url) {
-      items.push({ url: st.strip_url, caption: st.caption || st.label });
-    }
-  });
-  return items;
-}
-
-function renderRunResultsHtml(run) {
+function renderRunResults(run) {
   const slots = run.slots || [];
   const strips = run.strips || [];
   const p = run.parameters || {};
@@ -307,7 +292,62 @@ function renderRunResultsHtml(run) {
   const isRemoteRun = p.execution_mode === "remote" || extra.compute_target === "remote";
   const timeChipLabel = isRemoteRun ? "Worker Time" : "CPU Time";
 
-  return `
+  const lightbox = createLightboxRegistry();
+  const slotCardsHtml = slots
+    .map((slot) => {
+      const lbIdx = lightbox.register(slot.image_url, slot.caption || slot.label);
+      return `
+        <article class="slot-output-card ddpm-slot-card" data-slot-index="${slot.slot_index}">
+          <button
+            class="slot-image-trigger ddpm-grid-trigger"
+            type="button"
+            data-ddpm-lb-index="${lbIdx}"
+            title="Open ${escapeHtml(slot.label)} in Lightbox"
+          >
+            <img
+              class="pixel-crisp"
+              src="${escapeHtml(slot.image_url || "")}"
+              alt="${escapeHtml(slot.label)} DDIM output grid"
+            />
+            <span class="slot-zoom-hint">Zoom</span>
+          </button>
+          <div class="slot-output-meta">
+            <div class="slot-output-title-row">
+              <span class="slot-output-label">${escapeHtml(slot.label)}</span>
+              <span class="slot-output-timing">${
+                slot.elapsed_seconds != null
+                  ? `${Number(slot.elapsed_seconds).toFixed(2)}s · ${escapeHtml(slot.worker_label || (isRemoteRun ? "Worker" : "CPU"))}`
+                  : ""
+              }</span>
+            </div>
+            <div class="slot-output-sub">${escapeHtml(slot.scratch_checkpoint_id || "Scratch Checkpoint")}</div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  const stripEntries = strips
+    .filter((st) => Boolean(st.strip_url))
+    .map((strip) => ({
+      url: strip.strip_url,
+      caption: strip.caption || strip.label,
+      dataIndex: lightbox.register(strip.strip_url, strip.caption || strip.label),
+    }));
+
+  const stripsHtml = renderDenoisingStripsHtml(stripEntries, {
+    sectionId: "ddpm-strips-section",
+    sectionClass: "inspector-section",
+    listId: "ddpm-strips",
+    listClass: "run-strips",
+    title: "Denoising Progression Strips",
+    hint: "Noise (t=999) → final image (t=0) across evenly spaced DDIM steps · Click to zoom",
+    cardClass: "strip-card ddpm-strip-card",
+    buttonClass: "strip-image-btn ddpm-strip-trigger",
+    dataAttr: "data-ddpm-lb-index",
+  });
+
+  const html = `
     <div id="ddpm-run-header" class="ddpm-run-header" data-ddpm-run-id="${escapeHtml(run.run_id)}">
       <div class="ddpm-run-header-left">
         <div class="ddpm-run-title-row">
@@ -336,76 +376,14 @@ function renderRunResultsHtml(run) {
         <span class="section-hint">Shared initial noise (Seed ${escapeHtml(p.seed)}) · Click any grid to zoom</span>
       </div>
       <div id="ddpm-results-grid" class="ddpm-results-grid" style="--ddpm-cols: ${Math.min(slots.length, 4)};">
-        ${slots
-          .map(
-            (slot, idx) => `
-          <article class="slot-output-card ddpm-slot-card" data-slot-index="${slot.slot_index}">
-            <button
-              class="slot-image-trigger ddpm-grid-trigger"
-              type="button"
-              data-ddpm-lb-index="${idx}"
-              title="Open ${escapeHtml(slot.label)} in Lightbox"
-            >
-              <img
-                class="pixel-crisp"
-                src="${escapeHtml(slot.image_url || "")}"
-                alt="${escapeHtml(slot.label)} DDIM output grid"
-              />
-              <span class="slot-zoom-hint">Zoom</span>
-            </button>
-            <div class="slot-output-meta">
-              <div class="slot-output-title-row">
-                <span class="slot-output-label">${escapeHtml(slot.label)}</span>
-                <span class="slot-output-timing">${
-                  slot.elapsed_seconds != null
-                    ? `${Number(slot.elapsed_seconds).toFixed(2)}s · ${escapeHtml(slot.worker_label || (isRemoteRun ? "Worker" : "CPU"))}`
-                    : ""
-                }</span>
-              </div>
-              <div class="slot-output-sub">${escapeHtml(slot.scratch_checkpoint_id || "Scratch Checkpoint")}</div>
-            </div>
-          </article>
-        `
-          )
-          .join("")}
+        ${slotCardsHtml}
       </div>
     </div>
 
-    ${
-      strips.length
-        ? `
-      <div id="ddpm-strips-section" class="inspector-section">
-        <div class="section-heading">
-          <h2>Denoising Progression Strips</h2>
-          <span class="section-hint">Noise (t=999) → final image (t=0) across evenly spaced DDIM steps · Click to zoom</span>
-        </div>
-        <div id="ddpm-strips" class="run-strips">
-          ${strips
-            .map(
-              (strip, sIdx) => `
-            <div class="strip-card ddpm-strip-card">
-              <div class="strip-caption">${escapeHtml(strip.caption || strip.label)}</div>
-              <button
-                class="strip-image-btn ddpm-strip-trigger"
-                type="button"
-                data-ddpm-lb-index="${slots.length + sIdx}"
-                title="Open denoising strip in Lightbox"
-              >
-                <img
-                  src="${escapeHtml(strip.strip_url)}"
-                  alt="${escapeHtml(strip.caption || strip.label)}"
-                />
-              </button>
-            </div>
-          `
-            )
-            .join("")}
-        </div>
-      </div>
-    `
-        : ""
-    }
+    ${stripsHtml}
   `;
+
+  return { html, lightboxItems: lightbox.items };
 }
 
 function renderCheckpointOverviewHtml() {
@@ -556,12 +534,12 @@ function renderDdpmCanvas() {
   if (!body) return;
 
   if (state.ddpm.lastRun) {
-    body.innerHTML = renderRunResultsHtml(state.ddpm.lastRun);
-    const lbItems = buildLightboxItemsFromRun(state.ddpm.lastRun);
+    const { html, lightboxItems } = renderRunResults(state.ddpm.lastRun);
+    body.innerHTML = html;
     body.querySelectorAll("[data-ddpm-lb-index]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const idx = Number.parseInt(btn.dataset.ddpmLbIndex || "0", 10);
-        openLightbox(lbItems, idx);
+        if (idx >= 0) openLightbox(lightboxItems, idx);
       });
     });
     body.querySelector("#ddpm-inspect-run-btn")?.addEventListener("click", () => {
@@ -626,34 +604,9 @@ async function handleRunSampling() {
 }
 
 export function bindDdpmEvents() {
-  const seedInput = document.getElementById("ddpm-seed");
-  seedInput?.addEventListener("input", () => {
-    const parsed = Number.parseInt(seedInput.value, 10);
-    if (!Number.isNaN(parsed) && parsed >= 0) {
-      state.ddpm.seed = Math.min(parsed, 2147483647);
-      renderDdpmControls();
-    }
-  });
-
-  document.getElementById("ddpm-seed-random")?.addEventListener("click", () => {
-    state.ddpm.seed = Math.floor(Math.random() * 999999) + 1;
-    renderDdpmControls();
-  });
-
-  const stepsInput = document.getElementById("ddpm-steps");
-  stepsInput?.addEventListener("input", () => {
-    const parsed = Number.parseInt(stepsInput.value, 10);
-    if (!Number.isNaN(parsed)) {
-      state.ddpm.ddimSteps = parsed;
-      renderDdpmControls();
-    }
-  });
-
-  document.querySelectorAll("#ddpm-grid-size .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.ddpm.gridSize = btn.dataset.grid || "2x2";
-      renderDdpmControls();
-    });
+  bindDdpmComposerControls(DDPM_COMPOSER_IDS, () => state.ddpm, {
+    onChange: renderDdpmControls,
+    onSubmit: handleRunSampling,
   });
 
   document.querySelectorAll("#ddpm-compute-target .seg-btn").forEach((btn) => {
@@ -669,16 +622,6 @@ export function bindDdpmEvents() {
       reconcileTargetAndSelection();
       renderDdpmWorkspace();
     });
-  });
-
-  const stripToggle = document.getElementById("ddpm-capture-strip");
-  stripToggle?.addEventListener("change", () => {
-    state.ddpm.captureStrip = Boolean(stripToggle.checked);
-    renderDdpmControls();
-  });
-
-  document.getElementById("ddpm-run-btn")?.addEventListener("click", () => {
-    handleRunSampling();
   });
 
   document.getElementById("ddpm-reset-btn")?.addEventListener("click", () => {

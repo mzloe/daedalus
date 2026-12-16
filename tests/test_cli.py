@@ -310,10 +310,10 @@ def test_cli_benchmark_exits_3_and_saves_partial_run_on_mid_suite_worker_failure
 
     cli_main_mod = importlib.import_module("daedalus.cli.main")
     from daedalus.evaluation import RemoteWorkerClipScorer
-    from daedalus.inference import RemoteWorkerAdapter, create_worker_app
+    from daedalus.inference import RemoteWorkerAdapter
     from daedalus.registry import load_registry
     from daedalus.runs import load_run
-    from daedalus.workers import WorkerEndpoint, WorkerPoolStore
+    from daedalus.workers import WorkerEndpoint, WorkerPoolStore, create_worker_app
 
     registry = load_registry("configs/registry.yaml")
     worker_app = create_worker_app(
@@ -409,3 +409,42 @@ def test_cli_benchmark_exits_3_and_saves_partial_run_on_mid_suite_worker_failure
     assert rc_zero == 1
     assert "Worker tunnel dropped on generation #1" in stderr_zero
     assert not zero_runs_dir.exists() or list(zero_runs_dir.iterdir()) == []
+
+
+def test_cli_benchmark_no_trigger_words_flag_persists_false_in_manifest(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from daedalus.runs import load_run
+
+    parser = build_parser()
+    assert parser.parse_args(["benchmark", "--mock"]).no_trigger_words is False
+    assert parser.parse_args(["benchmark", "--mock", "--no-trigger-words"]).no_trigger_words is True
+
+    runs_dir = tmp_path / "bench_no_trigger_runs"
+    exit_code = main(
+        [
+            "benchmark",
+            "--config",
+            "configs/benchmark_styles.yaml",
+            "--registry",
+            "configs/registry.yaml",
+            "--mock",
+            "--max-prompts",
+            "1",
+            "--no-trigger-words",
+            "--runs-dir",
+            str(runs_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert "OK benchmark:" in captured.out
+
+    saved_dirs = [p for p in runs_dir.iterdir() if p.is_dir()]
+    assert len(saved_dirs) == 1
+    reloaded = load_run(saved_dirs[0])
+    assert reloaded.manifest.parameters.apply_trigger_words is False
+    assert reloaded.manifest.slots
+    assert all(slot.slot.apply_trigger_words is False for slot in reloaded.manifest.slots)
+

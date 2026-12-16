@@ -51,6 +51,7 @@ class SlotSpec:
     base_model_id: str
     adapters: tuple[AdapterWeight, ...] = ()
     label: str | None = None
+    apply_trigger_words: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ class ResolvedSlot:
     label: str
     base_model: BaseModel
     adapters: tuple[ResolvedAdapter, ...] = ()
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class ComparisonRequest:
     guidance_scale: float = 7.5
     resolution: int = 768
     capture_strip: bool = False
+    apply_trigger_words: bool = True
     blind_mode: bool = False
     blind_seed: int | None = None
     title: str | None = None
@@ -99,6 +102,7 @@ class GenerationParameters:
     guidance_scale: float
     resolution: int
     capture_strip: bool
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,7 @@ class ComparisonPlan:
     slots: tuple[ResolvedSlot, ...]
     blind: RunBlindState
     title: str
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,7 @@ class SlotGenerationRequest:
     guidance_scale: float
     resolution: int
     capture_strip: bool
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)

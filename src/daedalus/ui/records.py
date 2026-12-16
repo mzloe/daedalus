@@ -67,3 +67,4 @@ class ReloadedRunParams:
     resolution: int
     capture_strip: bool
     slot_labels: tuple[str, ...] = ()
+    apply_trigger_words: bool = True

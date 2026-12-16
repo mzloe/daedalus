@@ -1497,8 +1497,27 @@ button {
   position: absolute;
   bottom: calc(100% + 10px);
   left: 0;
-  width: 440px;
+  width: 480px;
   max-width: calc(100vw - 48px);
+  max-height: min(380px, calc(100vh - 140px));
+  overflow-y: auto;
+}
+
+.composer-settings-popover .popover-header {
+  position: sticky;
+  top: 0;
+  background: var(--bg-elevated);
+  z-index: 2;
+}
+
+.composer-settings-popover .popover-body {
+  padding: 12px 14px;
+  gap: 10px;
+}
+
+.toggle-row-compact {
+  padding: 8px 10px;
+  gap: 8px;
 }
 
 .slot-editor-popover {
@@ -3326,6 +3345,12 @@ button {
 
 .benchmark-progress-fill.is-complete {
   background: var(--green);
+}
+
+.benchmark-trigger-row {
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
 }
 
 .benchmark-overview {

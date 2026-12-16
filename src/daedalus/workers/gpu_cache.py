@@ -32,6 +32,22 @@ def _default_clip_scorer_factory() -> OpenClipScorer:
     return evaluation_mod.OpenClipScorer()
 
 
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates GPU/CUDA out-of-memory exhaustion."""
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = type(cur).__name__
+        if name == "OutOfMemoryError":
+            return True
+        msg = str(cur).lower()
+        if "out of memory" in msg and ("cuda" in msg or "gpu" in msg or "mps" in msg):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 class GpuBackendCache:
     """Thread-safe local GPU backend cache shared by Studio and CLI with VRAM eviction."""
 
@@ -83,17 +99,24 @@ class GpuBackendCache:
         base_model: BaseModel,
         *,
         evict: bool = True,
+        evict_clip: bool = True,
     ) -> SdxlCudaAdapter:
         """Return cached SdxlCudaAdapter; optionally evict CLIP & other SDXL pipelines."""
         with self._lock:
             if evict:
-                self._evict_clip_locked()
+                if evict_clip:
+                    self._evict_clip_locked()
                 self._evict_sdxl_locked(keep_base_model_id=base_model.id)
             cached = self._sdxl_adapters.get(base_model.id)
             if cached is None:
                 cached = self._adapter_factory(base_model)
                 self._sdxl_adapters[base_model.id] = cached
             return cached
+
+    def has_loaded_sdxl_pipeline(self) -> bool:
+        """Return True if any cached SDXL adapter currently holds a loaded GPU pipeline."""
+        with self._lock:
+            return any(adapter.is_loaded for adapter in self._sdxl_adapters.values())
 
     def resolve_sdxl_adapter_for_slots(
         self,

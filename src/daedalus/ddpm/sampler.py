@@ -56,7 +56,6 @@ from daedalus.workers import (
     WorkerPoolExhaustedError,
     WorkerPoolState,
     WorkerPoolStore,
-    post_worker_json_with_failover,
 )
 
 
@@ -756,11 +755,6 @@ class RemoteDdpmSampler:
         """Return the current immutable WorkerPoolState snapshot."""
         return self._pool_store.state
 
-    def _handle_failover(self, event: WorkerFailoverEvent) -> None:
-        self._pool_store.record_failover(event)
-        if self._on_failover is not None:
-            self._on_failover(event)
-
     def sample(
         self,
         checkpoint_id: str,
@@ -780,19 +774,14 @@ class RemoteDdpmSampler:
             grid_size=f"{rows}x{cols}",
             capture_strip=options.capture_strip,
         )
-        payload = serialize_ddpm_sample_request(req)
-        resolved_client = self._client if self._client is not None else self._pool_store.client
-
         try:
-            resp = post_worker_json_with_failover(
-                self._pool_store.state,
+            resp = self._pool_store.post_json(
                 path="/v1/ddpm/sample",
-                payload=payload,
+                payload=serialize_ddpm_sample_request(req),
                 timeout_seconds=options.timeout_seconds,
                 operation_label="DDPM sampling",
-                client=resolved_client,
-                on_failover=self._handle_failover,
-                on_health_update=self._pool_store.apply_worker_health,
+                client=self._client,
+                on_failover=self._on_failover,
                 non_retriable_error=lambda ep, status, detail: DdpmError(
                     f"Worker '{ep.label}' rejected DDPM sampling (HTTP {status}): {detail}"
                 ),

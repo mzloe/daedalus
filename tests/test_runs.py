@@ -374,3 +374,69 @@ def test_runs_boundary_rejects_path_traversal_and_corrupt_manifests(tmp_path: Pa
     )
     with pytest.raises(RunPersistenceError, match="unsafe asset path"):
         resolve_run_asset(valid, "../outside.png")
+
+
+def test_run_manifest_apply_trigger_words_roundtrip_and_legacy_defaults(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    manifest = RunManifest(
+        run_id="20261216_trigger_ab_run",
+        kind="comparison",
+        title="Trigger Word A/B Check",
+        created_at="2026-12-16T12:00:00Z",
+        parameters=RunParameters(
+            prompt="a crystal fox on obsidian",
+            seed=42,
+            steps=20,
+            resolution=768,
+            apply_trigger_words=False,
+            execution_mode="mock",
+        ),
+        slots=(
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=0,
+                    label="Pokemon · 0.8",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef("pokemon-sdxl-lora", 0.8),),
+                    apply_trigger_words=True,
+                ),
+                image_relpath="slots/slot_00.png",
+            ),
+            RunSlotOutput(
+                slot=RunSlotConfig(
+                    slot_index=1,
+                    label="Pokemon · 0.8 (no trigger)",
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(RunAdapterRef("pokemon-sdxl-lora", 0.8),),
+                    apply_trigger_words=False,
+                ),
+                image_relpath="slots/slot_01.png",
+            ),
+        ),
+    )
+
+    saved = save_run(
+        manifest,
+        runs_dir=runs_dir,
+        slot_images={
+            0: _solid_image((32, 32), (40, 80, 120)),
+            1: _solid_image((32, 32), (120, 80, 40)),
+        },
+    )
+    reloaded = load_run(saved.root_dir)
+    assert reloaded.manifest == manifest
+    assert reloaded.manifest.parameters.apply_trigger_words is False
+    assert [s.slot.apply_trigger_words for s in reloaded.manifest.slots] == [True, False]
+
+    # Backward compatibility: legacy manifests missing apply_trigger_words default to True
+    manifest_path = saved.root_dir / "manifest.json"
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw["parameters"].pop("apply_trigger_words")
+    for slot_item in raw["slots"]:
+        slot_item["slot"].pop("apply_trigger_words")
+    manifest_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    legacy_reloaded = load_run(saved.root_dir)
+    assert legacy_reloaded.manifest.parameters.apply_trigger_words is True
+    assert [s.slot.apply_trigger_words for s in legacy_reloaded.manifest.slots] == [True, True]
+

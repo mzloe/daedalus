@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import httpx
 
@@ -13,15 +13,18 @@ from daedalus.workers.pool import (
     add_worker_to_pool,
     coerce_worker_pool_state,
     find_worker_entry,
+    post_worker_json_with_failover,
     probe_worker_health,
     remove_worker_from_pool,
     update_worker_health,
 )
 from daedalus.workers.records import (
     DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    DEFAULT_WORKER_TIMEOUT_SECONDS,
     WorkerEndpoint,
     WorkerFailoverEvent,
     WorkerHealth,
+    WorkerJsonResponse,
     WorkerPoolEntry,
     WorkerPoolState,
     WorkerValidationError,
@@ -188,3 +191,36 @@ class WorkerPoolStore:
             updated = remove_worker_from_pool(self._state, worker_id)
             self._state = updated
             return updated
+
+    def post_json(
+        self,
+        *,
+        path: str,
+        payload: Mapping[str, object],
+        timeout_seconds: float = DEFAULT_WORKER_TIMEOUT_SECONDS,
+        client: httpx.Client | None = None,
+        on_failover: Callable[[WorkerFailoverEvent], None] | None = None,
+        slot_index: int | None = None,
+        operation_label: str = "Request",
+        non_retriable_error: Callable[[WorkerEndpoint, int, str], Exception] | None = None,
+    ) -> WorkerJsonResponse:
+        """Dispatch an authenticated JSON POST with automatic Worker failover and health commits."""
+        resolved_client = client if client is not None else self._client
+
+        def _record_and_forward(event: WorkerFailoverEvent) -> None:
+            self.record_failover(event)
+            if on_failover is not None:
+                on_failover(event)
+
+        return post_worker_json_with_failover(
+            self.state,
+            path=path,
+            payload=payload,
+            timeout_seconds=timeout_seconds,
+            client=resolved_client,
+            on_failover=_record_and_forward,
+            on_health_update=self.apply_worker_health,
+            slot_index=slot_index,
+            operation_label=operation_label,
+            non_retriable_error=non_retriable_error,
+        )

@@ -94,6 +94,7 @@ def manifest_to_dict(manifest: RunManifest) -> dict[str, object]:
             "guidance_scale": manifest.parameters.guidance_scale,
             "resolution": manifest.parameters.resolution,
             "capture_strip": manifest.parameters.capture_strip,
+            "apply_trigger_words": manifest.parameters.apply_trigger_words,
             "execution_mode": manifest.parameters.execution_mode,
             "extra": {k: v for k, v in manifest.parameters.extra},
         },
@@ -108,6 +109,7 @@ def manifest_to_dict(manifest: RunManifest) -> dict[str, object]:
                         for ref in output.slot.adapters
                     ],
                     "scratch_checkpoint_id": output.slot.scratch_checkpoint_id,
+                    "apply_trigger_words": output.slot.apply_trigger_words,
                 },
                 "image_relpath": output.image_relpath,
                 "strip_relpath": output.strip_relpath,
@@ -258,6 +260,7 @@ def _parse_parameters(raw: object) -> RunParameters:
         guidance_scale=7.5 if guidance_raw is None else guidance_raw,
         resolution=_opt_int(mapping, "resolution", "parameters", 1024),
         capture_strip=_opt_bool(mapping, "capture_strip", "parameters", False),
+        apply_trigger_words=_opt_bool(mapping, "apply_trigger_words", "parameters", True),
         execution_mode=_opt_text(mapping, "execution_mode", "parameters", "local"),
         extra=tuple(extra_pairs),
     )
@@ -287,6 +290,12 @@ def _parse_slot_output(raw: object, index: int) -> RunSlotOutput:
         base_model_id=_opt_str(slot_map, "base_model_id", f"{prefix}.slot"),
         adapters=tuple(adapters),
         scratch_checkpoint_id=_opt_str(slot_map, "scratch_checkpoint_id", f"{prefix}.slot"),
+        apply_trigger_words=_opt_bool(
+            slot_map,
+            "apply_trigger_words",
+            f"{prefix}.slot",
+            True,
+        ),
     )
 
     image_relpath = validate_relpath(

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -162,7 +161,7 @@ def _handle_worker(args: argparse.Namespace) -> int:
         print(f"Invalid --port {args.port}: must be between 1 and 65535.", file=sys.stderr)
         return 1
 
-    from daedalus.inference.worker import WorkerConfig, generate_worker_token, launch_worker
+    from daedalus.workers import WorkerConfig, generate_worker_token, launch_worker
 
     raw_token = args.token.strip() if isinstance(args.token, str) else ""
     token = raw_token or generate_worker_token()
@@ -450,25 +449,15 @@ def _setup_benchmark_backends(
     *,
     gpu_cache: GpuBackendCache | None = None,
 ) -> tuple[InferenceAdapter | SlotGenerator, ClipScorer, str]:
-    """Resolve CLI Benchmark (adapter, scorer, mode) via shared daedalus.workers state holders."""
-    from daedalus.evaluation import (
-        MockClipScorer,
-        RemoteWorkerClipScorer,
-    )
-    from daedalus.inference import (
-        MockAdapter,
-        RemoteWorkerAdapter,
-    )
+    """Resolve CLI Benchmark (adapter, scorer, mode) via unified daedalus.workers execution."""
     from daedalus.workers import (
-        GpuBackendCache,
         WorkerPoolStore,
+        resolve_execution_backends,
         validate_worker_endpoint,
     )
 
     mode: str = "mock" if args.mock else str(args.mode)
-
-    if mode == "mock":
-        return MockAdapter(), MockClipScorer(), "mock"
+    pool_store: WorkerPoolStore | None = None
 
     if mode == "remote":
         urls: list[str] = list(args.worker_url or [])
@@ -495,13 +484,21 @@ def _setup_benchmark_backends(
             for idx, (url, tok) in enumerate(zip(urls, tokens, strict=True))
         ]
         pool_store = WorkerPoolStore(endpoints)
-        return RemoteWorkerAdapter(pool_store), RemoteWorkerClipScorer(pool_store), "remote"
 
-    # Local GPU mode: share GpuBackendCache with Studio for clean Base Model / CLIP VRAM eviction.
-    cache = gpu_cache if gpu_cache is not None else GpuBackendCache()
-    adapter = cache.resolve_sdxl_adapter_for_slots(slots, registry)
-    scorer = cache.get_clip_scorer(evict=False)
-    return adapter, scorer, mode
+    resolved = resolve_execution_backends(
+        mode,
+        registry,
+        slots=slots,
+        worker_pool=pool_store,
+        gpu_cache=gpu_cache,
+        require_scorer=True,
+    )
+    if resolved.adapter is None or resolved.scorer is None:
+        raise ValueError(
+            resolved.unavailable_reason
+            or f"No Benchmark inference/scoring backend is available for mode '{mode}'."
+        )
+    return resolved.adapter, resolved.scorer, resolved.effective_mode
 
 
 def _handle_benchmark(args: argparse.Namespace) -> int:
@@ -513,12 +510,11 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         BenchmarkStartedEvent,
         EvaluationError,
         format_benchmark_ranking_table,
-        resolve_benchmark_slots,
-        resolve_centroid_base_dir,
-        select_benchmark_slots,
+        plan_benchmark,
         stream_benchmark_and_save_run,
     )
     from daedalus.inference import InferenceError
+    from daedalus.registry import resolve_registry_project_root
     from daedalus.runs import RunPersistenceError
     from daedalus.workers import (
         GpuBackendCache,
@@ -538,42 +534,39 @@ def _handle_benchmark(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
+    centroid_base_dir = resolve_registry_project_root(Path(args.registry))
+    apply_trigger_words = not bool(getattr(args, "no_trigger_words", False))
     try:
-        filtered_cfg = (
-            select_benchmark_slots(bench_cfg, slot_selectors=args.slot)
-            if args.slot
-            else bench_cfg
+        plan = plan_benchmark(
+            bench_cfg,
+            registry,
+            max_prompts=args.max_prompts,
+            slot_selectors=args.slot if args.slot else None,
+            centroid_base_dir=centroid_base_dir,
+            apply_trigger_words=apply_trigger_words,
         )
     except EvaluationError as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
-    effective_cfg = (
-        replace(filtered_cfg, prompts=filtered_cfg.prompts[: args.max_prompts])
-        if args.max_prompts is not None
-        else filtered_cfg
-    )
-    centroid_base_dir = resolve_centroid_base_dir(Path(args.registry))
     gpu_cache = GpuBackendCache()
     saved_event: BenchmarkRunSavedEvent | None = None
     failed_event: BenchmarkFailedEvent | None = None
 
     try:
-        slots = resolve_benchmark_slots(effective_cfg, registry)
         adapter, scorer, mode = _setup_benchmark_backends(
             args,
             registry,
-            slots,
+            plan.slots,
             gpu_cache=gpu_cache,
         )
 
         for event in stream_benchmark_and_save_run(
-            effective_cfg,
+            plan,
             registry,
             adapter,
             scorer,
             runs_dir=args.runs_dir,
-            centroid_base_dir=centroid_base_dir,
             execution_mode=mode,
             origin="local",
             gpu_cache=gpu_cache if mode == "gpu" else None,
@@ -973,6 +966,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="LABEL_OR_INDEX",
         help="Select a subset of Slots from the suite by label or 0-based index (repeatable).",
+    )
+    benchmark_parser.add_argument(
+        "--no-trigger-words",
+        action="store_true",
+        help="Disable automatic per-Slot Style Adapter trigger-word injection.",
     )
     benchmark_parser.set_defaults(handler=_handle_benchmark)
 

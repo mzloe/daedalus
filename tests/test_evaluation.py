@@ -28,10 +28,7 @@ from daedalus.evaluation import (
     save_benchmark_outcome,
     serialize_score_request,
 )
-from daedalus.inference import (
-    MockAdapter,
-    create_worker_app,
-)
+from daedalus.inference import MockAdapter
 from daedalus.inference.records import ResolvedAdapter, ResolvedSlot
 from daedalus.lora.centroid import build_style_centroid, save_centroid
 from daedalus.registry import (
@@ -52,6 +49,7 @@ from daedalus.workers import (
     WorkerPoolExhaustedError,
     WorkerPoolState,
     WorkerPoolStore,
+    create_worker_app,
     encode_image_base64_png,
 )
 
@@ -1386,6 +1384,97 @@ def test_stream_benchmark_corrupt_centroid_emits_failed_event_cleanly(tmp_path: 
     assert events[0].partial_saved is False
     assert events[0].completed_cells == 0
     assert events[0].detail
+
+
+def test_plan_benchmark_and_stream_with_apply_trigger_words_toggle(tmp_path: Path) -> None:
+    """plan_benchmark builds BenchmarkPlan consumed by stream/run with trigger toggle."""
+    from daedalus.evaluation import (
+        BenchmarkPlan,
+        BenchmarkRunSavedEvent,
+        BenchmarkStartedEvent,
+        plan_benchmark,
+        stream_benchmark_and_save_run,
+    )
+    from daedalus.inference import SlotGenerationRequest, SlotGenerationResult
+
+    registry = _make_registry(tmp_path)
+    config = _make_benchmark_config()
+
+    plan_off = plan_benchmark(
+        config,
+        registry,
+        max_prompts=1,
+        slot_indices=[0, 1],
+        centroid_base_dir=tmp_path,
+        apply_trigger_words=False,
+    )
+    assert isinstance(plan_off, BenchmarkPlan)
+    assert plan_off.apply_trigger_words is False
+    assert plan_off.total_prompts == 1
+    assert plan_off.total_slots == 2
+    assert plan_off.total_cells == 2
+    assert plan_off.missing_centroid_adapters == ()
+    assert "pokemon-sdxl-lora" in plan_off.centroids_map
+    assert [s.apply_trigger_words for s in plan_off.slots] == [False, False]
+
+    seen_off: list[SlotGenerationRequest] = []
+
+    def _capture_adapter(req: SlotGenerationRequest) -> SlotGenerationResult:
+        seen_off.append(req)
+        return SlotGenerationResult(
+            slot=req.slot,
+            image=Image.new("RGB", (64, 64), (30, 60, 90)),
+            worker_label="capture-mock",
+        )
+
+    stream_events = list(run_benchmark_stream(plan_off, None, _capture_adapter, MockClipScorer()))
+    assert len(stream_events) == 2
+    assert len(seen_off) == 2
+    assert all(req.apply_trigger_words is False for req in seen_off)
+    # Trigger word must NOT be prepended when apply_trigger_words=False
+    assert "pokemon style illustration" not in seen_off[1].prompt.lower()
+    assert seen_off[1].prompt == config.prompts[0].prompt
+
+    # Contrast: plan_benchmark with default apply_trigger_words=True DOES prepend trigger word
+    plan_on = plan_benchmark(
+        config,
+        registry,
+        max_prompts=1,
+        slot_indices=[0, 1],
+        centroid_base_dir=tmp_path,
+    )
+    seen_on: list[SlotGenerationRequest] = []
+
+    def _capture_on(req: SlotGenerationRequest) -> SlotGenerationResult:
+        seen_on.append(req)
+        return SlotGenerationResult(
+            slot=req.slot,
+            image=Image.new("RGB", (64, 64), (60, 90, 120)),
+            worker_label="capture-mock",
+        )
+
+    list(run_benchmark_stream(plan_on, None, _capture_on, MockClipScorer()))
+    assert seen_on[1].apply_trigger_words is True
+    assert seen_on[1].prompt.startswith("pokemon style illustration, ")
+
+    # Streaming and saving a precomputed BenchmarkPlan persists apply_trigger_words=False
+    saved_events = list(
+        stream_benchmark_and_save_run(
+            plan_off,
+            None,
+            MockAdapter(canvas_size=64),
+            MockClipScorer(),
+            runs_dir=tmp_path / "bench_runs",
+            execution_mode="mock",
+        )
+    )
+    started = next(ev for ev in saved_events if isinstance(ev, BenchmarkStartedEvent))
+    saved = next(ev for ev in saved_events if isinstance(ev, BenchmarkRunSavedEvent))
+    assert started.apply_trigger_words is False
+    reloaded = load_run(saved.record.root_dir)
+    assert reloaded.manifest.parameters.apply_trigger_words is False
+    assert [s.slot.apply_trigger_words for s in reloaded.manifest.slots] == [False, False]
+
 
 
 

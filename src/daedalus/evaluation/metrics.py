@@ -163,6 +163,8 @@ def select_benchmark_slots(
 def resolve_benchmark_slots(
     config: BenchmarkConfig,
     registry: Registry,
+    *,
+    apply_trigger_words: bool = True,
 ) -> tuple[ResolvedSlot, ...]:
     """Validate BenchmarkConfig against the Registry and resolve immutable Slot records."""
     validate_benchmark_against_registry(config, registry)
@@ -189,6 +191,7 @@ def resolve_benchmark_slots(
                 label=spec.label,
                 base_model=base_model,
                 adapters=tuple(adapters),
+                apply_trigger_words=apply_trigger_words,
             )
         )
     return tuple(resolved)
