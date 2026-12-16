@@ -13,7 +13,13 @@ import torch
 
 from daedalus.ddpm.records import DdpmError, DiscoveredCheckpoint, ScratchCheckpointMeta
 from daedalus.ddpm.unet import DdpmUNet
-from daedalus.registry import ChannelCount, NoiseScheduleKind, Registry, ScratchCheckpoint
+from daedalus.registry import (
+    ChannelCount,
+    NoiseScheduleKind,
+    Registry,
+    ScratchCheckpoint,
+    resolve_registry_project_root,
+)
 
 _VALID_SCHEDULES: frozenset[str] = frozenset({"linear", "cosine"})
 
@@ -326,10 +332,7 @@ def discover_checkpoints(
 
 def resolve_checkpoint_base_dir(registry_path: Path | str) -> Path:
     """Resolve the project root directory used for relative Scratch Checkpoint paths."""
-    parent = Path(registry_path).resolve().parent
-    if parent.name == "configs" and parent.parent.is_dir():
-        return parent.parent
-    return parent
+    return resolve_registry_project_root(registry_path)
 
 
 def resolve_worker_checkpoint_path(

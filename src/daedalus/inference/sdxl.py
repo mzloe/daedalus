@@ -511,7 +511,11 @@ class SdxlCudaAdapter:
                 else set()
             )
 
-            effective_prompt = apply_slot_trigger_words(request.prompt, request.slot)
+            effective_prompt = apply_slot_trigger_words(
+                request.prompt,
+                request.slot,
+                enabled=request.apply_trigger_words,
+            )
             call_kwargs: dict[str, Any] = {
                 "prompt": effective_prompt,
                 "negative_prompt": request.negative_prompt or None,

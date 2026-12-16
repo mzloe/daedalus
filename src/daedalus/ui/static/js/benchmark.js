@@ -1,67 +1,48 @@
 /**
  * Quantitative CLIP Benchmark Studio Workspace:
- * - Declarative suite selector & header metadata pills
+ * - Declarative suite selector, per-suite Slot subset picker, & Auto trigger words toggle
  * - Live NDJSON streaming per-prompt / per-Slot progress
- * - 100% offline Plotly Alignment-vs-Style Trade-off chart (loaded from /api/vendor/plotly.min.js)
+ * - 100% offline Plotly Alignment-vs-Style Trade-off chart (`benchmark-chart.js`)
  * - Ranked Slot summary table (n, mean ± std, composite, CSV/JSON export links)
  * - Per-Prompt breakdown with clickable Lightbox thumbnails
  */
 
 import { fetchBenchmarkSuites, streamBenchmarkRun } from "./api.js";
-import { emit, escapeHtml, EVENTS, formatShortTimestamp, on, showToast, state } from "./state.js";
-import { renderNoticeBanner as renderSharedNoticeBanner, resolveBenchmarkNoticeState } from "./ui-helpers.js";
+import {
+  ensurePlotlyLoaded,
+  renderBenchmarkScatterChart,
+  resizeChartElement,
+} from "./benchmark-chart.js";
+import {
+  buildBenchmarkRequestPayload,
+  createBenchmarkRunState,
+  getSelectedSlotIndices as getSuiteSelectedSlotIndices,
+  reduceBenchmarkStreamEvent,
+  selectAllSuiteSlots,
+  SLOT_COLORS,
+  toggleSuiteSlotSelection,
+} from "./benchmark-model.js";
+import {
+  emit,
+  escapeHtml,
+  EVENTS,
+  formatShortTimestamp,
+  hasConfiguredRemoteWorkers,
+  hasHealthyRemoteWorkers,
+  on,
+  showToast,
+  state,
+} from "./state.js";
+import {
+  createLightboxRegistry,
+  renderNoticeBanner as renderSharedNoticeBanner,
+  resolveBenchmarkNoticeState,
+} from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
 
-const PLOTLY_VENDOR_URL = "/api/vendor/plotly.min.js";
-const SLOT_COLORS = [
-  "#7aa7f7", // Sky blue (often Base)
-  "#e27878", // Warm coral
-  "#4ade80", // Emerald
-  "#f5b95e", // Amber
-  "#c084fc", // Violet
-  "#38bdf8", // Cyan
-];
+export { ensurePlotlyLoaded, renderBenchmarkScatterChart };
 
-let plotlyLoadPromise = null;
 let chartViewMode = "bars";
-
-export function ensurePlotlyLoaded() {
-  if (window.Plotly) {
-    return Promise.resolve(window.Plotly);
-  }
-  if (plotlyLoadPromise) {
-    return plotlyLoadPromise;
-  }
-  plotlyLoadPromise = new Promise((resolve, reject) => {
-    const existing = document.querySelector(`script[data-vendor="plotly"]`);
-    if (existing) {
-      existing.addEventListener("load", () => resolve(window.Plotly), { once: true });
-      existing.addEventListener(
-        "error",
-        () => reject(new Error("Failed to load offline Plotly bundle.")),
-        { once: true }
-      );
-      return;
-    }
-    const script = document.createElement("script");
-    script.src = PLOTLY_VENDOR_URL;
-    script.async = true;
-    script.dataset.vendor = "plotly";
-    script.onload = () => {
-      if (window.Plotly) {
-        resolve(window.Plotly);
-      } else {
-        reject(new Error("Offline Plotly bundle loaded without window.Plotly."));
-      }
-    };
-    script.onerror = () => {
-      plotlyLoadPromise = null;
-      reject(new Error("Failed to load /api/vendor/plotly.min.js."));
-    };
-    document.head.appendChild(script);
-  });
-  return plotlyLoadPromise;
-}
 
 function getSelectedSuite() {
   const b = state.benchmark;
@@ -70,61 +51,35 @@ function getSelectedSuite() {
 }
 
 function getSelectedSlotIndices(suite) {
-  if (!suite || !Array.isArray(suite.slots) || !suite.slots.length) return [];
-  const allIndices = suite.slots.map((_, idx) => idx);
-  const stored = state.benchmark.selectedSlotIndicesBySuite?.[suite.id];
-  if (!Array.isArray(stored)) {
-    return allIndices;
-  }
-  const valid = [...new Set(stored)]
-    .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < suite.slots.length)
-    .sort((a, z) => a - z);
-  return valid.length ? valid : allIndices;
-}
-
-function setSelectedSlotIndices(suite, indices) {
-  if (!suite) return;
-  if (!state.benchmark.selectedSlotIndicesBySuite) {
-    state.benchmark.selectedSlotIndicesBySuite = {};
-  }
-  state.benchmark.selectedSlotIndicesBySuite[suite.id] = [...new Set(indices)].sort(
-    (a, z) => a - z
-  );
+  return getSuiteSelectedSlotIndices(suite, state.benchmark.selectedSlotIndicesBySuite);
 }
 
 function toggleBenchmarkSlot(suite, slotIndex) {
   if (!suite || state.benchmark.running) return;
-  const current = getSelectedSlotIndices(suite);
-  if (current.includes(slotIndex)) {
-    if (current.length <= 1) {
-      showToast("Keep at least 1 Slot selected for Benchmark.");
-      return;
-    }
-    setSelectedSlotIndices(
-      suite,
-      current.filter((idx) => idx !== slotIndex)
-    );
-  } else {
-    setSelectedSlotIndices(suite, [...current, slotIndex]);
+  const result = toggleSuiteSlotSelection(
+    suite,
+    slotIndex,
+    state.benchmark.selectedSlotIndicesBySuite
+  );
+  if (!result.changed) {
+    if (result.reason) showToast(result.reason);
+    return;
   }
+  state.benchmark.selectedSlotIndicesBySuite = result.selectedSlotIndicesBySuite;
   renderBenchmarkHeader();
   renderOverview();
 }
 
 export function resizeBenchmarkChart() {
-  if (state.view !== "benchmark" || !window.Plotly) return;
-  const chartEl = document.getElementById("benchmark-plotly-chart");
-  if (chartEl && chartEl.classList.contains("js-plotly-plot")) {
-    window.Plotly.Plots.resize(chartEl);
-  }
+  if (state.view !== "benchmark") return;
+  resizeChartElement(document.getElementById("benchmark-plotly-chart"));
 }
 
 export function handleBenchmarkWorkerPoolUpdated() {
   const b = state.benchmark;
-  const hasHealthyWorkers = (state.workerPool?.healthy_workers ?? 0) > 0;
-  const hasAnyWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (hasHealthyWorkers) {
+  const hasHealthy = hasHealthyRemoteWorkers();
+  const hasConfigured = hasConfiguredRemoteWorkers();
+  if (hasHealthy) {
     b.executionAvailable = true;
     b.unavailableReason = null;
     b.mode = "remote";
@@ -135,7 +90,7 @@ export function handleBenchmarkWorkerPoolUpdated() {
     renderNoticeBanner();
     renderBenchmarkHeader();
     renderOverview();
-  } else if (!hasAnyWorkers && state.mode === "local") {
+  } else if (!hasConfigured && state.mode === "local") {
     b.executionAvailable = false;
     renderNoticeBanner();
     renderBenchmarkHeader();
@@ -176,6 +131,7 @@ function renderBenchmarkHeader() {
   const pillsEl = document.getElementById("benchmark-suite-pills");
   const runBtn = document.getElementById("benchmark-run-btn");
   const runLabel = document.getElementById("benchmark-run-btn-label");
+  const triggerToggle = document.getElementById("benchmark-trigger-words");
   const suite = getSelectedSuite();
 
   if (select) {
@@ -208,6 +164,11 @@ function renderBenchmarkHeader() {
     } else {
       pillsEl.innerHTML = "";
     }
+  }
+
+  if (triggerToggle) {
+    triggerToggle.checked = b.applyTriggerWords !== false;
+    triggerToggle.disabled = Boolean(b.running);
   }
 
   if (runBtn) {
@@ -438,10 +399,8 @@ function renderOverview() {
   });
 
   overview.querySelector("#benchmark-select-all-slots")?.addEventListener("click", () => {
-    setSelectedSlotIndices(
-      suite,
-      suite.slots.map((_, idx) => idx)
-    );
+    const res = selectAllSuiteSlots(suite, state.benchmark.selectedSlotIndicesBySuite);
+    state.benchmark.selectedSlotIndicesBySuite = res.selectedSlotIndicesBySuite;
     renderBenchmarkHeader();
     renderOverview();
   });
@@ -454,307 +413,6 @@ function renderOverview() {
       });
     });
   });
-}
-
-export async function renderBenchmarkScatterChart(
-  chartEl,
-  aggregates,
-  cells,
-  { subtitleEl = null, titleEl = null, mode = "bars" } = {}
-) {
-  if (!chartEl || !Array.isArray(aggregates) || !aggregates.length) return;
-
-  const normalizedAggs = aggregates.map((agg, idx) => {
-    const slotIndex = agg.slot_index ?? idx;
-    const rank = agg.rank ?? idx + 1;
-    const composite =
-      agg.composite_score ??
-      (agg.mean_clip_style != null
-        ? 0.5 * (Number(agg.mean_clip_text) + Number(agg.mean_clip_style))
-        : Number(agg.mean_clip_text));
-    return {
-      ...agg,
-      slot_index: slotIndex,
-      rank,
-      composite_score: composite,
-    };
-  });
-  const safeCells = Array.isArray(cells) ? cells : [];
-  const hasStyle = normalizedAggs.some((a) => a.mean_clip_style != null);
-  const useScatter = mode === "scatter" && hasStyle;
-
-  if (titleEl) {
-    titleEl.textContent = useScatter
-      ? "Prompt vs. Style Trade-off"
-      : "Prompt Accuracy vs. Style Match";
-  }
-  if (subtitleEl) {
-    if (useScatter) {
-      subtitleEl.textContent =
-        "Top-right is best · Right = better prompt accuracy (CLIP Text), Up = stronger target style (CLIP Style)";
-    } else if (hasStyle) {
-      subtitleEl.textContent =
-        "Higher is better · Compares Prompt Accuracy (blue) and Style Match (coral) per Slot, ranked #1 to last (±1 std)";
-    } else {
-      subtitleEl.textContent =
-        "Higher is better · Mean CLIP Text-Image alignment per Slot (±1 std)";
-    }
-  }
-
-  let Plotly;
-  try {
-    Plotly = await ensurePlotlyLoaded();
-  } catch (err) {
-    chartEl.innerHTML = `<div class="section-hint" style="padding:20px;">${escapeHtml(err.message)}</div>`;
-    return;
-  }
-
-  const config = {
-    responsive: true,
-    displaylogo: false,
-    modeBarButtonsToRemove: ["lasso2d", "select2d", "autoScale2d"],
-  };
-
-  if (!useScatter) {
-    // Default crystal-clear Grouped Bar Chart sorted by rank (#1 first)
-    const ranked = [...normalizedAggs].sort((a, z) => a.rank - z.rank);
-    const labels = ranked.map((a) => `#${a.rank} ${a.slot_label}`);
-    const traces = [
-      {
-        type: "bar",
-        name: "Prompt Accuracy (CLIP Text)",
-        x: labels,
-        y: ranked.map((a) => Number(a.mean_clip_text)),
-        error_y: {
-          type: "data",
-          array: ranked.map((a) => Number(a.std_clip_text || 0)),
-          visible: true,
-          color: "rgba(236,238,244,0.65)",
-          thickness: 1.5,
-          width: 4,
-        },
-        text: ranked.map((a) => Number(a.mean_clip_text).toFixed(3)),
-        textposition: "outside",
-        textfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#93c5fd" },
-        marker: { color: "#60a5fa", line: { width: 0 } },
-        hovertemplate:
-          "<b>%{x}</b><br>Prompt Accuracy (CLIP Text): %{y:.4f} ± %{error_y.array:.4f}<extra></extra>",
-      },
-    ];
-
-    if (hasStyle) {
-      traces.push({
-        type: "bar",
-        name: "Style Match (CLIP Style)",
-        x: labels,
-        y: ranked.map((a) => Number(a.mean_clip_style ?? 0)),
-        error_y: {
-          type: "data",
-          array: ranked.map((a) => Number(a.std_clip_style ?? 0)),
-          visible: true,
-          color: "rgba(236,238,244,0.65)",
-          thickness: 1.5,
-          width: 4,
-        },
-        text: ranked.map((a) =>
-          a.mean_clip_style == null ? "—" : Number(a.mean_clip_style).toFixed(3)
-        ),
-        textposition: "outside",
-        textfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#fca5a5" },
-        marker: { color: "#e27878", line: { width: 0 } },
-        hovertemplate:
-          "<b>%{x}</b><br>Style Match (CLIP Style): %{y:.4f} ± %{error_y.array:.4f}<extra></extra>",
-      });
-    }
-
-    const maxBar = Math.max(
-      ...ranked.map((a) => Number(a.mean_clip_text) + Number(a.std_clip_text || 0)),
-      ...ranked.map((a) => Number(a.mean_clip_style ?? 0) + Number(a.std_clip_style ?? 0)),
-      0.5
-    );
-
-    const layout = {
-      barmode: "group",
-      bargap: 0.28,
-      bargroupgap: 0.12,
-      paper_bgcolor: "rgba(0,0,0,0)",
-      plot_bgcolor: "#111318",
-      font: {
-        family: "Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
-        size: 12,
-        color: "#eceef4",
-      },
-      margin: { l: 58, r: 24, t: 54, b: 56 },
-      xaxis: {
-        tickfont: { size: 12, color: "#eceef4" },
-        gridcolor: "rgba(255,255,255,0.04)",
-      },
-      yaxis: {
-        title: { text: "CLIP Cosine Score (higher = better)", standoff: 10, font: { color: "#a1a8b8", size: 12 } },
-        range: [0, Math.min(1.0, maxBar * 1.2)],
-        gridcolor: "rgba(255,255,255,0.08)",
-        zerolinecolor: "rgba(255,255,255,0.16)",
-        tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
-      },
-      legend: {
-        orientation: "h",
-        x: 0,
-        y: 1.15,
-        xanchor: "left",
-        yanchor: "bottom",
-        bgcolor: "rgba(0,0,0,0)",
-        font: { size: 12, color: "#eceef4" },
-      },
-      hoverlabel: {
-        bgcolor: "#14171e",
-        bordercolor: "rgba(255,255,255,0.16)",
-        font: { color: "#eceef4", size: 12 },
-      },
-    };
-
-    Plotly.react(chartEl, traces, layout, config);
-    return;
-  }
-
-  // Optional 2D Trade-off Scatter view with direct point labels & clear "Best" corner cue
-  const traces = [];
-  const sortedBySlotIdx = [...normalizedAggs].sort((a, z) => a.slot_index - z.slot_index);
-
-  sortedBySlotIdx.forEach((agg) => {
-    const color = SLOT_COLORS[agg.slot_index % SLOT_COLORS.length];
-    const slotCells = safeCells.filter((c) => {
-      if (c.clip_style_score == null) return false;
-      if (c.slot_index != null) return c.slot_index === agg.slot_index;
-      return c.slot_label === agg.slot_label;
-    });
-
-    if (slotCells.length) {
-      traces.push({
-        type: "scatter",
-        mode: "markers",
-        name: `${agg.slot_label} (prompts)`,
-        legendgroup: String(agg.slot_index),
-        showlegend: false,
-        x: slotCells.map((c) => c.clip_text_score),
-        y: slotCells.map((c) => c.clip_style_score),
-        text: slotCells.map((c) => `${c.slot_label} · ${c.prompt_id}`),
-        hovertemplate:
-          "<b>%{text}</b><br>Prompt Accuracy: %{x:.4f}<br>Style Match: %{y:.4f}<extra></extra>",
-        marker: {
-          size: 6,
-          color,
-          opacity: 0.28,
-          line: { width: 1, color: "rgba(255,255,255,0.2)" },
-        },
-      });
-    }
-
-    traces.push({
-      type: "scatter",
-      mode: "markers+text",
-      name: `#${agg.rank} ${agg.slot_label} (n=${agg.sample_count})`,
-      legendgroup: String(agg.slot_index),
-      x: [agg.mean_clip_text],
-      y: [agg.mean_clip_style],
-      text: [`#${agg.rank} ${agg.slot_label}`],
-      textposition: "top center",
-      textfont: { size: 11, color: "#eceef4" },
-      customdata: [
-        [
-          agg.slot_label,
-          agg.rank,
-          agg.sample_count,
-          agg.std_clip_text,
-          agg.std_clip_style ?? 0,
-          agg.composite_score,
-        ],
-      ],
-      hovertemplate:
-        "<b>#%{customdata[1]} %{customdata[0]}</b> (n=%{customdata[2]})<br>" +
-        "Prompt Accuracy: %{x:.4f} ± %{customdata[3]:.4f}<br>" +
-        "Style Match: %{y:.4f} ± %{customdata[4]:.4f}<br>" +
-        "Composite: %{customdata[5]:.4f}<extra></extra>",
-      marker: {
-        size: 14,
-        color,
-        line: { width: 2, color: "#0c0d10" },
-      },
-    });
-  });
-
-  const allX = [
-    ...safeCells.map((c) => c.clip_text_score),
-    ...normalizedAggs.map((a) => a.mean_clip_text),
-  ];
-  const allY = [
-    ...safeCells.filter((c) => c.clip_style_score != null).map((c) => c.clip_style_score),
-    ...normalizedAggs.filter((a) => a.mean_clip_style != null).map((a) => a.mean_clip_style),
-  ];
-  const minX = Math.min(...allX);
-  const maxX = Math.max(...allX);
-  const minY = Math.min(...allY);
-  const maxY = Math.max(...allY);
-  const padX = Math.max(0.025, (maxX - minX) * 0.25);
-  const padY = Math.max(0.04, (maxY - minY) * 0.25);
-
-  const layout = {
-    paper_bgcolor: "rgba(0,0,0,0)",
-    plot_bgcolor: "#111318",
-    font: {
-      family: "Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif",
-      size: 12,
-      color: "#eceef4",
-    },
-    margin: { l: 68, r: 28, t: 56, b: 56 },
-    xaxis: {
-      title: { text: "Prompt Accuracy (CLIP Text · right = better)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
-      range: [Math.max(-1, minX - padX), Math.min(1, maxX + padX)],
-      gridcolor: "rgba(255,255,255,0.08)",
-      zerolinecolor: "rgba(255,255,255,0.14)",
-      tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
-    },
-    yaxis: {
-      title: { text: "Style Match (CLIP Style · up = better)", standoff: 12, font: { color: "#a1a8b8", size: 12 } },
-      range: [Math.max(-1, minY - padY), Math.min(1, maxY + padY)],
-      gridcolor: "rgba(255,255,255,0.08)",
-      zerolinecolor: "rgba(255,255,255,0.14)",
-      tickfont: { family: "JetBrains Mono, ui-monospace, monospace", size: 11, color: "#a1a8b8" },
-    },
-    annotations: [
-      {
-        xref: "paper",
-        yref: "paper",
-        x: 0.99,
-        y: 0.98,
-        xanchor: "right",
-        yanchor: "top",
-        text: "↗ Best (Accurate + Styled)",
-        showarrow: false,
-        font: { size: 11, color: "#4ade80" },
-        bgcolor: "rgba(17, 19, 24, 0.85)",
-        bordercolor: "rgba(74, 222, 128, 0.3)",
-        borderwidth: 1,
-        borderpad: 4,
-      },
-    ],
-    legend: {
-      orientation: "h",
-      x: 0,
-      y: 1.15,
-      xanchor: "left",
-      yanchor: "bottom",
-      groupclick: "togglegroup",
-      bgcolor: "rgba(0,0,0,0)",
-      font: { size: 11.5, color: "#eceef4" },
-    },
-    hoverlabel: {
-      bgcolor: "#14171e",
-      bordercolor: "rgba(255,255,255,0.16)",
-      font: { color: "#eceef4", size: 12 },
-    },
-  };
-
-  Plotly.react(chartEl, traces, layout, config);
 }
 
 async function renderPlotlyChart() {
@@ -892,12 +550,12 @@ function renderPerPromptTable() {
   }
   if (!table) return;
 
-  const lightboxItems = [];
+  const lightbox = createLightboxRegistry();
   const rowsHtml = cells
     .map((cell) => {
       const imgUrl = cell.image_url || cell.image_data_url || null;
       const caption = `${cell.slot_label} · ${cell.prompt_id} · Text ${Number(cell.clip_text_score).toFixed(4)}${cell.clip_style_score != null ? ` · Style ${Number(cell.clip_style_score).toFixed(4)}` : ""}`;
-      const lbIdx = imgUrl ? lightboxItems.push({ url: imgUrl, caption }) - 1 : -1;
+      const lbIdx = lightbox.register(imgUrl, caption);
       const totalSec = (Number(cell.generation_seconds) || 0) + (Number(cell.scoring_seconds) || 0);
       const color = SLOT_COLORS[cell.slot_index % SLOT_COLORS.length];
 
@@ -947,7 +605,7 @@ function renderPerPromptTable() {
   table.querySelectorAll("[data-bench-lb]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.benchLb);
-      openLightbox(lightboxItems, idx);
+      openLightbox(lightbox.items, idx);
     });
   });
 }
@@ -974,9 +632,7 @@ export async function startBenchmarkRun() {
   }
 
   // Avoid triggering an expected HTTP 503 console error when execution is unavailable
-  const hasRemoteWorkers =
-    (state.workerPool?.total_workers ?? 0) > 0 || (state.workerStatus?.active_workers ?? 0) > 0;
-  if (!b.executionAvailable && state.mode !== "mock" && !hasRemoteWorkers) {
+  if (!b.executionAvailable && state.mode !== "mock" && !hasConfiguredRemoteWorkers()) {
     b.error = null;
     if (!b.unavailableReason) {
       b.unavailableReason =
@@ -989,116 +645,50 @@ export async function startBenchmarkRun() {
   }
 
   const selectedIndices = getSelectedSlotIndices(suite);
-  const selectedSlotCount = selectedIndices.length;
-  const selectedTotalCells = suite.prompts_count * selectedSlotCount;
-
-  b.running = true;
-  b.partial = false;
-  b.error = null;
-  b.errorIsUnavailableNotice = false;
-  b.cells = [];
-  b.aggregates = [];
-  b.savedRun = null;
-  b.activeSuite = suite;
-  b.totalPrompts = suite.prompts_count;
-  b.totalSlots = selectedSlotCount;
-  b.totalCells = selectedTotalCells;
-  b.completedCells = 0;
-  b.scorerModel = "";
+  state.benchmark = createBenchmarkRunState(suite, selectedIndices, state.benchmark);
   renderBenchmarkWorkspace();
 
   try {
     // Ensure offline Plotly is loaded before first chart render
     await ensurePlotlyLoaded();
 
-    await streamBenchmarkRun(
-      {
-        suite_id: suite.id,
-        selected_slot_indices: selectedIndices,
-      },
-      {
-        onEvent: (ev) => {
-          if (ev.event === "benchmark_started") {
-            b.activeSuite = ev.suite || suite;
-            b.mode = ev.mode || b.mode;
-            b.scorerModel = ev.scorer_model || "";
-            b.totalPrompts = ev.total_prompts ?? suite.prompts_count;
-            b.totalSlots = ev.total_slots ?? suite.slots_count;
-            b.totalCells = ev.total_cells ?? suite.total_cells;
-            renderBenchmarkWorkspace();
-          } else if (ev.event === "worker_failover") {
-            showToast(
-              `Worker failover: ${ev.from_worker_label} → ${ev.to_worker_label}`
-            );
-          } else if (ev.event === "cell_completed") {
-            b.completedCells = ev.completed_cells ?? b.cells.length + 1;
-            b.totalCells = ev.total_cells ?? b.totalCells;
-            b.scorerModel = ev.scorer_model || b.scorerModel;
-            b.cells.push(ev);
-            if (Array.isArray(ev.partial_aggregates)) {
-              b.aggregates = ev.partial_aggregates;
-            }
-            renderProgressStrip();
-            renderOverview();
-            renderRankingTable();
-            renderPerPromptTable();
-            // Redraw chart once per completed prompt row (or at completion) to stay silky-smooth
-            const isRowEnd = b.completedCells % Math.max(1, b.totalSlots) === 0;
-            if (isRowEnd || b.completedCells === b.totalCells) {
-              renderPlotlyChart();
-            }
-          } else if (ev.event === "benchmark_saved") {
-            const isPartial = Boolean(ev.partial);
-            b.running = false;
-            b.partial = isPartial;
-            b.savedRun = ev.run || null;
-            b.scorerModel = ev.scorer_model || b.scorerModel;
-            if (Array.isArray(ev.aggregates)) {
-              b.aggregates = ev.aggregates;
-            }
-            // Swap transient data URLs for persisted Run asset URLs when available
-            const savedRows = ev.run?.benchmark?.rows || [];
-            savedRows.forEach((row, idx) => {
-              if (b.cells[idx] && row.image_url) {
-                b.cells[idx].image_url = row.image_url;
-              }
-            });
-            renderBenchmarkWorkspace();
-            if (!isPartial) {
-              showToast(`Saved CLIP Benchmark Run: ${ev.run_id}`);
-            }
-          } else if (ev.event === "error") {
-            b.running = false;
-            const completedCount = ev.completed_cells ?? b.cells.length;
-            const totalCount = ev.total_cells ?? b.totalCells;
-            const savedRunId = ev.saved_run_id || b.savedRun?.run_id;
-            const partialSaved = Boolean(ev.partial_saved || (completedCount > 0 && savedRunId));
-            b.partial = partialSaved;
-            b.errorIsUnavailableNotice = false;
-            const baseDetail = ev.detail || "Benchmark execution failed.";
-            b.error = partialSaved
-              ? `${baseDetail} · ${completedCount}/${totalCount} completed cells saved to Runs Gallery (${savedRunId}).`
-              : baseDetail;
-            renderBenchmarkWorkspace();
-            showToast(
-              partialSaved
-                ? `Benchmark interrupted — ${completedCount}/${totalCount} cells saved (${savedRunId}).`
-                : b.error
-            );
-          }
-        },
-      }
-    );
+    const payload = buildBenchmarkRequestPayload({
+      suiteId: suite.id,
+      selectedSlotIndices: selectedIndices,
+      applyTriggerWords: state.benchmark.applyTriggerWords,
+    });
 
-    if (b.savedRun) {
-      emit(EVENTS.RUN_SAVED, { run: b.savedRun });
+    await streamBenchmarkRun(payload, {
+      onEvent: (ev) => {
+        const reduced = reduceBenchmarkStreamEvent(state.benchmark, ev, { fallbackSuite: suite });
+        state.benchmark = reduced.state;
+
+        if (reduced.shouldRenderAll) {
+          renderBenchmarkWorkspace();
+        } else if (reduced.shouldRenderProgressAndTables) {
+          renderProgressStrip();
+          renderOverview();
+          renderRankingTable();
+          renderPerPromptTable();
+          if (reduced.shouldRedrawChart) {
+            renderPlotlyChart();
+          }
+        }
+        if (reduced.toast) {
+          showToast(reduced.toast);
+        }
+      },
+    });
+
+    if (state.benchmark.savedRun) {
+      emit(EVENTS.RUN_SAVED, { run: state.benchmark.savedRun });
     }
     emit(EVENTS.WORKERS_REFRESH_REQUESTED);
   } catch (err) {
-    b.running = false;
-    b.error = err.detail || err.message || "Benchmark request failed.";
+    state.benchmark.running = false;
+    state.benchmark.error = err.detail || err.message || "Benchmark request failed.";
     renderBenchmarkWorkspace();
-    showToast(b.error);
+    showToast(state.benchmark.error);
   }
 }
 
@@ -1114,6 +704,10 @@ export function bindBenchmarkEvents() {
       state.benchmark.completedCells = 0;
     }
     renderBenchmarkWorkspace();
+  });
+
+  document.getElementById("benchmark-trigger-words")?.addEventListener("change", (evt) => {
+    state.benchmark.applyTriggerWords = Boolean(evt.target.checked);
   });
 
   document.getElementById("benchmark-run-btn")?.addEventListener("click", () => {

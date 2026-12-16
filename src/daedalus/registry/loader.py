@@ -106,6 +106,14 @@ def _check_unknown_keys(
         )
 
 
+def resolve_registry_project_root(registry_path: Path | str) -> Path:
+    """Resolve the project root directory from a Registry YAML path."""
+    parent = Path(registry_path).resolve().parent
+    if parent.name == "configs" and parent.parent.is_dir():
+        return parent.parent
+    return parent
+
+
 def _load_yaml_file(path: Path | str) -> tuple[object, str]:
     file_path = Path(path)
     source = str(file_path)

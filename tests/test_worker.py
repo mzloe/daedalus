@@ -18,15 +18,13 @@ from daedalus.inference import (
     SdxlAdapterConfig,
     SdxlCudaAdapter,
     SlotGenerationRequest,
-    WorkerConfig,
-    create_worker_app,
     plan_adapter_swap,
     resolve_lora_load_args,
     select_strip_step_indices,
 )
 from daedalus.inference.records import ResolvedAdapter, ResolvedSlot
 from daedalus.registry import ArtifactSource, BaseModel, Registry, StyleAdapter
-from daedalus.workers import decode_image_base64_png
+from daedalus.workers import WorkerConfig, create_worker_app, decode_image_base64_png
 
 
 def _sample_registry(tmp_path: Path | None = None) -> Registry:
@@ -486,7 +484,7 @@ def test_cli_worker_dispatch_and_boundary_errors(
     def _fake_launch(cfg: WorkerConfig) -> None:
         captured_configs.append(cfg)
 
-    monkeypatch.setattr("daedalus.inference.worker.launch_worker", _fake_launch)
+    monkeypatch.setattr("daedalus.workers.launch_worker", _fake_launch)
     ok_code = cli_main(
         [
             "worker",
@@ -623,7 +621,7 @@ def test_sdxl_adapter_preload_and_worker_cli_preload_flag(
     assert len(factory_calls) == 1
 
     captured: list[WorkerConfig] = []
-    monkeypatch.setattr("daedalus.inference.worker.launch_worker", captured.append)
+    monkeypatch.setattr("daedalus.workers.launch_worker", captured.append)
     rc = cli_main(["worker", "--preload", "--port", "8124"])
     assert rc == 0
     assert len(captured) == 1
@@ -710,5 +708,290 @@ def test_sdxl_cuda_adapter_injects_slot_trigger_word_idempotently(tmp_path: Path
         "pokemon style illustration, a crystal dragon soaring above clouds",
         "pokemon style illustration, a crystal dragon soaring above clouds",
     ]
+
+
+def test_worker_app_shared_gpu_cache_multi_base_dispatch_and_score_oom_recovery(
+    tmp_path: Path,
+) -> None:
+    """Worker app shares GpuBackendCache: evicts competing SDXL on /v1/generate,
+    keeps SDXL resident on /v1/score by default, and evicts + retries once on CUDA OOM."""
+    from daedalus.evaluation import ClipScoreRequest, ClipScoreResult, OpenClipScorer
+    from daedalus.inference import SlotGenerationResult
+    from daedalus.lora.centroid import build_style_centroid, save_centroid
+    from daedalus.workers import GpuBackendCache, encode_image_base64_png
+
+    ref_dir = tmp_path / "ref_poke"
+    ref_dir.mkdir(parents=True)
+    for idx in range(2):
+        Image.new("RGB", (32, 32), (200 - idx * 20, 120, 80)).save(ref_dir / f"r{idx}.png")
+    centroid = build_style_centroid(ref_dir, sample_count=2, mock=True, mock_dim=32)
+    rel_centroid = Path("centroids") / "pokemon.json"
+    save_centroid(centroid, tmp_path / rel_centroid)
+
+    base_a = BaseModel(
+        id="sdxl-base-a",
+        name="SDXL Base A",
+        source=ArtifactSource(kind="huggingface", location="org/sdxl-a"),
+    )
+    base_b = BaseModel(
+        id="sdxl-base-b",
+        name="SDXL Base B",
+        source=ArtifactSource(kind="huggingface", location="org/sdxl-b"),
+    )
+    poke = StyleAdapter(
+        id="pokemon-sdxl-lora",
+        name="Pokemon Illustration Style",
+        base_model_id="sdxl-base-a",
+        trigger_word="pokemon style illustration",
+        default_strength=0.8,
+        centroid_path=rel_centroid.as_posix(),
+        source=ArtifactSource(kind="local", location="checkpoints/pokemon.safetensors"),
+    )
+    registry = Registry(
+        base_models=(base_a, base_b),
+        style_adapters=(poke,),
+        scratch_checkpoints=(),
+    )
+
+    events: list[str] = []
+
+    class _TrackingSdxlAdapter(SdxlCudaAdapter):
+        def __init__(self, *, base_model: BaseModel) -> None:
+            super().__init__(base_model=base_model, worker_label=f"gpu-{base_model.id}")
+            self._loaded = False
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload_pipeline(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                events.append(f"evict_sdxl:{self.config.base_model_id}")
+
+        def generate_slot(self, request: SlotGenerationRequest) -> SlotGenerationResult:
+            if not self._loaded:
+                self._loaded = True
+                events.append(f"load_sdxl:{self.config.base_model_id}")
+            events.append(f"gen:{self.config.base_model_id}")
+            return SlotGenerationResult(
+                slot=request.slot,
+                image=Image.new("RGB", (64, 64), (30, 60, 90)),
+                worker_label=self.label,
+            )
+
+    class _OomAwareClipScorer(OpenClipScorer):
+        def __init__(self) -> None:
+            super().__init__()
+            self._loaded = False
+            self.fail_next_with_oom = False
+            self.seen_has_centroid: list[bool] = []
+
+        @property
+        def is_loaded(self) -> bool:
+            return self._loaded
+
+        def unload(self) -> None:
+            if self._loaded:
+                self._loaded = False
+                events.append("evict_clip")
+
+        def score(self, request: ClipScoreRequest) -> ClipScoreResult:
+            self._loaded = True
+            self.seen_has_centroid.append(request.style_centroid is not None)
+            if self.fail_next_with_oom:
+                self.fail_next_with_oom = False
+                events.append("score_oom")
+                raise RuntimeError("CUDA out of memory while encoding CLIP image")
+            events.append("score_ok")
+            return ClipScoreResult(
+                clip_text_score=0.31,
+                clip_style_score=0.42 if request.style_centroid is not None else None,
+                scorer_model="fake-openclip",
+            )
+
+    scorer_box: list[_OomAwareClipScorer] = []
+
+    def _make_scorer() -> _OomAwareClipScorer:
+        sc = _OomAwareClipScorer()
+        scorer_box.append(sc)
+        return sc
+
+    cache = GpuBackendCache(
+        adapter_factory=lambda bm: _TrackingSdxlAdapter(base_model=bm),
+        scorer_factory=_make_scorer,
+    )
+    token = "tok-shared-gpu-cache"
+    app = create_worker_app(
+        registry=registry,
+        token=token,
+        gpu_cache=cache,
+        base_dir=tmp_path,
+        mock=False,
+        worker_label="worker-gpu-shared",
+    )
+    client = TestClient(app)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    # 1. Generate on Base A -> loads Base A; /health reports pipeline_loaded=True
+    resp_a = client.post(
+        "/v1/generate",
+        json={**_valid_generate_payload(), "base_model_id": "sdxl-base-a"},
+        headers=auth,
+    )
+    assert resp_a.status_code == 200
+    assert client.get("/health", headers=auth).json()["pipeline_loaded"] is True
+
+    # 2. Generate on Base B -> evicts Base A and loads Base B
+    resp_b = client.post(
+        "/v1/generate",
+        json={**_valid_generate_payload(), "base_model_id": "sdxl-base-b"},
+        headers=auth,
+    )
+    assert resp_b.status_code == 200
+    assert cache.get_sdxl_adapter(base_a, evict=False).is_loaded is False
+    assert cache.get_sdxl_adapter(base_b, evict=False).is_loaded is True
+
+    # 3. /v1/score without OOM keeps SDXL Base B resident & resolves relative centroid via base_dir
+    png_b64 = encode_image_base64_png(Image.new("RGB", (32, 32), (10, 20, 30)))
+    score_payload = {
+        "image_png_base64": png_b64,
+        "prompt": "a flame-tailed fox",
+        "style_adapter_id": "pokemon-sdxl-lora",
+        "slot_label": "Pokemon",
+    }
+    score_ok = client.post("/v1/score", json=score_payload, headers=auth)
+    assert score_ok.status_code == 200
+    assert score_ok.json()["clip_style_score"] == pytest.approx(0.42)
+    assert cache.get_sdxl_adapter(base_b, evict=False).is_loaded is True
+    assert scorer_box[0].seen_has_centroid == [True]
+
+    # 4. /v1/score hitting CUDA OOM evicts SDXL Base B and retries ONCE cleanly
+    scorer_box[0].fail_next_with_oom = True
+    score_retry = client.post("/v1/score", json=score_payload, headers=auth)
+    assert score_retry.status_code == 200
+    assert score_retry.json()["clip_text_score"] == pytest.approx(0.31)
+    assert cache.get_sdxl_adapter(base_b, evict=False).is_loaded is False
+    assert events == [
+        "load_sdxl:sdxl-base-a",
+        "gen:sdxl-base-a",
+        "evict_sdxl:sdxl-base-a",
+        "load_sdxl:sdxl-base-b",
+        "gen:sdxl-base-b",
+        "score_ok",
+        "score_oom",
+        "evict_sdxl:sdxl-base-b",
+        "score_ok",
+    ]
+
+
+def test_worker_generate_roundtrip_preserves_apply_trigger_words_false(tmp_path: Path) -> None:
+    """`/v1/generate` preserves `apply_trigger_words=False` so SdxlCudaAdapter skips injection."""
+    import httpx
+
+    from daedalus.inference import RemoteWorkerAdapter
+    from daedalus.workers import WorkerEndpoint
+
+    captured_prompts: list[str] = []
+    wire_payloads: list[dict[str, Any]] = []
+
+    class _PromptCapturingPipe(_FakeSdxlPipeline):
+        def __call__(self, **kwargs: Any) -> _FakeSdxlOutput:
+            captured_prompts.append(str(kwargs["prompt"]))
+            return super().__call__(**kwargs)
+
+    registry = _sample_registry(tmp_path)
+    base = registry.base_models[0]
+    poke = registry.style_adapters[0]
+    sdxl_adapter = SdxlCudaAdapter(
+        base_model=base,
+        worker_label="t4-no-trigger",
+        pipeline_factory=lambda _c: _PromptCapturingPipe(),
+    )
+    token = "tok-trigger-roundtrip"
+    worker_app = create_worker_app(
+        registry=registry,
+        token=token,
+        adapter=sdxl_adapter,
+        mock=False,
+        worker_label="t4-no-trigger",
+    )
+    worker_tc = TestClient(worker_app)
+
+    # Non-boolean apply_trigger_words rejected at /v1/generate HTTP boundary
+    bad_resp = worker_tc.post(
+        "/v1/generate",
+        json={**_valid_generate_payload(), "apply_trigger_words": "no"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert bad_resp.status_code == 400
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/generate":
+            wire_payloads.append(json.loads(request.content.decode("utf-8")))
+        resp = worker_tc.request(
+            request.method,
+            request.url.path,
+            headers=dict(request.headers),
+            content=request.content,
+        )
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=dict(resp.headers),
+            content=resp.content,
+            request=request,
+        )
+
+    slot_off = ResolvedSlot(
+        slot_index=0,
+        label="Pokemon · 0.8 (no trigger)",
+        base_model=base,
+        adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+        apply_trigger_words=False,
+    )
+    slot_on = ResolvedSlot(
+        slot_index=1,
+        label="Pokemon · 0.8",
+        base_model=base,
+        adapters=(ResolvedAdapter(adapter=poke, strength=0.8),),
+        apply_trigger_words=True,
+    )
+    endpoint = WorkerEndpoint("w1", "http://worker.local", token, "T4 Trigger")
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as http_client:
+        remote = RemoteWorkerAdapter((endpoint,), timeout_seconds=30.0, client=http_client)
+        remote.generate_slot(
+            SlotGenerationRequest(
+                slot=slot_off,
+                prompt="a crystal dragon soaring above clouds",
+                negative_prompt="",
+                seed=42,
+                steps=10,
+                guidance_scale=7.0,
+                resolution=768,
+                capture_strip=False,
+                apply_trigger_words=False,
+            )
+        )
+        remote.generate_slot(
+            SlotGenerationRequest(
+                slot=slot_on,
+                prompt="a crystal dragon soaring above clouds",
+                negative_prompt="",
+                seed=42,
+                steps=10,
+                guidance_scale=7.0,
+                resolution=768,
+                capture_strip=False,
+                apply_trigger_words=True,
+            )
+        )
+
+    assert [p["apply_trigger_words"] for p in wire_payloads] == [False, True]
+    assert captured_prompts == [
+        "a crystal dragon soaring above clouds",
+        "pokemon style illustration, a crystal dragon soaring above clouds",
+    ]
+
 
 

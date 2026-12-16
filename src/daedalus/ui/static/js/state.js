@@ -123,6 +123,7 @@ export const state = {
       guidance_scale: 7.5,
       resolution: 768,
       capture_strip: false,
+      apply_trigger_words: true,
     },
     ddpmParams: {
       seed: 42,
@@ -146,6 +147,7 @@ export const state = {
     guidance_scale: 7.5,
     resolution: 768,
     capture_strip: false,
+    apply_trigger_words: true,
     blind_mode: false,
   },
   activeComparison: null, // null -> clean hero state; object -> docked arena state
@@ -189,6 +191,7 @@ export const state = {
     suites: [],
     selectedSuiteId: null,
     selectedSlotIndicesBySuite: {},
+    applyTriggerWords: true,
     executionAvailable: false,
     unavailableReason: null,
     mode: "local",

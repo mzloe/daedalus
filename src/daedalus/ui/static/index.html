@@ -391,13 +391,23 @@
                     </label>
                   </div>
 
-                  <label class="toggle-row">
-                    <div>
-                      <div class="toggle-title">Denoising Strip</div>
-                      <div class="toggle-sub">Capture intermediate diffusion steps alongside final PNG</div>
-                    </div>
-                    <input id="gen-param-denoising-strip" class="switch-input" type="checkbox" />
-                  </label>
+                  <div class="field-grid-2">
+                    <label class="toggle-row toggle-row-compact">
+                      <div>
+                        <div class="toggle-title">Denoising Strip</div>
+                        <div class="toggle-sub">Save step progression</div>
+                      </div>
+                      <input id="gen-param-denoising-strip" class="switch-input" type="checkbox" />
+                    </label>
+
+                    <label class="toggle-row toggle-row-compact">
+                      <div>
+                        <div class="toggle-title">Auto trigger words</div>
+                        <div class="toggle-sub">Prepend adapter triggers</div>
+                      </div>
+                      <input id="generate-trigger-words" class="switch-input" type="checkbox" checked />
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -620,13 +630,23 @@
                     </label>
                   </div>
 
-                  <label class="toggle-row">
-                    <div>
-                      <div class="toggle-title">Denoising Strip</div>
-                      <div class="toggle-sub">Capture intermediate diffusion steps alongside final PNG</div>
-                    </div>
-                    <input id="param-denoising-strip" class="switch-input" type="checkbox" />
-                  </label>
+                  <div class="field-grid-2">
+                    <label class="toggle-row toggle-row-compact">
+                      <div>
+                        <div class="toggle-title">Denoising Strip</div>
+                        <div class="toggle-sub">Save step progression</div>
+                      </div>
+                      <input id="param-denoising-strip" class="switch-input" type="checkbox" />
+                    </label>
+
+                    <label class="toggle-row toggle-row-compact">
+                      <div>
+                        <div class="toggle-title">Auto trigger words</div>
+                        <div class="toggle-sub">Default (per-Slot override)</div>
+                      </div>
+                      <input id="composer-trigger-words" class="switch-input" type="checkbox" checked />
+                    </label>
+                  </div>
                 </div>
               </div>
 
@@ -806,6 +826,14 @@
                 <div id="benchmark-progress-bar" class="benchmark-progress-fill" style="width:0%"></div>
               </div>
             </div>
+
+            <label class="toggle-row benchmark-trigger-row" for="benchmark-trigger-words">
+              <div>
+                <div class="toggle-title">Auto trigger words</div>
+                <div class="toggle-sub">Automatically prepend each Style Adapter's trigger word during Benchmark generation</div>
+              </div>
+              <input id="benchmark-trigger-words" class="switch-input" type="checkbox" checked />
+            </label>
 
             <div id="benchmark-overview" class="benchmark-overview"></div>
 

@@ -25,7 +25,6 @@ from daedalus.workers import (
     WorkerFailoverEvent,
     WorkerPoolState,
     WorkerPoolStore,
-    post_worker_json_with_failover,
     validate_worker_timeout,
 )
 
@@ -334,11 +333,6 @@ class RemoteWorkerClipScorer:
     def model_name(self) -> str:
         return self._last_scorer_model
 
-    def _handle_failover(self, event: WorkerFailoverEvent) -> None:
-        self._pool_store.record_failover(event)
-        if self._on_failover is not None:
-            self._on_failover(event)
-
     def score(self, request: ClipScoreRequest) -> ClipScoreResult:
         """Dispatch one short authenticated `POST /v1/score` with automatic Worker failover."""
         from daedalus.evaluation.worker_routes import (
@@ -346,16 +340,12 @@ class RemoteWorkerClipScorer:
             serialize_score_request,
         )
 
-        payload = serialize_score_request(request)
-        resolved_client = self._client if self._client is not None else self._pool_store.client
-        resp = post_worker_json_with_failover(
-            self._pool_store.state,
+        resp = self._pool_store.post_json(
             path="/v1/score",
-            payload=payload,
+            payload=serialize_score_request(request),
             timeout_seconds=self._timeout_seconds,
-            client=resolved_client,
-            on_failover=self._handle_failover,
-            on_health_update=self._pool_store.apply_worker_health,
+            client=self._client,
+            on_failover=self._on_failover,
             slot_index=None,
             operation_label="CLIP score request",
             non_retriable_error=lambda ep, status, detail: EvaluationError(

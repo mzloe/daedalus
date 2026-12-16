@@ -19,6 +19,8 @@ WORKERS_LOGIC_MODULES = (
 WORKERS_LOGIC_FORBIDDEN = (
     "daedalus.workers.store",
     "daedalus.workers.gpu_cache",
+    "daedalus.workers.runtime",
+    "daedalus.workers.execution",
     "daedalus.ui",
     "daedalus.cli",
     "daedalus.inference",
@@ -43,10 +45,12 @@ CORE_DOMAIN_MODULES = (
     "daedalus.evaluation",
     "daedalus.workers",
 )
-DELETED_LEGACY_DDPM_MODULES = (
+DELETED_LEGACY_MODULES = (
     "daedalus.ddpm.routing",
     "daedalus.ddpm.remote",
     "daedalus.ddpm.worker_io",
+    "daedalus.inference.worker",
+    "daedalus.inference.remote",
 )
 
 
@@ -307,11 +311,10 @@ def test_ddpm_router_never_imports_evaluation_or_inference() -> None:
     )
 
 
-def test_src_has_no_references_to_deleted_legacy_ddpm_modules() -> None:
-    findings = find_legacy_module_references(SRC_ROOT, DELETED_LEGACY_DDPM_MODULES)
+def test_src_has_no_references_to_deleted_legacy_modules() -> None:
+    findings = find_legacy_module_references(SRC_ROOT, DELETED_LEGACY_MODULES)
     assert not findings, (
-        "Found references to deleted legacy DDPM modules under src/:\n"
-        + "\n".join(findings)
+        "Found references to deleted legacy modules under src/:\n" + "\n".join(findings)
     )
 
 

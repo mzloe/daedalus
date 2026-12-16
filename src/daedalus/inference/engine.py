@@ -126,6 +126,7 @@ def comparison_outcome_to_manifest(
                         RunAdapterRef(adapter_id=a.adapter.id, strength=a.strength)
                         for a in slot.adapters
                     ),
+                    apply_trigger_words=slot.apply_trigger_words,
                 ),
                 image_relpath=image_relpath,
                 strip_relpath=strip_relpath,
@@ -151,6 +152,7 @@ def comparison_outcome_to_manifest(
             guidance_scale=plan.guidance_scale,
             resolution=plan.resolution,
             capture_strip=plan.capture_strip,
+            apply_trigger_words=plan.apply_trigger_words,
             execution_mode=outcome.execution_mode,
             extra=(("preset", preset_tag),),
         ),

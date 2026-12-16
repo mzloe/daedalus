@@ -5,7 +5,14 @@ from daedalus.workers.codec import (
     encode_image_base64_png,
     image_to_png_data_url,
 )
-from daedalus.workers.gpu_cache import GpuBackendCache
+from daedalus.workers.execution import (
+    ExecutionAvailability,
+    FailoverDrainFn,
+    ResolvedExecutionBackends,
+    probe_execution_availability,
+    resolve_execution_backends,
+)
+from daedalus.workers.gpu_cache import GpuBackendCache, is_cuda_oom_error
 from daedalus.workers.pool import (
     activate_worker_in_pool,
     active_worker_entry,
@@ -42,6 +49,15 @@ from daedalus.workers.records import (
     WorkerPoolState,
     WorkerValidationError,
 )
+from daedalus.workers.runtime import (
+    WorkerConfig,
+    create_worker_app,
+    extract_bearer_token,
+    generate_worker_token,
+    launch_worker,
+    make_bearer_auth_dependency,
+    verify_bearer_token,
+)
 from daedalus.workers.store import WorkerPoolStore
 
 __all__ = [
@@ -49,7 +65,11 @@ __all__ = [
     "DEFAULT_WORKER_TIMEOUT_SECONDS",
     "MAX_HTTP_ERROR_DETAIL_CHARS",
     "MAX_WORKER_TIMEOUT_SECONDS",
+    "ExecutionAvailability",
+    "FailoverDrainFn",
     "GpuBackendCache",
+    "ResolvedExecutionBackends",
+    "WorkerConfig",
     "WorkerEndpoint",
     "WorkerFailoverEvent",
     "WorkerFailure",
@@ -65,21 +85,30 @@ __all__ = [
     "add_worker_to_pool",
     "clamp_error_detail",
     "coerce_worker_pool_state",
+    "create_worker_app",
     "decode_image_base64_png",
     "encode_image_base64_png",
+    "extract_bearer_token",
     "extract_http_error_detail",
     "find_worker_entry",
+    "generate_worker_token",
     "healthy_worker_count",
     "image_to_png_data_url",
+    "is_cuda_oom_error",
+    "launch_worker",
+    "make_bearer_auth_dependency",
     "mask_worker_token",
     "normalize_worker_url",
     "order_workers_for_attempt",
     "post_worker_json_with_failover",
+    "probe_execution_availability",
     "probe_worker_health",
     "remove_worker_from_pool",
+    "resolve_execution_backends",
     "should_failover_http_status",
     "update_worker_health",
     "utc_now_iso",
     "validate_worker_endpoint",
     "validate_worker_timeout",
+    "verify_bearer_token",
 ]

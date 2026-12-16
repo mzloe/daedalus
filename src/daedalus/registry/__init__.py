@@ -12,6 +12,7 @@ from daedalus.registry.loader import (
     parse_ddpm_config,
     parse_lora_config,
     parse_registry,
+    resolve_registry_project_root,
     validate_benchmark_against_registry,
     validate_lora_against_registry,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "parse_ddpm_config",
     "parse_lora_config",
     "parse_registry",
+    "resolve_registry_project_root",
     "validate_benchmark_against_registry",
     "validate_lora_against_registry",
 ]

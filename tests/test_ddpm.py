@@ -683,8 +683,8 @@ def test_full_fashion_mnist_config_validates() -> None:
 def test_worker_ddpm_endpoint_auth_determinism_and_no_fabricated_loss() -> None:
     from fastapi.testclient import TestClient
 
-    from daedalus.inference import create_worker_app
     from daedalus.registry import load_registry
+    from daedalus.workers import create_worker_app
 
     registry = load_registry("configs/registry.yaml")
     worker_app = create_worker_app(
@@ -893,7 +893,6 @@ def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> N
         RemoteDdpmSampler,
         sample_checkpoints_and_save_run,
     )
-    from daedalus.inference import create_worker_app
     from daedalus.registry import load_registry
     from daedalus.runs import load_run
     from daedalus.workers import (
@@ -901,6 +900,7 @@ def test_remote_worker_ddpm_failover_with_options_saves_run(tmp_path: Path) -> N
         WorkerFailoverEvent,
         WorkerPoolEntry,
         WorkerPoolState,
+        create_worker_app,
     )
 
     registry = load_registry("configs/registry.yaml")
@@ -971,7 +971,6 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
     import httpx
     from fastapi.testclient import TestClient
 
-    from daedalus.inference import create_worker_app
     from daedalus.registry import load_registry
     from daedalus.ui import StudioConfig, create_studio_app
     from daedalus.workers import (
@@ -980,6 +979,7 @@ def test_studio_api_ddpm_remote_routing_and_healthy_worker_consistency(tmp_path:
         WorkerPoolEntry,
         WorkerPoolState,
         WorkerPoolStore,
+        create_worker_app,
     )
 
     registry = load_registry("configs/registry.yaml")
@@ -1143,9 +1143,14 @@ def test_unified_ddpm_sampler_seam_local_mock_and_remote(tmp_path: Path) -> None
         sample_checkpoints_and_save_run,
         save_scratch_checkpoint,
     )
-    from daedalus.inference import create_worker_app
     from daedalus.registry import load_registry
-    from daedalus.workers import WorkerEndpoint, WorkerPoolEntry, WorkerPoolState, WorkerPoolStore
+    from daedalus.workers import (
+        WorkerEndpoint,
+        WorkerPoolEntry,
+        WorkerPoolState,
+        WorkerPoolStore,
+        create_worker_app,
+    )
 
     # resolve_checkpoint_base_dir resolves repo root from configs/registry.yaml or sibling dir
     configs_reg = tmp_path / "repo" / "configs" / "registry.yaml"

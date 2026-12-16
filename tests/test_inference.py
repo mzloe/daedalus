@@ -771,6 +771,14 @@ def test_multi_base_model_gpu_cache_selects_requested_base_model(
     assert dispatched_ids == ["sdxl-base-a", "sdxl-base-b"]
 
     # 3. CLI _setup_benchmark_backends in gpu mode selects requested base_model.id
+    monkeypatch.setattr(
+        "daedalus.inference.probe_cuda_sdxl_availability",
+        lambda: (True, None),
+    )
+    monkeypatch.setattr(
+        "daedalus.evaluation.probe_openclip_availability",
+        lambda: (True, None),
+    )
     monkeypatch.setattr("daedalus.inference.SdxlCudaAdapter", _FakeCudaAdapter)
     cli_args = argparse.Namespace(mock=False, mode="gpu", worker_url=None, worker_token=None)
     cli_adapter, _cli_scorer, cli_mode = _setup_benchmark_backends(cli_args, registry, (slot_b,))
@@ -1324,6 +1332,155 @@ def test_stream_comparison_and_save_run_complete_failover_and_partial_persistenc
     assert zero_failed.completed_slots == 0
     assert zero_failed.failed_slot_index == 0
     assert not zero_runs_dir.exists() or list(zero_runs_dir.iterdir()) == []
+
+
+def test_apply_trigger_words_run_wide_per_slot_override_labels_and_studio_api(
+    tmp_path: Path,
+) -> None:
+    """Run-wide & per-Slot apply_trigger_words control prompt injection, labels, and Studio API."""
+    from daedalus.inference.planner import build_slot_requests, format_slot_label
+    from daedalus.inference.records import ResolvedAdapter
+
+    registry = _sample_registry()
+    base_sdxl, base_sd15 = registry.base_models
+    poke = registry.style_adapters[0]
+    retro_no_trigger = registry.style_adapters[3]
+
+    # 1. format_slot_label appends '(no trigger)' ONLY when disabled AND active adapter has trigger
+    assert (
+        format_slot_label(
+            base_sdxl,
+            (ResolvedAdapter(adapter=poke, strength=0.8),),
+            apply_trigger_words=True,
+        )
+        == "Pokemon · 0.8"
+    )
+    assert (
+        format_slot_label(
+            base_sdxl,
+            (ResolvedAdapter(adapter=poke, strength=0.8),),
+            apply_trigger_words=False,
+        )
+        == "Pokemon · 0.8 (no trigger)"
+    )
+    assert (
+        format_slot_label(
+            base_sdxl,
+            (ResolvedAdapter(adapter=poke, strength=0.0),),
+            apply_trigger_words=False,
+        )
+        == "Pokemon · 0"
+    )
+    assert (
+        format_slot_label(
+            base_sd15,
+            (ResolvedAdapter(adapter=retro_no_trigger, strength=0.7),),
+            apply_trigger_words=False,
+        )
+        == "Retro · 0.7"
+    )
+    assert format_slot_label(base_sdxl, (), apply_trigger_words=False) == "SDXL Base"
+
+    # 2. Run-wide apply_trigger_words=False disables injection across all Slots by default
+    plan_off = plan_comparison(
+        ComparisonRequest(
+            prompt="a lantern-lit fox in mist",
+            seed=42,
+            apply_trigger_words=False,
+            slots=(
+                SlotSpec(base_model_id="sdxl-base-1.0"),
+                SlotSpec(
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(AdapterWeight("pokemon-sdxl-lora", 0.8),),
+                ),
+            ),
+        ),
+        registry,
+    )
+    assert plan_off.apply_trigger_words is False
+    assert plan_off.slots[1].apply_trigger_words is False
+    assert plan_off.slots[1].label == "Pokemon · 0.8 (no trigger)"
+    reqs_off = build_slot_requests(plan_off)
+    assert reqs_off[1].prompt == "a lantern-lit fox in mist"
+    assert reqs_off[1].apply_trigger_words is False
+
+    # 3. Per-Slot A/B override: Slot 0 ON vs Slot 1 OFF on same Style Adapter & seed
+    plan_ab = plan_comparison(
+        ComparisonRequest(
+            prompt="a lantern-lit fox in mist",
+            seed=42,
+            apply_trigger_words=True,
+            slots=(
+                SlotSpec(
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(AdapterWeight("pokemon-sdxl-lora", 0.8),),
+                    apply_trigger_words=True,
+                ),
+                SlotSpec(
+                    base_model_id="sdxl-base-1.0",
+                    adapters=(AdapterWeight("pokemon-sdxl-lora", 0.8),),
+                    apply_trigger_words=False,
+                ),
+            ),
+        ),
+        registry,
+    )
+    assert plan_ab.slots[0].label == "Pokemon · 0.8"
+    assert plan_ab.slots[1].label == "Pokemon · 0.8 (no trigger)"
+    reqs_ab = build_slot_requests(plan_ab)
+    assert reqs_ab[0].prompt == "pokemon style illustration, a lantern-lit fox in mist"
+    assert reqs_ab[0].apply_trigger_words is True
+    assert reqs_ab[1].prompt == "a lantern-lit fox in mist"
+    assert reqs_ab[1].apply_trigger_words is False
+
+    # 4. Studio API /api/compare/plan & /api/compare/run persist run-wide + per-Slot toggle
+    client, runs_dir = _make_studio_client(tmp_path, mode="mock")
+    api_payload = {
+        "prompt": "a lantern-lit fox in mist",
+        "seed": 42,
+        "steps": 15,
+        "guidance_scale": 7.5,
+        "resolution": 768,
+        "apply_trigger_words": False,
+        "slots": [
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+                "apply_trigger_words": True,
+            },
+            {
+                "base_model_id": "sdxl-base-1.0",
+                "adapters": [{"adapter_id": "pokemon-sdxl-lora", "strength": 0.8}],
+                "apply_trigger_words": False,
+            },
+        ],
+    }
+    plan_resp = client.post("/api/compare/plan", json=api_payload)
+    assert plan_resp.status_code == 200
+    plan_data = plan_resp.json()
+    assert plan_data["apply_trigger_words"] is False
+    assert plan_data["slots"][0]["apply_trigger_words"] is True
+    assert plan_data["slots"][0]["label"] == "Pokemon · 0.8"
+    assert plan_data["slots"][1]["apply_trigger_words"] is False
+    assert plan_data["slots"][1]["label"] == "Pokemon · 0.8 (no trigger)"
+
+    # Non-boolean apply_trigger_words rejected with 400
+    assert (
+        client.post(
+            "/api/compare/plan",
+            json={**api_payload, "apply_trigger_words": "no"},
+        ).status_code
+        == 400
+    )
+
+    run_resp = client.post("/api/compare/run", json=api_payload)
+    assert run_resp.status_code == 200
+    events = [json.loads(line) for line in run_resp.text.splitlines() if line.strip()]
+    saved_ev = next(e for e in events if e["event"] == "run_saved")
+    reloaded = load_run(runs_dir / saved_ev["run_id"])
+    assert reloaded.manifest.parameters.apply_trigger_words is False
+    assert [s.slot.apply_trigger_words for s in reloaded.manifest.slots] == [True, False]
+
 
 
 

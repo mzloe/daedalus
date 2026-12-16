@@ -20,6 +20,7 @@ from daedalus.lora.centroid import load_centroid
 from daedalus.lora.errors import LoraPipelineError
 from daedalus.registry import Registry, find_style_adapter
 from daedalus.workers.codec import decode_image_base64_png, encode_image_base64_png
+from daedalus.workers.gpu_cache import GpuBackendCache, is_cuda_oom_error
 
 
 def serialize_score_request(request: ClipScoreRequest) -> dict[str, object]:
@@ -244,18 +245,17 @@ def create_score_router(
     *,
     registry: Registry,
     scorer: ClipScorer | None = None,
+    gpu_cache: GpuBackendCache | None = None,
     mock: bool = False,
     worker_label: str = "worker-mock",
     centroid_base_dir: Path | None = None,
 ) -> APIRouter:
     """Create the discrete Worker CLIP scoring router (mounted at `/v1` -> `POST /v1/score`)."""
-    resolved_scorer: ClipScorer
-    if scorer is not None:
-        resolved_scorer = scorer
-    elif mock:
-        resolved_scorer = MockClipScorer()
-    else:
-        resolved_scorer = OpenClipScorer()
+    static_scorer: ClipScorer | None = scorer
+    if static_scorer is None and mock:
+        static_scorer = MockClipScorer()
+    elif static_scorer is None and gpu_cache is None:
+        static_scorer = OpenClipScorer()
 
     router = APIRouter(tags=["score"])
 
@@ -273,7 +273,18 @@ def create_score_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
-            result = resolved_scorer.score(score_request)
+            if static_scorer is not None:
+                result = static_scorer.score(score_request)
+            else:
+                assert gpu_cache is not None
+                active_scorer = gpu_cache.get_clip_scorer(evict=False)
+                try:
+                    result = active_scorer.score(score_request)
+                except Exception as exc:
+                    if not is_cuda_oom_error(exc):
+                        raise
+                    gpu_cache.evict_sdxl_pipelines()
+                    result = active_scorer.score(score_request)
         except EvaluationError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except Exception as exc:

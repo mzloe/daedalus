@@ -80,6 +80,34 @@ class BenchmarkSlotAggregate:
 
 
 @dataclass(frozen=True)
+class BenchmarkPlan:
+    """Validated, immutable CLIP Benchmark plan ready for sequential cell execution."""
+
+    config: BenchmarkConfig
+    slots: tuple[ResolvedSlot, ...]
+    centroids: tuple[tuple[str, tuple[float, ...]], ...] = ()
+    missing_centroid_adapters: tuple[str, ...] = ()
+    apply_trigger_words: bool = True
+
+    @property
+    def centroids_map(self) -> dict[str, tuple[float, ...]]:
+        """Return loaded Style Adapter centroids as an adapter_id -> vector mapping."""
+        return dict(self.centroids)
+
+    @property
+    def total_prompts(self) -> int:
+        return len(self.config.prompts)
+
+    @property
+    def total_slots(self) -> int:
+        return len(self.slots)
+
+    @property
+    def total_cells(self) -> int:
+        return len(self.config.prompts) * len(self.slots)
+
+
+@dataclass(frozen=True)
 class BenchmarkProgressEvent:
     """Streaming progress event yielded after each (prompt, Slot) cell finishes."""
 
@@ -102,6 +130,7 @@ class BenchmarkRunOutcome:
     scorer_model: str = "mock-clip-ViT-B-32"
     created_at: str = ""
     missing_centroid_adapters: tuple[str, ...] = ()
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)
@@ -116,6 +145,7 @@ class BenchmarkStartedEvent:
     total_slots: int
     total_cells: int
     missing_centroid_adapters: tuple[str, ...] = ()
+    apply_trigger_words: bool = True
 
 
 @dataclass(frozen=True)

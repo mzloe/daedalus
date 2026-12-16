@@ -195,3 +195,27 @@ def test_frontend_static_checkers_catch_broken_tokens_ids_assets_and_logs(tmp_pa
     ) == ["/static/js/missing.js", "/static/img/nope.png"]
 
     assert find_stray_debug_logs({"noisy.js": 'console.log("debug");'}) == {"noisy.js": 1}
+
+
+def test_pure_frontend_models_have_zero_dom_globals() -> None:
+    for module_name in ("compare-model.js", "benchmark-model.js"):
+        path = JS_DIR / module_name
+        assert path.is_file(), f"Expected pure model module {module_name}"
+        source = path.read_text(encoding="utf-8")
+        assert not re.search(r"\b(?:document|window)\.", source), (
+            f"Pure model module {module_name} must not reference document/window DOM globals"
+        )
+
+
+def test_trigger_word_toggle_ids_exist_in_studio_markup() -> None:
+    html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
+    compare_js = (JS_DIR / "compare.js").read_text(encoding="utf-8")
+    for html_id in (
+        "generate-trigger-words",
+        "composer-trigger-words",
+        "benchmark-trigger-words",
+    ):
+        assert f'id="{html_id}"' in html_text, f"Missing #{html_id} in index.html"
+    assert 'id="slot-popover-trigger-toggle"' in compare_js, (
+        "Missing #slot-popover-trigger-toggle in compare.js"
+    )

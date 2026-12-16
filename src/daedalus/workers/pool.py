@@ -562,13 +562,14 @@ def post_worker_json_with_failover(
     non_retriable_error: Callable[[WorkerEndpoint, int, str], Exception] | None = None,
 ) -> WorkerJsonResponse:
     """Send ONE authenticated JSON POST across a Worker pool with automatic failover."""
+    validated_timeout = validate_worker_timeout(timeout_seconds)
     if client is not None:
         return _post_with_open_client(
             client,
             pool_state,
             path=path,
             payload=payload,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=validated_timeout,
             on_failover=on_failover,
             on_state_change=on_state_change,
             on_health_update=on_health_update,
@@ -576,13 +577,13 @@ def post_worker_json_with_failover(
             operation_label=operation_label,
             non_retriable_error=non_retriable_error,
         )
-    with httpx.Client(timeout=timeout_seconds) as owned_client:
+    with httpx.Client(timeout=validated_timeout) as owned_client:
         return _post_with_open_client(
             owned_client,
             pool_state,
             path=path,
             payload=payload,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=validated_timeout,
             on_failover=on_failover,
             on_state_change=on_state_change,
             on_health_update=on_health_update,

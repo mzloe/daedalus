@@ -1,4 +1,4 @@
-"""N-way Comparison planning, Blind Mode, CUDA SDXL, FastAPI Worker, and RemoteWorkerAdapter."""
+"""N-way Comparison planning, Blind Mode, CUDA SDXL, and per-Slot Worker routes/adapter."""
 
 from daedalus.inference.engine import (
     FailoverDrainer,
@@ -55,7 +55,6 @@ from daedalus.inference.records import (
     SlotGenerationResult,
     SlotSpec,
 )
-from daedalus.inference.remote import RemoteWorkerAdapter
 from daedalus.inference.sdxl import (
     DEFAULT_SDXL_BASE_MODEL,
     DEFAULT_SDXL_FP16_VAE,
@@ -71,18 +70,13 @@ from daedalus.inference.sdxl import (
     sanitize_adapter_name,
     select_strip_step_indices,
 )
-from daedalus.inference.worker import (
-    WorkerConfig,
-    create_worker_app,
-    extract_bearer_token,
-    generate_worker_token,
-    launch_worker,
-    make_bearer_auth_dependency,
+from daedalus.inference.worker_routes import (
+    RemoteWorkerAdapter,
+    create_generate_router,
     parse_slot_request_payload,
     parse_slot_result_payload,
     serialize_slot_request,
     serialize_slot_result,
-    verify_bearer_token,
 )
 
 __all__ = [
@@ -122,7 +116,6 @@ __all__ = [
     "SlotGenerationResult",
     "SlotGenerator",
     "SlotSpec",
-    "WorkerConfig",
     "apply_slot_trigger_words",
     "build_partial_comparison_plan",
     "build_slot_requests",
@@ -130,14 +123,10 @@ __all__ = [
     "compose_denoising_strip",
     "config_from_base_model",
     "create_blind_assignment",
-    "create_worker_app",
+    "create_generate_router",
     "derive_comparison_title",
-    "extract_bearer_token",
     "format_slot_label",
-    "generate_worker_token",
-    "launch_worker",
     "make_anonymous_label",
-    "make_bearer_auth_dependency",
     "parse_comparison_request",
     "parse_slot_request_payload",
     "parse_slot_result_payload",
@@ -159,5 +148,4 @@ __all__ = [
     "serialize_slot_result",
     "stream_comparison_and_save_run",
     "validate_generation_parameters",
-    "verify_bearer_token",
 ]

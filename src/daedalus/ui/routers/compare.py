@@ -39,15 +39,15 @@ from daedalus.ui.presenter import (
 from daedalus.ui.records import StudioConfig
 from daedalus.ui.routers.common import (
     ndjson_line,
-    probe_compare_availability,
-    resolve_compare_adapter,
+    ndjson_streaming_response,
     serialize_failover_event,
 )
 from daedalus.workers import (
     GpuBackendCache,
-    WorkerFailoverEvent,
     WorkerPoolStore,
     image_to_png_data_url,
+    probe_execution_availability,
+    resolve_execution_backends,
 )
 
 
@@ -67,6 +67,7 @@ def _serialize_plan(
         "guidance_scale": plan.guidance_scale,
         "resolution": plan.resolution,
         "capture_strip": plan.capture_strip,
+        "apply_trigger_words": plan.apply_trigger_words,
         "mode": mode,
         "execution_available": execution_available,
         "unavailable_reason": unavailable_reason,
@@ -78,6 +79,7 @@ def _serialize_plan(
                 "adapters": [
                     {"adapter_id": a.adapter.id, "strength": a.strength} for a in slot.adapters
                 ],
+                "apply_trigger_words": slot.apply_trigger_words,
             }
             for slot in plan.slots
         ],
@@ -172,17 +174,18 @@ def create_compare_router(
         except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        execution_available, effective_mode, unavailable_reason = probe_compare_availability(
-            config,
+        availability = probe_execution_availability(
+            config.mode,
             registry,
-            override_adapter=adapter,
             worker_pool=worker_pool,
+            override_adapter=adapter,
+            require_scorer=False,
         )
         return _serialize_plan(
             plan,
-            mode=effective_mode,
-            execution_available=execution_available,
-            unavailable_reason=unavailable_reason,
+            mode=availability.effective_mode,
+            execution_available=availability.available,
+            unavailable_reason=availability.unavailable_reason,
         )
 
     @router.post("/run")
@@ -195,31 +198,24 @@ def create_compare_router(
         except (ComparisonValidationError, ValueError, InferenceError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        request_failovers: list[WorkerFailoverEvent] = []
-        resolved_adapter, effective_mode, unavailable_reason = resolve_compare_adapter(
-            config,
+        resolved = resolve_execution_backends(
+            config.mode,
             registry,
             slots=plan.slots,
-            override_adapter=adapter,
             worker_pool=worker_pool,
             gpu_cache=backend_cache,
-            failover_sink=request_failovers,
+            override_adapter=adapter,
+            require_scorer=False,
         )
-        if resolved_adapter is None:
+        if resolved.adapter is None:
             raise HTTPException(
                 status_code=503,
-                detail=unavailable_reason
+                detail=resolved.unavailable_reason
                 or "No inference adapter is available for live Comparison execution.",
             )
 
-        def _drain_request_failovers() -> tuple[WorkerFailoverEvent, ...]:
-            if not request_failovers:
-                return ()
-            drained = tuple(request_failovers)
-            request_failovers.clear()
-            return drained
-
-        use_request_sink = adapter is None and effective_mode == "remote"
+        resolved_adapter = resolved.adapter
+        effective_mode = resolved.effective_mode
 
         def _event_stream() -> Iterator[str]:
             for event in stream_comparison_and_save_run(
@@ -228,17 +224,13 @@ def create_compare_router(
                 runs_dir=config.runs_dir,
                 execution_mode=effective_mode,
                 origin="local",
-                worker_pool=None if use_request_sink else worker_pool,
-                drain_failovers=_drain_request_failovers if use_request_sink else None,
+                worker_pool=None if resolved.uses_request_failover_sink else worker_pool,
+                drain_failovers=resolved.drain_failovers,
                 gpu_cache=backend_cache if effective_mode == "gpu" else None,
             ):
                 yield ndjson_line(_serialize_comparison_event(event))
 
-        return StreamingResponse(
-            _event_stream(),
-            media_type="application/x-ndjson",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        return ndjson_streaming_response(_event_stream())
 
     @router.post("/{run_id}/blind")
     def api_compare_blind_update(

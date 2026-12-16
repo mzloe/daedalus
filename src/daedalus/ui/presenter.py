@@ -244,6 +244,7 @@ def extract_reloaded_params(record: RunRecord) -> ReloadedRunParams:
         resolution=p.resolution,
         capture_strip=p.capture_strip,
         slot_labels=tuple(s.slot.label for s in m.slots),
+        apply_trigger_words=p.apply_trigger_words,
     )
 
 
@@ -336,6 +337,7 @@ def serialize_run_summary(record: RunRecord) -> dict[str, object]:
             "guidance_scale": p.guidance_scale,
             "resolution": p.resolution,
             "capture_strip": p.capture_strip,
+            "apply_trigger_words": p.apply_trigger_words,
         },
         "slots_count": len(m.slots),
         "slot_labels": [s.slot.label for s in m.slots],
@@ -391,6 +393,7 @@ def serialize_run_detail(record: RunRecord) -> dict[str, object]:
                     {"adapter_id": a.adapter_id, "strength": a.strength}
                     for a in slot_out.slot.adapters
                 ],
+                "apply_trigger_words": slot_out.slot.apply_trigger_words,
                 "caption": format_slot_caption(slot_out),
                 "image_url": img_url,
                 "strip_url": strip_url,
@@ -491,6 +494,7 @@ def serialize_run_detail(record: RunRecord) -> dict[str, object]:
             "resolution": p.resolution,
             "resolution_label": resolution_to_preset_label(p.resolution),
             "capture_strip": p.capture_strip,
+            "apply_trigger_words": p.apply_trigger_words,
             "execution_mode": p.execution_mode,
             "extra": {k: v for k, v in p.extra},
         },
@@ -511,6 +515,7 @@ def serialize_run_detail(record: RunRecord) -> dict[str, object]:
             "guidance_scale": reloaded.guidance_scale,
             "resolution": reloaded.resolution,
             "capture_strip": reloaded.capture_strip,
+            "apply_trigger_words": reloaded.apply_trigger_words,
             "slot_labels": list(reloaded.slot_labels),
             "slots": [
                 {
@@ -521,6 +526,7 @@ def serialize_run_detail(record: RunRecord) -> dict[str, object]:
                         {"adapter_id": a.adapter_id, "strength": a.strength}
                         for a in s.slot.adapters
                     ],
+                    "apply_trigger_words": s.slot.apply_trigger_words,
                 }
                 for s in m.slots
                 if s.slot.base_model_id is not None

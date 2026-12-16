@@ -8,6 +8,7 @@
 import { fetchRunDetail, fetchRuns } from "./api.js";
 import { reloadRunIntoCompare } from "./compare.js";
 import { emit, escapeHtml, EVENTS, formatShortTimestamp, on, showToast, state } from "./state.js";
+import { createLightboxRegistry, renderDenoisingStripsHtml } from "./ui-helpers.js";
 import { openLightbox } from "./workspaces.js";
 
 export async function refreshGalleryRuns({ keepInspector = false } = {}) {
@@ -212,6 +213,7 @@ function renderRunInspector(detail) {
         <span class="param-chip">CFG <strong>${escapeHtml(p.guidance_scale)}</strong></span>
         <span class="param-chip">Resolution <strong>${escapeHtml(p.resolution)}px</strong></span>
         <span class="param-chip">Strip <strong>${p.capture_strip ? "On" : "Off"}</strong></span>
+        ${p.apply_trigger_words === false ? `<span class="param-chip">Triggers <strong>Off</strong></span>` : ""}
         <span class="param-chip">Slots <strong>${detail.slots.length}</strong></span>
         <span class="param-chip">Created <strong>${escapeHtml(formatShortTimestamp(detail.created_at))}</strong></span>
       </div>
@@ -219,15 +221,9 @@ function renderRunInspector(detail) {
   }
 
   // Lightbox items combine slot/benchmark images then denoising strips
-  const lightboxItems = [];
-  const lightboxIndexByUrl = new Map();
-  const registerLightboxItem = (url, caption) => {
-    if (!url) return -1;
-    if (lightboxIndexByUrl.has(url)) return lightboxIndexByUrl.get(url);
-    const idx = lightboxItems.push({ url, caption }) - 1;
-    lightboxIndexByUrl.set(url, idx);
-    return idx;
-  };
+  const lightbox = createLightboxRegistry({ deduplicateByUrl: true });
+  const lightboxItems = lightbox.items;
+  const registerLightboxItem = lightbox.register;
 
   const benchRows = Array.isArray(detail.benchmark?.rows) ? detail.benchmark.rows : [];
   const hasBenchmarkMatrix =
@@ -345,19 +341,15 @@ function renderRunInspector(detail) {
   if (stripsSection && stripsRoot) {
     if (detail.has_strips && detail.strips?.length) {
       stripsSection.hidden = false;
-      stripsRoot.innerHTML = detail.strips
-        .map((strip) => {
-          const lbIndex = registerLightboxItem(strip.strip_url, strip.caption);
-          return `
-            <div class="strip-card">
-              <div class="strip-caption">${escapeHtml(strip.caption)}</div>
-              <button class="strip-image-btn" type="button" data-lb-index="${lbIndex}" title="Open denoising strip in Lightbox">
-                <img src="${escapeHtml(strip.strip_url)}" alt="${escapeHtml(strip.caption)}" />
-              </button>
-            </div>
-          `;
-        })
-        .join("");
+      const stripEntries = detail.strips.map((strip) => ({
+        url: strip.strip_url,
+        caption: strip.caption,
+        dataIndex: registerLightboxItem(strip.strip_url, strip.caption),
+      }));
+      stripsRoot.innerHTML = renderDenoisingStripsHtml(stripEntries, {
+        includeSection: false,
+        dataAttr: "data-lb-index",
+      });
     } else {
       stripsSection.hidden = true;
       stripsRoot.innerHTML = "";

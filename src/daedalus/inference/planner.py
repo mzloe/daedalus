@@ -155,6 +155,8 @@ def _short_adapter_name(adapter: StyleAdapter) -> str:
 def format_slot_label(
     base_model: BaseModel,
     adapters: tuple[ResolvedAdapter, ...],
+    *,
+    apply_trigger_words: bool = True,
 ) -> str:
     """Format a concise human-readable label for a Comparison Slot."""
     if not adapters:
@@ -163,7 +165,14 @@ def format_slot_label(
         f"{_short_adapter_name(item.adapter)} · {_format_strength(item.strength)}"
         for item in adapters
     ]
-    return " + ".join(parts)
+    base_label = " + ".join(parts)
+    has_trigger = any(
+        item.strength > 0.0 and item.adapter.trigger_word and item.adapter.trigger_word.strip()
+        for item in adapters
+    )
+    if not apply_trigger_words and has_trigger:
+        return f"{base_label} (no trigger)"
+    return base_label
 
 
 def derive_comparison_title(prompt: str, slots: tuple[ResolvedSlot, ...]) -> str:
@@ -186,6 +195,7 @@ def _validate_generation_parameters_into(
     guidance_scale: object,
     resolution: object,
     capture_strip: object,
+    apply_trigger_words: object = True,
     issues: list[str],
 ) -> GenerationParameters | None:
     start_count = len(issues)
@@ -247,6 +257,12 @@ def _validate_generation_parameters_into(
     else:
         clean_capture_strip = capture_strip
 
+    clean_apply_trigger_words = True
+    if not isinstance(apply_trigger_words, bool):
+        issues.append("apply_trigger_words must be a boolean.")
+    else:
+        clean_apply_trigger_words = apply_trigger_words
+
     if len(issues) > start_count:
         return None
     return GenerationParameters(
@@ -257,6 +273,7 @@ def _validate_generation_parameters_into(
         guidance_scale=clean_guidance,
         resolution=clean_resolution,
         capture_strip=clean_capture_strip,
+        apply_trigger_words=clean_apply_trigger_words,
     )
 
 
@@ -269,6 +286,7 @@ def validate_generation_parameters(
     guidance_scale: object = 7.5,
     resolution: object = 768,
     capture_strip: object = False,
+    apply_trigger_words: object = True,
 ) -> GenerationParameters:
     """Validate shared generation parameters for Comparison and Worker Slot requests."""
     issues: list[str] = []
@@ -280,6 +298,7 @@ def validate_generation_parameters(
         guidance_scale=guidance_scale,
         resolution=resolution,
         capture_strip=capture_strip,
+        apply_trigger_words=apply_trigger_words,
         issues=issues,
     )
     if issues or params is None:
@@ -373,12 +392,21 @@ def _parse_slot_spec_into(
     elif isinstance(label_raw, str):
         label = label_raw
 
+    trigger_raw = raw.get("apply_trigger_words")
+    apply_trigger_words: bool | None = None
+    if trigger_raw is not None:
+        if not isinstance(trigger_raw, bool):
+            issues.append(f"{dot_prefix}apply_trigger_words must be a boolean or null.")
+        else:
+            apply_trigger_words = trigger_raw
+
     if len(issues) > start_count:
         return None
     return SlotSpec(
         base_model_id=base_model_id,
         adapters=tuple(adapters),
         label=label,
+        apply_trigger_words=apply_trigger_words,
     )
 
 
@@ -399,6 +427,7 @@ def _resolve_slot_spec_into(
     slot_index: int,
     prefix: str,
     issues: list[str],
+    default_apply_trigger_words: bool = True,
 ) -> ResolvedSlot | None:
     colon_prefix = f"{prefix}: " if prefix else ""
     dot_prefix = f"{prefix}." if prefix else ""
@@ -447,13 +476,23 @@ def _resolve_slot_spec_into(
         return None
 
     adapter_tuple = tuple(resolved_adapters)
+    effective_triggers = (
+        default_apply_trigger_words
+        if slot_spec.apply_trigger_words is None
+        else slot_spec.apply_trigger_words
+    )
     custom_label = slot_spec.label.strip() if isinstance(slot_spec.label, str) else ""
-    label = custom_label or format_slot_label(base_model, adapter_tuple)
+    label = custom_label or format_slot_label(
+        base_model,
+        adapter_tuple,
+        apply_trigger_words=effective_triggers,
+    )
     return ResolvedSlot(
         slot_index=slot_index,
         label=label,
         base_model=base_model,
         adapters=adapter_tuple,
+        apply_trigger_words=effective_triggers,
     )
 
 
@@ -463,6 +502,7 @@ def resolve_slot_spec(
     *,
     slot_index: int = 0,
     prefix: str = "",
+    default_apply_trigger_words: bool = True,
 ) -> ResolvedSlot:
     """Resolve and validate a SlotSpec against the Registry into a ResolvedSlot."""
     issues: list[str] = []
@@ -475,6 +515,7 @@ def resolve_slot_spec(
         slot_index=slot_index,
         prefix=prefix,
         issues=issues,
+        default_apply_trigger_words=default_apply_trigger_words,
     )
     if issues or resolved is None:
         raise ComparisonValidationError(tuple(issues or ("Invalid Slot specification.",)))
@@ -545,6 +586,7 @@ def parse_comparison_request(raw: Mapping[str, Any]) -> ComparisonRequest:
         guidance_scale=raw.get("guidance_scale", 7.5),
         resolution=raw.get("resolution", 768),
         capture_strip=raw.get("capture_strip", False),
+        apply_trigger_words=raw.get("apply_trigger_words", True),
         issues=issues,
     )
 
@@ -567,6 +609,7 @@ def parse_comparison_request(raw: Mapping[str, Any]) -> ComparisonRequest:
         guidance_scale=params.guidance_scale,
         resolution=params.resolution,
         capture_strip=params.capture_strip,
+        apply_trigger_words=params.apply_trigger_words,
         blind_mode=blind_mode,
         blind_seed=blind_seed,
         title=title,
@@ -586,6 +629,7 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
         guidance_scale=request.guidance_scale,
         resolution=request.resolution,
         capture_strip=request.capture_strip,
+        apply_trigger_words=request.apply_trigger_words,
         issues=issues,
     )
 
@@ -600,6 +644,7 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
     base_models_by_id: dict[str, BaseModel] = {bm.id: bm for bm in registry.base_models}
     adapters_by_id: dict[str, StyleAdapter] = {sa.id: sa for sa in registry.style_adapters}
 
+    default_triggers = params.apply_trigger_words if params is not None else True
     resolved_slots: list[ResolvedSlot] = []
     for idx, slot_spec in enumerate(request.slots):
         resolved = _resolve_slot_spec_into(
@@ -609,6 +654,7 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
             slot_index=idx,
             prefix=f"slots[{idx}]",
             issues=issues,
+            default_apply_trigger_words=default_triggers,
         )
         if resolved is not None:
             resolved_slots.append(resolved)
@@ -636,19 +682,27 @@ def plan_comparison(request: ComparisonRequest, registry: Registry) -> Compariso
         slots=slots_tuple,
         blind=blind,
         title=title,
+        apply_trigger_words=params.apply_trigger_words,
     )
 
 
-def apply_slot_trigger_words(prompt: str, slot: ResolvedSlot) -> str:
+def apply_slot_trigger_words(
+    prompt: str,
+    slot: ResolvedSlot,
+    *,
+    enabled: bool | None = None,
+) -> str:
     """Prepend active Style Adapter trigger words for a Slot (deduplicated, idempotent).
 
     Active adapters (`strength > 0`) with a non-empty `trigger_word` are ordered by
     descending strength (preserving Slot order on ties) and prepended only when not
-    already present in the prompt (case-insensitive). Bare Base Model Slots and
-    zero-strength adapters leave the prompt unchanged.
+    already present in the prompt (case-insensitive). Bare Base Model Slots,
+    zero-strength adapters, and `enabled=False` (or `slot.apply_trigger_words=False`)
+    leave the prompt unchanged.
     """
     cleaned_prompt = prompt.strip()
-    if not slot.adapters:
+    effective_enabled = slot.apply_trigger_words if enabled is None else enabled
+    if not effective_enabled or not slot.adapters:
         return cleaned_prompt
 
     active = [
@@ -687,13 +741,18 @@ def build_slot_requests(plan: ComparisonPlan) -> tuple[SlotGenerationRequest, ..
     return tuple(
         SlotGenerationRequest(
             slot=slot,
-            prompt=apply_slot_trigger_words(plan.prompt, slot),
+            prompt=apply_slot_trigger_words(
+                plan.prompt,
+                slot,
+                enabled=slot.apply_trigger_words,
+            ),
             negative_prompt=plan.negative_prompt,
             seed=plan.seed,
             steps=plan.steps,
             guidance_scale=plan.guidance_scale,
             resolution=plan.resolution,
             capture_strip=plan.capture_strip,
+            apply_trigger_words=slot.apply_trigger_words,
         )
         for slot in plan.slots
     )
