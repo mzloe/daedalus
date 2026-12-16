@@ -5,7 +5,7 @@
  * and verify them directly with zero mocking or npm packages.
  */
 
-import { escapeHtml, formatStrength, shortAdapterName } from "./state.js";
+import { escapeHtml, formatStrength, shortAdapterName, showToast } from "./state.js";
 
 /* ============================================================================
  * PURE FORMATTING HELPERS (ZERO DOM)
@@ -473,9 +473,78 @@ export function renderDenoisingStripsHtml(
   `;
 }
 
+export function filterSidebarRuns(runs, query = "", { limit = 18 } = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  const needle = String(query || "").trim().toLowerCase();
+  if (!needle) {
+    return list.slice(0, limit);
+  }
+  return list
+    .filter((run) => {
+      const fields = [run?.title, run?.prompt, run?.kind, run?.origin, run?.run_id];
+      return fields.some((val) => String(val || "").toLowerCase().includes(needle));
+    })
+    .slice(0, limit);
+}
+
 /* ============================================================================
  * DOM HELPERS
  * ========================================================================== */
+
+const CHECKMARK_SVG =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.8" /></svg>';
+
+export async function copyTextWithFeedback(btn, text, label = "Text", { onNotify } = {}) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    const notify = typeof onNotify === "function" ? onNotify : showToast;
+    notify(`Could not copy ${label.toLowerCase()}.`);
+    return false;
+  }
+
+  if (btn) {
+    const iconSlot = btn.querySelector("[data-copy-icon]") || btn.querySelector("svg");
+    if (iconSlot) {
+      if (!btn.dataset.origIconHtml) {
+        btn.dataset.origIconHtml = iconSlot.outerHTML;
+      }
+      if (btn._copyFeedbackTimer) {
+        window.clearTimeout(btn._copyFeedbackTimer);
+      }
+      const wrapper = document.createElement("span");
+      wrapper.innerHTML = CHECKMARK_SVG;
+      const checkSvg = wrapper.firstElementChild;
+      if (checkSvg) {
+        const w = iconSlot.getAttribute("width");
+        const h = iconSlot.getAttribute("height");
+        if (w) checkSvg.setAttribute("width", w);
+        if (h) checkSvg.setAttribute("height", h);
+        checkSvg.setAttribute("data-copy-icon", "true");
+        iconSlot.replaceWith(checkSvg);
+      }
+      btn.classList.add("is-copied");
+      btn._copyFeedbackTimer = window.setTimeout(() => {
+        const current = btn.querySelector("[data-copy-icon]");
+        if (current && btn.dataset.origIconHtml) {
+          const restore = document.createElement("span");
+          restore.innerHTML = btn.dataset.origIconHtml;
+          if (restore.firstElementChild) {
+            current.replaceWith(restore.firstElementChild);
+          }
+        }
+        btn.classList.remove("is-copied");
+        btn._copyFeedbackTimer = null;
+      }, 1400);
+    }
+  }
+
+  const notify = typeof onNotify === "function" ? onNotify : showToast;
+  notify(`${label} copied to clipboard.`);
+  return true;
+}
 
 export function autoSizeTextarea(textarea, { minHeight = 52, maxHeight = 180 } = {}) {
   if (!textarea) return;

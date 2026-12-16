@@ -29,6 +29,7 @@ import {
   state,
 } from "./state.js";
 import {
+  copyTextWithFeedback,
   createLightboxRegistry,
   evaluateDdpmGenerateGuard,
   evaluateSdxlGenerateGuard,
@@ -690,6 +691,52 @@ function renderGenerateResult() {
           <div class="generate-result-meta mono">${escapeHtml(metaLine)}</div>
         </div>
         <div class="generate-result-actions">
+          <div class="tile-micro-actions" role="group" aria-label="Result quick actions">
+            <button
+              id="generate-copy-prompt-btn"
+              class="tile-micro-btn"
+              type="button"
+              title="Copy prompt"
+              aria-label="Copy prompt"
+              ${isDdpm || !result.prompt ? "hidden" : ""}
+            >
+              <svg data-copy-icon="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
+                <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6" />
+              </svg>
+              <span>Prompt</span>
+            </button>
+            <button
+              id="generate-copy-seed-btn"
+              class="tile-micro-btn"
+              type="button"
+              title="Copy seed (${escapeHtml(result.seed)})"
+              aria-label="Copy seed"
+            >
+              <svg data-copy-icon="true" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="6" y1="2.8" x2="4.8" y2="13.2" />
+                <line x1="11.2" y1="2.8" x2="10" y2="13.2" />
+                <line x1="2.8" y1="6" x2="13.2" y2="6" />
+                <line x1="2.4" y1="10" x2="12.8" y2="10" />
+              </svg>
+              <span>Seed</span>
+            </button>
+            <button
+              id="generate-expand-btn"
+              class="tile-micro-btn is-icon-only"
+              type="button"
+              title="Expand image in Lightbox"
+              aria-label="Expand image in Lightbox"
+              ${result.imageUrl ? "" : "hidden"}
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="10 2.5 13.5 2.5 13.5 6" />
+                <polyline points="6 13.5 2.5 13.5 2.5 10" />
+                <line x1="13.5" y1="2.5" x2="9.3" y2="6.7" />
+                <line x1="2.5" y1="13.5" x2="6.7" y2="9.3" />
+              </svg>
+            </button>
+          </div>
           ${
             result.runId
               ? `<button id="generate-inspect-btn" class="ghost-btn-sm" type="button">Inspect in Gallery</button>`
@@ -709,6 +756,15 @@ function renderGenerateResult() {
 
   feed.querySelector("#generate-result-img-btn")?.addEventListener("click", () => {
     if (imgLbIdx >= 0) openLightbox(lightbox.items, imgLbIdx);
+  });
+  feed.querySelector("#generate-expand-btn")?.addEventListener("click", () => {
+    if (imgLbIdx >= 0) openLightbox(lightbox.items, imgLbIdx);
+  });
+  feed.querySelector("#generate-copy-prompt-btn")?.addEventListener("click", (evt) => {
+    copyTextWithFeedback(evt.currentTarget, result.prompt, "Prompt");
+  });
+  feed.querySelector("#generate-copy-seed-btn")?.addEventListener("click", (evt) => {
+    copyTextWithFeedback(evt.currentTarget, String(result.seed), `Seed ${result.seed}`);
   });
   feed.querySelectorAll("[data-gen-lb]").forEach((btn) => {
     btn.addEventListener("click", () => {

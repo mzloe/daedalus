@@ -873,6 +873,28 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
             page.locator("#sidebar-recent-runs .recent-run-item").count() == 4
         )
 
+        # Verify #sidebar-run-search filters Recent Runs live and Escape restores all 4
+        sidebar_search = page.locator("#sidebar-run-search")
+        sidebar_search.fill("Flame Fox")
+        page.wait_for_timeout(120)
+        matched_count = page.locator("#sidebar-recent-runs .recent-run-item").count()
+        matched_text = page.locator("#sidebar-recent-runs").inner_text()
+        sidebar_search.fill("zzzz-no-match-999")
+        page.wait_for_timeout(120)
+        empty_count = page.locator("#sidebar-recent-runs .recent-run-item").count()
+        empty_text = page.locator("#sidebar-recent-runs").inner_text()
+        sidebar_search.press("Escape")
+        page.wait_for_timeout(120)
+        restored_count = page.locator("#sidebar-recent-runs .recent-run-item").count()
+        assertions["sidebar_run_search_filters_and_clears"] = (
+            matched_count == 1
+            and "Flame Fox" in matched_text
+            and empty_count == 0
+            and "No matching runs" in empty_text
+            and sidebar_search.input_value() == ""
+            and restored_count == 4
+        )
+
         shot_9 = proof_dir / "09_runs_gallery_after_disk_refresh.png"
         page.screenshot(path=str(shot_9))
         screenshots.append(str(shot_9))
@@ -929,6 +951,7 @@ def cmd_drive_gallery(args: argparse.Namespace) -> int:
         and assertions["benchmark_table_has_scores"]
         and assertions["live_disk_refresh_discovered_4th_run"]
         and assertions["sidebar_recent_runs_updated_to_4"]
+        and assertions["sidebar_run_search_filters_and_clears"]
         and assertions["ddpm_workspace_shows_checkpoints"]
         and assertions["ddpm_no_not_on_disk_placeholder_cards"]
         and disk_checks["total_runs_on_disk"] == 4
@@ -1299,6 +1322,10 @@ def cmd_drive_generate(args: argparse.Namespace) -> int:
         page.locator("#generate-model-popover-close").click()
         page.locator("#generate-settings-btn").click()
         page.locator("#generate-settings-popover").wait_for(state="visible", timeout=10000)
+        assertions["generate_trigger_words_default_checked"] = (
+            page.locator("#generate-trigger-words").is_visible()
+            and page.locator("#generate-trigger-words").is_checked()
+        )
         page.locator("#gen-param-seed").fill("303")
         page.locator("#gen-param-denoising-strip").check()
         page.locator("#generate-close-settings-btn").click()
@@ -1320,6 +1347,11 @@ def cmd_drive_generate(args: argparse.Namespace) -> int:
                 const img = document.querySelector('#generate-result-img');
                 return Boolean(img && img.complete && img.naturalWidth >= 768);
             }"""
+        )
+        assertions["generate_micro_actions_visible"] = (
+            page.locator("#generate-copy-prompt-btn").is_visible()
+            and page.locator("#generate-copy-seed-btn").is_visible()
+            and page.locator("#generate-expand-btn").is_visible()
         )
 
         shot_2 = proof_dir / "gen_02_sdxl_single_result.png"
@@ -1397,7 +1429,9 @@ def cmd_drive_generate(args: argparse.Namespace) -> int:
         and len(page_errors) == 0
         and assertions["picker_has_sdxl_and_ddpm_groups"]
         and assertions["picker_has_no_not_on_disk_placeholders"]
+        and assertions["generate_trigger_words_default_checked"]
         and assertions["sdxl_single_image_loaded"]
+        and assertions["generate_micro_actions_visible"]
         and assertions["picker_lists_ddpm_checkpoints"]
         and assertions["sdxl_prompt_hidden_for_ddpm"]
         and assertions["ddpm_unconditional_composer_visible"]
@@ -1483,6 +1517,19 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
         page.locator("#slot-edit-strength-2").dispatch_event("input")
         page.wait_for_timeout(200)
 
+        slot_trig = page.locator("#slot-popover-trigger-toggle")
+        slot_trig.wait_for(state="visible", timeout=10000)
+        slot_trig_default_on = slot_trig.is_checked()
+        slot_trig.uncheck()
+        page.wait_for_timeout(120)
+        slot_trig_off = not page.locator("#slot-popover-trigger-toggle").is_checked()
+        page.locator("#slot-popover-trigger-toggle").check()
+        page.wait_for_timeout(120)
+        slot_trig_restored = page.locator("#slot-popover-trigger-toggle").is_checked()
+        assertions["slot_popover_trigger_toggle_works"] = (
+            slot_trig_default_on and slot_trig_off and slot_trig_restored
+        )
+
         pop_box = page.locator("#slot-editor-popover").bounding_box()
         slot_pill_box = page.locator("#header-slot-bar .slot-pill").nth(2).bounding_box()
         assert pop_box is not None and slot_pill_box is not None
@@ -1503,9 +1550,13 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
             "Pokemon" in slot_3_label and "LoL Splash" in slot_3_label
         )
 
-        # 3. Open Parameters popover, set locked seed 2026 & enable Denoising Strip
+        # 3. Open Parameters popover, verify Auto trigger words, set seed 2026 & Denoising Strip
         page.locator("#composer-settings-btn").click()
         page.locator("#composer-settings-popover").wait_for(state="visible", timeout=10000)
+        assertions["composer_trigger_words_default_checked"] = (
+            page.locator("#composer-trigger-words").is_visible()
+            and page.locator("#composer-trigger-words").is_checked()
+        )
         page.locator("#param-seed").fill("2026")
         page.locator("#param-denoising-strip").check()
         page.wait_for_timeout(150)
@@ -1542,6 +1593,11 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
                 const imgs = Array.from(document.querySelectorAll('#compare-strips-section img'));
                 return imgs.length === 3 && imgs.every(i => i.complete && i.naturalWidth > 400);
             }"""
+        )
+        assertions["compare_pane_micro_actions_rendered"] = (
+            page.locator("#compare-arena-grid [data-pane-copy-seed]").count() == 3
+            and page.locator("#compare-arena-grid [data-pane-copy-prompt]").count() == 3
+            and page.locator("#compare-arena-grid [data-pane-expand]").count() == 3
         )
 
         shot_2 = proof_dir / "02_compare_normal_3slot_arena.png"
@@ -1611,8 +1667,15 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
             == "true"
         )
 
-        # Scroll back to top of canvas so full Arena + Vote buttons + Tie/Reveal bar show cleanly
-        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        # Scroll back to top of feed/canvas so full Arena + Vote buttons + Tie/Reveal bar show
+        page.evaluate(
+            """() => {
+                for (const id of ['compare-feed', 'workspace-canvas']) {
+                    const el = document.getElementById(id);
+                    if (el) el.scrollTop = 0;
+                }
+            }"""
+        )
         page.wait_for_timeout(200)
         shot_4 = proof_dir / "04_compare_blind_before_reveal.png"
         page.screenshot(path=str(shot_4))
@@ -1642,7 +1705,14 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
             "Revealed" in page.locator("#arena-reveal-btn").inner_text()
         )
 
-        page.evaluate("document.getElementById('workspace-canvas').scrollTop = 0")
+        page.evaluate(
+            """() => {
+                for (const id of ['compare-feed', 'workspace-canvas']) {
+                    const el = document.getElementById(id);
+                    if (el) el.scrollTop = 0;
+                }
+            }"""
+        )
         page.wait_for_timeout(200)
         shot_5 = proof_dir / "05_compare_blind_after_reveal.png"
         page.screenshot(path=str(shot_5))
@@ -1698,9 +1768,12 @@ def cmd_drive_compare(args: argparse.Namespace) -> int:
         and len(page_errors) == 0
         and assertions["worker_status_is_mock"]
         and assertions["slot_editor_anchored_below_pill"]
+        and assertions["slot_popover_trigger_toggle_works"]
+        and assertions["composer_trigger_words_default_checked"]
         and assertions["slot_3_blend_configured"]
         and assertions["normal_3_slot_images_loaded"]
         and assertions["normal_3_strips_loaded"]
+        and assertions["compare_pane_micro_actions_rendered"]
         and assertions["sidebar_updated_after_normal_run"]
         and assertions["blind_before_labels_anonymous"]
         and assertions["blind_before_no_label_leak"]
@@ -2229,6 +2302,10 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
 
         suite_options = page.locator("#benchmark-suite-select option").count()
         assertions["suite_options_loaded"] = suite_options >= 1
+        assertions["benchmark_trigger_words_default_checked"] = (
+            page.locator("#benchmark-trigger-words").is_visible()
+            and page.locator("#benchmark-trigger-words").is_checked()
+        )
 
         # Verify subset Slot selection toggles cleanly in Overview, then restore all Slots
         slot_toggle_count = page.locator("[data-benchmark-slot-index]").count()
@@ -2333,6 +2410,7 @@ def cmd_drive_benchmark(args: argparse.Namespace) -> int:
         not console_errors
         and not page_errors
         and bool(assertions["suite_options_loaded"])
+        and bool(assertions["benchmark_trigger_words_default_checked"])
         and bool(assertions["slot_toggles_rendered"])
         and bool(assertions["subset_slot_toggle_updates_header"])
         and bool(assertions["select_all_slots_restores_full_suite"])

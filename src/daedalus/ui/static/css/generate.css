@@ -1,0 +1,418 @@
+/* Daedalus Studio — Dedicated Single-Image Generate Workspace */
+
+/* Open WebUI / Odysseus borderless primary model picker in Generate header */
+.model-selector-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 8px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  max-width: 420px;
+  transition: background-color var(--transition), border-color var(--transition), transform var(--dur-fast) var(--ease-out);
+}
+
+.model-selector-btn:hover,
+.model-selector-btn.is-open {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-subtle);
+}
+
+.model-selector-btn:active {
+  transform: scale(0.98);
+}
+
+.model-selector-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-selector-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform var(--transition);
+}
+
+.model-selector-btn.is-open .model-selector-chevron {
+  transform: rotate(180deg);
+}
+
+.gen-kind-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  flex-shrink: 0;
+}
+
+.gen-kind-pill.is-sdxl {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gen-kind-pill.is-ddpm {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.model-plus-btn {
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+}
+
+.model-plus-btn:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+/* Generate Model Picker Popover */
+.generate-model-popover {
+  position: fixed;
+  width: 396px;
+  max-width: calc(100vw - 32px);
+  max-height: min(640px, calc(100dvh - 80px));
+  display: flex;
+  flex-direction: column;
+  transform-origin: top left;
+  z-index: 60;
+}
+
+.generate-model-popover-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.model-picker-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-picker-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.model-picker-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.model-picker-section-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.model-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.model-picker-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  border: 1px solid transparent;
+  text-align: left;
+  transition: background-color var(--transition), border-color var(--transition);
+}
+
+.model-picker-item:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.model-picker-item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.model-picker-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.model-picker-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-picker-item-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.model-picker-check {
+  color: var(--accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.model-picker-tuning {
+  margin-top: 4px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.model-picker-blend-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inline-disclosure-btn {
+  align-self: flex-start;
+  background: transparent;
+  border: none;
+  padding: 2px 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: color var(--transition);
+}
+
+.inline-disclosure-btn:hover {
+  color: var(--accent);
+}
+
+.model-picker-divider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 2px 0;
+}
+
+.model-picker-empty {
+  padding: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Generate View Layout (Odysseus Hero + Bounded Non-Overlapping Dock) */
+#view-generate {
+  padding: 24px 32px 28px;
+  overflow: visible;
+}
+
+#view-generate.is-hero {
+  justify-content: center;
+  align-items: center;
+  padding-bottom: 56px;
+}
+
+#view-generate.is-hero .generate-feed {
+  display: none;
+}
+
+#view-generate:not(.is-hero) #generate-hero {
+  display: none;
+}
+
+#view-generate:not(.is-hero) {
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  overflow: visible;
+}
+
+#view-generate:not(.is-hero) .generate-feed {
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 16px 32px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+#view-generate:not(.is-hero) .generate-feed > * {
+  flex-shrink: 0;
+}
+
+#view-generate:not(.is-hero) .composer-stage {
+  flex-shrink: 0;
+  position: relative;
+  width: 100%;
+  padding: 12px 32px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  z-index: 10;
+}
+
+.generate-ddpm-composer {
+  max-width: 780px;
+}
+
+.gen-ddpm-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.gen-ddpm-banner-text {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.generate-result-shell {
+  width: 100%;
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.generate-result-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 16px;
+}
+
+.generate-result-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.generate-result-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.generate-result-prompt {
+  font-size: 14px;
+  color: var(--text-primary);
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.generate-result-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.generate-result-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* Natural aspect-ratio result presentation (zero pillar-boxing) */
+.generate-result-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+
+.generate-result-img-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: fit-content;
+  max-width: 100%;
+  padding: 0;
+  background: var(--bg-obsidian);
+  border: none;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-ring);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: box-shadow var(--transition), transform var(--dur-fast) var(--ease-out);
+}
+
+.generate-result-img-btn:hover {
+  box-shadow: var(--shadow-ring-hover);
+}
+
+.generate-result-img-btn:hover .slot-zoom-hint {
+  opacity: 1;
+}
+
+.generate-result-img-btn img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: min(560px, calc(100dvh - 330px));
+  object-fit: contain;
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+  border-radius: var(--radius-md);
+}
+
+.generate-result-skeleton {
+  width: min(100%, 480px);
+  max-height: min(480px, calc(100dvh - 340px));
+  aspect-ratio: 1 / 1;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+
+@media (max-width: 1180px) {
+  .model-selector-btn {
+    max-width: 300px;
+    font-size: 13.5px;
+  }
+
+  #view-generate:not(.is-hero) .generate-feed,
+  #view-generate:not(.is-hero) .composer-stage {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+}

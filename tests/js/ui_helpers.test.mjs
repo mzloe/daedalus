@@ -7,6 +7,7 @@ import {
   evaluateDdpmGenerateGuard,
   evaluateDdpmRunState,
   evaluateSdxlGenerateGuard,
+  filterSidebarRuns,
   formatAnonymousSlotLabel,
   formatCheckpointShortName,
   formatComposerParamsSummary,
@@ -531,4 +532,50 @@ test("renderDenoisingStripsHtml renders section, cards-only, and escaped markup 
   assert.match(singleWithId, /id="generate-strips-section"/);
   assert.match(singleWithId, /id="generate-strip-btn"/);
   assert.doesNotMatch(singleWithId, /class="run-strips"/);
+});
+
+test("filterSidebarRuns matches title, prompt, kind, origin, and run_id case-insensitively", () => {
+  const runs = [
+    {
+      run_id: "20261201_fox",
+      title: "Flame Fox",
+      prompt: "a flame-tailed fox at twilight",
+      kind: "comparison",
+      origin: "showcase",
+    },
+    {
+      run_id: "20261202_clip",
+      title: "Style Tradeoff",
+      prompt: "Suite: style-tradeoff",
+      kind: "benchmark",
+      origin: "local",
+    },
+    {
+      run_id: "20261203_ddpm",
+      title: "Fashion-MNIST E15",
+      prompt: "Unconditional DDIM",
+      kind: "ddpm",
+      origin: "local",
+    },
+  ];
+
+  assert.equal(filterSidebarRuns(runs, "").length, 3);
+  assert.equal(filterSidebarRuns(runs, "", { limit: 2 }).length, 2);
+  assert.deepEqual(
+    filterSidebarRuns(runs, "TWILIGHT").map((r) => r.run_id),
+    ["20261201_fox"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "benchmark").map((r) => r.run_id),
+    ["20261202_clip"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "showcase").map((r) => r.run_id),
+    ["20261201_fox"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "20261203_DDPM").map((r) => r.run_id),
+    ["20261203_ddpm"]
+  );
+  assert.deepEqual(filterSidebarRuns(runs, "nonexistent-query"), []);
 });

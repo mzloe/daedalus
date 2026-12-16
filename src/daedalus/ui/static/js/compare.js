@@ -44,6 +44,7 @@ import {
   state,
 } from "./state.js";
 import {
+  copyTextWithFeedback,
   createLightboxRegistry,
   evaluateCompareGuard,
   getSlotTriggerWords,
@@ -694,14 +695,15 @@ export function renderCompareView() {
           : "";
 
       let bodyHtml = "";
+      let paneLbIdx = -1;
       if (slot.image_url) {
-        const lbIdx = lightbox.register(slot.image_url, view.lightboxCaption);
+        paneLbIdx = lightbox.register(slot.image_url, view.lightboxCaption);
         bodyHtml = `
           <div class="arena-pane-body is-image">
             <button
               class="arena-pane-img-btn"
               type="button"
-              data-arena-lb="${lbIdx}"
+              data-arena-lb="${paneLbIdx}"
               title="Click to inspect in Lightbox"
             >
               <img src="${escapeHtml(slot.image_url)}" alt="${escapeHtml(view.title)}" />
@@ -774,6 +776,57 @@ export function renderCompareView() {
         });
       }
 
+      const paneUtilsHtml = `
+        <div class="arena-pane-utils" role="group" aria-label="${escapeHtml(view.title)} actions">
+          <button
+            class="tile-micro-btn is-icon-only"
+            type="button"
+            data-pane-copy-seed="${escapeHtml(p.seed)}"
+            title="Copy seed (${escapeHtml(p.seed)})"
+            aria-label="Copy seed"
+          >
+            <svg data-copy-icon="true" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="6" y1="2.8" x2="4.8" y2="13.2" />
+              <line x1="11.2" y1="2.8" x2="10" y2="13.2" />
+              <line x1="2.8" y1="6" x2="13.2" y2="6" />
+              <line x1="2.4" y1="10" x2="12.8" y2="10" />
+            </svg>
+          </button>
+          <button
+            class="tile-micro-btn is-icon-only"
+            type="button"
+            data-pane-copy-prompt="true"
+            title="Copy prompt"
+            aria-label="Copy prompt"
+          >
+            <svg data-copy-icon="true" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
+              <path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6" />
+            </svg>
+          </button>
+          ${
+            paneLbIdx >= 0
+              ? `
+                <button
+                  class="tile-micro-btn is-icon-only"
+                  type="button"
+                  data-pane-expand="${paneLbIdx}"
+                  title="Expand ${escapeHtml(view.title)} in Lightbox"
+                  aria-label="Expand ${escapeHtml(view.title)} in Lightbox"
+                >
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="10 2.5 13.5 2.5 13.5 6" />
+                    <polyline points="6 13.5 2.5 13.5 2.5 10" />
+                    <line x1="13.5" y1="2.5" x2="9.3" y2="6.7" />
+                    <line x1="2.5" y1="13.5" x2="6.7" y2="9.3" />
+                  </svg>
+                </button>
+              `
+              : ""
+          }
+        </div>
+      `;
+
       return `
         <div
           class="arena-pane ${comparison.revealed && view.isWinner ? "is-winner" : ""}"
@@ -783,7 +836,10 @@ export function renderCompareView() {
           <div class="arena-pane-header ${headerSubRow ? "has-subbadges" : ""}">
             <div class="arena-pane-header-top">
               <span class="arena-pane-title" title="${escapeHtml(view.title)}">${escapeHtml(view.title)}</span>
-              <span class="arena-pane-timing">${escapeHtml(timing)}</span>
+              <div class="arena-pane-header-right">
+                <span class="arena-pane-timing tabular-nums">${escapeHtml(timing)}</span>
+                ${paneUtilsHtml}
+              </div>
             </div>
             ${headerSubRow}
           </div>
@@ -866,6 +922,25 @@ export function renderCompareView() {
   feed.querySelectorAll("[data-arena-lb]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const lbIdx = Number(btn.dataset.arenaLb);
+      if (lbIdx >= 0) openLightbox(lightbox.items, lbIdx);
+    });
+  });
+
+  // Wire per-pane micro-actions (Blind-Mode safe: never leaks hidden Slot identity)
+  feed.querySelectorAll("[data-pane-copy-seed]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const seedVal = btn.dataset.paneCopySeed || String(p.seed);
+      copyTextWithFeedback(btn, seedVal, `Seed ${seedVal}`);
+    });
+  });
+  feed.querySelectorAll("[data-pane-copy-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      copyTextWithFeedback(btn, comparison.prompt, "Prompt");
+    });
+  });
+  feed.querySelectorAll("[data-pane-expand]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lbIdx = Number(btn.dataset.paneExpand);
       if (lbIdx >= 0) openLightbox(lightbox.items, lbIdx);
     });
   });

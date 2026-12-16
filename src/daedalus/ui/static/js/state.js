@@ -78,6 +78,7 @@ export const clearEventBus = defaultBus.clear;
 export const state = {
   view: "generate", // "generate" | "compare" | "gallery" | "benchmark" | "ddpm"
   sidebarCollapsed: false,
+  sidebarSearch: "",
   mode: "local",
   version: "0.1.0",
   workerStatus: {
@@ -269,22 +270,106 @@ export function formatShortTimestamp(isoString) {
   });
 }
 
-export function showToast(message) {
+export function showToast(message, { duration = 2600 } = {}) {
   const container = document.getElementById("toast-container");
   if (!container) return;
   // Keep at most 1 toast visible so rapid updates never stack over content.
   while (container.children.length >= 1) {
-    container.firstElementChild?.remove();
+    const prev = container.firstElementChild;
+    prev?._cleanupToast?.();
+    prev?.remove();
   }
+
   const toast = document.createElement("div");
   toast.className = "toast";
   toast.textContent = message;
   toast.title = "Click to dismiss";
-  toast.addEventListener("click", () => toast.remove());
+  toast.tabIndex = 0;
+
+  let remainingMs = Math.max(400, Number(duration) || 2600);
+  let startedAt = 0;
+  let dismissTimer = null;
+  let removeTimer = null;
+  let isPaused = false;
+  let isLeaving = false;
+
+  const clearTimers = () => {
+    if (dismissTimer !== null) {
+      window.clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+    if (removeTimer !== null) {
+      window.clearTimeout(removeTimer);
+      removeTimer = null;
+    }
+  };
+
+  const cleanup = () => {
+    clearTimers();
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+
+  const finalizeRemove = () => {
+    cleanup();
+    toast.remove();
+  };
+
+  const dismiss = () => {
+    if (isLeaving) return;
+    isLeaving = true;
+    clearTimers();
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    toast.classList.add("is-leaving");
+    toast.addEventListener("transitionend", finalizeRemove, { once: true });
+    removeTimer = window.setTimeout(finalizeRemove, 260);
+  };
+
+  const schedule = () => {
+    if (isLeaving || isPaused || document.hidden) return;
+    clearTimers();
+    startedAt = Date.now();
+    dismissTimer = window.setTimeout(dismiss, remainingMs);
+  };
+
+  const pause = () => {
+    if (isLeaving || isPaused) return;
+    isPaused = true;
+    if (dismissTimer !== null) {
+      const elapsed = Date.now() - startedAt;
+      remainingMs = Math.max(400, remainingMs - elapsed);
+      window.clearTimeout(dismissTimer);
+      dismissTimer = null;
+    }
+  };
+
+  const resume = () => {
+    if (isLeaving || !isPaused) return;
+    isPaused = false;
+    schedule();
+  };
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      pause();
+    } else {
+      resume();
+    }
+  }
+
+  toast._cleanupToast = cleanup;
+  toast.addEventListener("mouseenter", pause);
+  toast.addEventListener("mouseleave", resume);
+  toast.addEventListener("focusin", pause);
+  toast.addEventListener("focusout", resume);
+  toast.addEventListener("click", dismiss);
+  toast.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape" || evt.key === "Enter" || evt.key === " ") {
+      evt.preventDefault();
+      dismiss();
+    }
+  });
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
   container.appendChild(toast);
-  window.setTimeout(() => {
-    toast.style.opacity = "0";
-    toast.style.transition = "opacity 180ms ease";
-    window.setTimeout(() => toast.remove(), 200);
-  }, 2600);
+  schedule();
 }

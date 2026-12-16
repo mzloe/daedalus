@@ -6,8 +6,8 @@ Stage 1 from-scratch DDPM/DDIM lab for training milestone **Scratch Checkpoints*
 
 - `ddpm-cli-train-sample` runs `daedalus ddpm train` (supports `--synthetic` + `--base-channels 16` for fast CPU smoke runs) and `daedalus ddpm sample` (writes PNG grids + strips or canonical `--runs-dir` Runs) backed by the unified `DdpmSampler` seam in `src/daedalus/ddpm/sampler.py` (`LocalDdpmSampler`, `MockDdpmSampler`, `RemoteDdpmSampler`, `resolve_ddpm_execution_target`), `checkpoint.py`, `records.py`, and `worker_routes.py`.
 - `ddpm-checkpoint-discovery` lists locally available `.pt` files and Hugging Face–hosted **Scratch Checkpoints** via `GET /api/ddpm/checkpoints` into `#ddpm-checkpoint-bar` (`.ddpm-ckpt-pill`) and `#ddpm-checkpoint-cards`, collapsing unavailable local-only entries under `#ddpm-unavailable-details` with zero `Not on Disk` placeholder cards.
-- `ddpm-local-and-remote-sampling` drives `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-compute-target` (`Local CPU` | `Remote Worker`), `#ddpm-grid-size` (`2x2` | `4x4`), `#ddpm-capture-strip`, and `#ddpm-run-btn` via `POST /api/ddpm/compare`; Remote Worker sampling dispatches authenticated `POST /v1/ddpm/sample` calls through the shared `daedalus.workers` pool (`WorkerPoolStore`) with automatic failover.
-- `ddpm-results-strips-gallery` renders side-by-side PNG grids (`#ddpm-results-grid`), wide unclipped denoising progression strips (`#ddpm-strips`, clickable for `#lightbox-modal`), and persists `kind="ddpm"` Runs directly into `#sidebar-recent-runs` and `#view-gallery`.
+- `ddpm-local-and-remote-sampling` drives `#ddpm-seed`, `#ddpm-seed-random`, `#ddpm-steps`, `#ddpm-compute-target` (`Local CPU` | `Remote Worker`), `#ddpm-grid-size` (`2x2` | `4x4`), `#ddpm-capture-strip`, and `#ddpm-run-btn` via `POST /api/ddpm/compare`; Remote Worker sampling dispatches authenticated `POST /v1/ddpm/sample` calls (mounted by `src/daedalus/workers/runtime.py`) through the shared `daedalus.workers` pool (`WorkerPoolStore.post_json`) with automatic failover.
+- `ddpm-results-strips-gallery` renders side-by-side natural-aspect PNG grids (`#ddpm-results-grid`) and wide unclipped denoising progression strips (`#ddpm-strips`, clickable for `#lightbox-modal`) inside the bounded flex scroller (`#ddpm-canvas-body`) above the non-overlapping docked `#ddpm-control-bar`, and persists `kind="ddpm"` Runs directly into `#sidebar-recent-runs` and `#view-gallery`.
 
 ## How to get to it (user POV)
 
@@ -52,6 +52,6 @@ Expected observable state:
 
 ## Gotchas
 
-- `POST /api/ddpm/compare` supports `execution_target` (`"cpu"`, `"remote"`, or `"auto"`): Local CPU runs `LocalDdpmSampler` against local `.pt` files; Remote Worker runs `RemoteDdpmSampler` via authenticated `POST /v1/ddpm/sample` calls with automatic multi-Worker failover (`daedalus.workers`) so Hugging Face–hosted checkpoints can be sampled on GPU without downloading `.pt` files locally.
+- `POST /api/ddpm/compare` supports `execution_target` (`"cpu"`, `"remote"`, or `"auto"`): Local CPU runs `LocalDdpmSampler` against local `.pt` files; Remote Worker runs `RemoteDdpmSampler` via authenticated `POST /v1/ddpm/sample` calls with automatic multi-Worker failover (`WorkerPoolStore.post_json`) so Hugging Face–hosted checkpoints can be sampled on GPU without downloading `.pt` files locally.
 - Default `base_channels=64` produces a ~3.91M parameter U-Net; use `--base-channels 16` for fast <5s CPU verification smoke runs.
 - Colab T4 Stage 1 training launcher lives in `notebooks/stage1_ddpm_training.ipynb`.
