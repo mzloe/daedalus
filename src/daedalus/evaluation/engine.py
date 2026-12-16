@@ -680,11 +680,17 @@ def stream_benchmark_and_save_run(
         )
         prelim_total_cells = len(effective_config.prompts) * len(prelim_slots)
         try:
-            plan = plan_benchmark(
-                effective_config,
-                registry,
-                centroids=centroids,
-                centroid_base_dir=centroid_base_dir,
+            resolved_centroids = load_suite_centroids(prelim_slots, base_dir=centroid_base_dir)
+            if centroids is not None:
+                for aid, vec in centroids.items():
+                    resolved_centroids[aid] = tuple(float(x) for x in vec)
+            plan = BenchmarkPlan(
+                config=effective_config,
+                slots=prelim_slots,
+                centroids=tuple(resolved_centroids.items()),
+                missing_centroid_adapters=find_missing_suite_centroids(
+                    prelim_slots, resolved_centroids
+                ),
                 apply_trigger_words=apply_trigger_words,
             )
         except (EvaluationError, InferenceError, WorkerPoolExhaustedError, OSError) as exc:

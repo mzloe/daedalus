@@ -137,15 +137,15 @@ function hydrateCellsWithPersistedUrls(cells, savedRows) {
 
   const byKey = new Map();
   for (const row of savedRows) {
-    if (row?.prompt_id != null && row?.slot_index != null && row.image_url) {
-      byKey.set(`${row.prompt_id}::${row.slot_index}`, row.image_url);
+    if (row?.prompt_id != null && row?.slot_label != null && row.image_url) {
+      byKey.set(`${row.prompt_id}::${row.slot_label}`, row.image_url);
     }
   }
 
   return cells.map((cell, idx) => {
     const keyedUrl =
-      cell?.prompt_id != null && cell?.slot_index != null
-        ? byKey.get(`${cell.prompt_id}::${cell.slot_index}`)
+      cell?.prompt_id != null && cell?.slot_label != null
+        ? byKey.get(`${cell.prompt_id}::${cell.slot_label}`)
         : null;
     const fallbackUrl = savedRows[idx]?.image_url || null;
     const persistedUrl = keyedUrl || fallbackUrl;

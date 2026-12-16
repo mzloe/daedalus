@@ -11,8 +11,21 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = REPO_ROOT / "src" / "daedalus" / "ui" / "static"
 JS_DIR = STATIC_DIR / "js"
+CSS_DIR = STATIC_DIR / "css"
 STYLES_CSS_PATH = STATIC_DIR / "styles.css"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
+
+EXPECTED_CSS_MODULES = (
+    "tokens.css",
+    "shell.css",
+    "controls.css",
+    "generate.css",
+    "compare.css",
+    "gallery.css",
+    "benchmark.css",
+    "ddpm.css",
+    "modals.css",
+)
 
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _CSS_DECL_RE = re.compile(r"(--[A-Za-z0-9_-]+)\s*:")
@@ -33,11 +46,20 @@ _JS_SET_ID_ATTR_RE = re.compile(
 _JS_ASSIGN_ID_RE = re.compile(r"""\.id\s*=\s*["']([A-Za-z0-9_:-]+)["']""")
 _HTML_ASSET_ATTR_RE = re.compile(r"""\b(?:src|href)\s*=\s*["']([^"']+)["']""")
 _CSS_URL_RE = re.compile(r"""url\(\s*["']?([^"')]+?)["']?\s*\)""")
+_CSS_TRANSITION_ALL_RE = re.compile(r"""\btransition\s*:\s*[^;{}]*\ball\b""", re.IGNORECASE)
 _JS_DEBUG_LOG_RE = re.compile(r"""\bconsole\.(?:log|debug)\s*\(""")
 
 
 def _discover_js_files() -> list[Path]:
     return sorted(JS_DIR.glob("*.js"))
+
+
+def _discover_css_files() -> list[Path]:
+    return [STYLES_CSS_PATH, *sorted(CSS_DIR.glob("*.css"))]
+
+
+def _read_all_css_text() -> str:
+    return "\n".join(path.read_text(encoding="utf-8") for path in _discover_css_files())
 
 
 def find_undefined_css_variables(
@@ -138,13 +160,13 @@ def test_ui_js_file_passes_node_syntax_check(js_path: Path) -> None:
 
 
 def test_styles_css_has_no_undefined_css_variables() -> None:
-    css_text = STYLES_CSS_PATH.read_text(encoding="utf-8")
+    css_text = _read_all_css_text()
     extra_sources = [INDEX_HTML_PATH.read_text(encoding="utf-8")] + [
         path.read_text(encoding="utf-8") for path in JS_FILES
     ]
     undefined = find_undefined_css_variables(css_text, extra_declared_sources=extra_sources)
     assert not undefined, (
-        f"Undefined CSS custom properties referenced in {STYLES_CSS_PATH.name}: "
+        "Undefined CSS custom properties referenced across modular stylesheets: "
         f"{sorted(undefined)}"
     )
 
@@ -161,9 +183,38 @@ def test_static_js_id_selectors_resolve() -> None:
 
 def test_static_asset_references_exist_on_disk() -> None:
     html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
-    css_text = STYLES_CSS_PATH.read_text(encoding="utf-8")
+    css_text = _read_all_css_text()
     broken = find_broken_static_asset_refs(html_text, css_text, STATIC_DIR)
-    assert not broken, f"Broken static asset references in index.html/styles.css: {broken}"
+    assert not broken, f"Broken static asset references in index.html/css: {broken}"
+
+
+def test_modular_css_motion_and_accessibility_invariants() -> None:
+    css_files = _discover_css_files()
+    discovered_names = {path.name for path in CSS_DIR.glob("*.css")}
+    assert discovered_names == set(EXPECTED_CSS_MODULES), (
+        f"Expected modular CSS files {EXPECTED_CSS_MODULES}, found {sorted(discovered_names)}"
+    )
+
+    html_text = INDEX_HTML_PATH.read_text(encoding="utf-8")
+    manifest_text = STYLES_CSS_PATH.read_text(encoding="utf-8")
+    for name in EXPECTED_CSS_MODULES:
+        href = f"/static/css/{name}"
+        assert href in html_text, f"index.html missing <link> for {href}"
+        assert href in manifest_text, f"styles.css manifest missing @import for {href}"
+
+    offenders: dict[str, list[str]] = {}
+    for path in css_files:
+        stripped = _CSS_COMMENT_RE.sub("", path.read_text(encoding="utf-8"))
+        matches = _CSS_TRANSITION_ALL_RE.findall(stripped)
+        if matches:
+            offenders[path.name] = matches
+    assert not offenders, f"Disallowed `transition: all` declarations found: {offenders}"
+
+    combined_css = _CSS_COMMENT_RE.sub("", _read_all_css_text())
+    assert ":focus-visible" in combined_css, "Missing :focus-visible rules in modular CSS"
+    assert re.search(r"@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)", combined_css), (
+        "Missing @media (prefers-reduced-motion: reduce) block in modular CSS"
+    )
 
 
 def test_ui_js_has_no_stray_debug_logs() -> None:

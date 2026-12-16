@@ -152,7 +152,7 @@ test("reduceBenchmarkStreamEvent reduces all 5 Benchmark NDJSON events and swaps
   assert.equal(s4.shouldRedrawChart, true);
   assert.equal(s4.state.completedCells, 2);
 
-  // 4. benchmark_saved replaces transient data URLs with persisted Run asset URLs
+  // 4. benchmark_saved replaces transient data URLs with persisted Run asset URLs (keyed by slot_label)
   const s5 = reduceBenchmarkStreamEvent(s4.state, {
     event: "benchmark_saved",
     run_id: "bench-42",
@@ -163,8 +163,17 @@ test("reduceBenchmarkStreamEvent reduces all 5 Benchmark NDJSON events and swaps
       run_id: "bench-42",
       benchmark: {
         rows: [
-          { prompt_id: "p1", slot_index: 0, image_url: "/api/runs/bench-42/assets/p1_s0.png" },
-          { prompt_id: "p1", slot_index: 1, image_url: "/api/runs/bench-42/assets/p1_s1.png" },
+          // Intentionally reversed order to prove slot_label key lookup beats positional fallback
+          {
+            prompt_id: "p1",
+            slot_label: "LoL Splash · 0.8",
+            image_url: "/api/runs/bench-42/assets/p1_s1.png",
+          },
+          {
+            prompt_id: "p1",
+            slot_label: "SDXL Base",
+            image_url: "/api/runs/bench-42/assets/p1_s0.png",
+          },
         ],
       },
     },

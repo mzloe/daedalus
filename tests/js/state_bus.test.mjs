@@ -7,6 +7,7 @@ import {
   emit,
   EVENTS,
   on,
+  showToast,
 } from "../../src/daedalus/ui/static/js/state.js";
 
 test("createEventBus delivers payloads to multiple listeners in registration order", () => {
@@ -117,4 +118,101 @@ test("default singleton bus (on/emit/clearEventBus) works with canonical EVENTS"
 
   assert.deepEqual(received, [2]);
   clearEventBus();
+});
+
+test("showToast created while tab is hidden auto-dismisses once tab becomes visible", () => {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+
+  const docListeners = new Map();
+  const children = [];
+  const timeouts = new Map();
+  let nextTimerId = 1;
+
+  const makeEl = () => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      className: "",
+      textContent: "",
+      tabIndex: -1,
+      classList: {
+        add: (c) => classes.add(c),
+        contains: (c) => classes.has(c),
+      },
+      addEventListener: (type, fn) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      remove: () => {
+        const idx = children.indexOf(el);
+        if (idx >= 0) children.splice(idx, 1);
+      },
+    };
+    return el;
+  };
+
+  const container = {
+    get children() {
+      return children;
+    },
+    appendChild: (el) => {
+      children.push(el);
+      return el;
+    },
+  };
+
+  globalThis.window = {
+    setTimeout: (fn) => {
+      const id = nextTimerId++;
+      timeouts.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timeouts.delete(id);
+    },
+  };
+  globalThis.document = {
+    hidden: true,
+    getElementById: (id) => (id === "toast-container" ? container : null),
+    createElement: () => makeEl(),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = docListeners.get(type) || [];
+      docListeners.set(
+        type,
+        list.filter((item) => item !== fn)
+      );
+    },
+  };
+
+  try {
+    showToast("Saved Comparison", { duration: 2000 });
+    assert.equal(children.length, 1);
+    assert.equal(timeouts.size, 0, "must not start dismiss timer while tab is hidden");
+
+    // Tab returns to foreground -> visibilitychange schedules auto-dismiss
+    globalThis.document.hidden = false;
+    for (const fn of [...(docListeners.get("visibilitychange") || [])]) {
+      fn();
+    }
+    assert.equal(timeouts.size, 1, "must schedule dismiss timer once tab becomes visible");
+
+    // Fire dismiss timer, then remove fallback timer
+    const [dismissFn] = [...timeouts.values()];
+    timeouts.clear();
+    dismissFn();
+    assert.equal(children[0].classList.contains("is-leaving"), true);
+
+    const [removeFn] = [...timeouts.values()];
+    timeouts.clear();
+    removeFn();
+    assert.equal(children.length, 0);
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.window = prevWindow;
+  }
 });

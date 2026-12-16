@@ -40,6 +40,7 @@ import {
   syncGalleryFilterControls,
 } from "./gallery.js";
 import { escapeHtml, EVENTS, on, showToast, state } from "./state.js";
+import { filterSidebarRuns } from "./ui-helpers.js";
 import {
   applyWorkerPoolPayload,
   bindLightboxEvents,
@@ -114,9 +115,14 @@ function renderSidebarRecentRuns() {
     return;
   }
 
+  const visibleRuns = filterSidebarRuns(state.allRuns, state.sidebarSearch, { limit: 18 });
+  if (!visibleRuns.length) {
+    container.innerHTML = `<div class="sidebar-empty">No matching runs</div>`;
+    return;
+  }
+
   const activeKey = state.selectedRun?.key || null;
-  container.innerHTML = state.allRuns
-    .slice(0, 18)
+  container.innerHTML = visibleRuns
     .map((run) => {
       const originTag = run.origin === "showcase" ? "Showcase" : "Local";
       const selected = state.view === "gallery" && activeKey === run.key;
@@ -163,6 +169,21 @@ function bindGlobalEvents() {
     window.setTimeout(() => {
       resizeBenchmarkChart();
     }, 210);
+  });
+
+  // Sidebar quick search
+  const sidebarSearchInput = document.getElementById("sidebar-run-search");
+  sidebarSearchInput?.addEventListener("input", (evt) => {
+    state.sidebarSearch = evt.target.value;
+    renderSidebarRecentRuns();
+  });
+  sidebarSearchInput?.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape" && sidebarSearchInput.value) {
+      evt.stopPropagation();
+      sidebarSearchInput.value = "";
+      state.sidebarSearch = "";
+      renderSidebarRecentRuns();
+    }
   });
 
   // + New Generation CTA

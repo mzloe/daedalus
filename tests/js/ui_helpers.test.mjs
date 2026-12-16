@@ -7,6 +7,7 @@ import {
   evaluateDdpmGenerateGuard,
   evaluateDdpmRunState,
   evaluateSdxlGenerateGuard,
+  filterSidebarRuns,
   formatAnonymousSlotLabel,
   formatCheckpointShortName,
   formatComposerParamsSummary,
@@ -129,12 +130,28 @@ test("slotHasTriggerWords, getSlotTriggerWords, and formatSlotLabel handle trigg
   assert.deepEqual(
     getSlotTriggerWords(
       [
-        { adapter_id: "lol-splash", strength: 0.8 },
         { adapter_id: "pokemon-lora", strength: 0.5 },
+        { adapter_id: "lol-splash", strength: 0.8 },
       ],
       SAMPLE_REGISTRY
     ),
     ["lol_splash_art", "pkmn_sprite"]
+  );
+  // Case-insensitive dedup mirrors backend apply_slot_trigger_words
+  assert.deepEqual(
+    getSlotTriggerWords(
+      [
+        { adapter_id: "a1", strength: 0.9 },
+        { adapter_id: "a2", strength: 0.4 },
+      ],
+      {
+        style_adapters: [
+          { id: "a1", trigger_word: "Pokemon Style" },
+          { id: "a2", trigger_word: "pokemon style" },
+        ],
+      }
+    ),
+    ["Pokemon Style"]
   );
   assert.equal(
     formatSlotLabel("sdxl-base-1.0", [{ adapter_id: "lol-splash", strength: 0.8 }], SAMPLE_REGISTRY, {
@@ -531,4 +548,50 @@ test("renderDenoisingStripsHtml renders section, cards-only, and escaped markup 
   assert.match(singleWithId, /id="generate-strips-section"/);
   assert.match(singleWithId, /id="generate-strip-btn"/);
   assert.doesNotMatch(singleWithId, /class="run-strips"/);
+});
+
+test("filterSidebarRuns matches title, prompt, kind, origin, and run_id case-insensitively", () => {
+  const runs = [
+    {
+      run_id: "20261201_fox",
+      title: "Flame Fox",
+      prompt: "a flame-tailed fox at twilight",
+      kind: "comparison",
+      origin: "showcase",
+    },
+    {
+      run_id: "20261202_clip",
+      title: "Style Tradeoff",
+      prompt: "Suite: style-tradeoff",
+      kind: "benchmark",
+      origin: "local",
+    },
+    {
+      run_id: "20261203_ddpm",
+      title: "Fashion-MNIST E15",
+      prompt: "Unconditional DDIM",
+      kind: "ddpm",
+      origin: "local",
+    },
+  ];
+
+  assert.equal(filterSidebarRuns(runs, "").length, 3);
+  assert.equal(filterSidebarRuns(runs, "", { limit: 2 }).length, 2);
+  assert.deepEqual(
+    filterSidebarRuns(runs, "TWILIGHT").map((r) => r.run_id),
+    ["20261201_fox"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "benchmark").map((r) => r.run_id),
+    ["20261202_clip"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "showcase").map((r) => r.run_id),
+    ["20261201_fox"]
+  );
+  assert.deepEqual(
+    filterSidebarRuns(runs, "20261203_DDPM").map((r) => r.run_id),
+    ["20261203_ddpm"]
+  );
+  assert.deepEqual(filterSidebarRuns(runs, "nonexistent-query"), []);
 });

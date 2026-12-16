@@ -224,7 +224,11 @@ def test_studio_serves_index_static_assets_and_health(tmp_path: Path) -> None:
 
     css_resp = client.get("/static/styles.css")
     assert css_resp.status_code == 200
-    assert "--bg-obsidian" in css_resp.text
+    assert "/static/css/tokens.css" in css_resp.text
+
+    tokens_resp = client.get("/static/css/tokens.css")
+    assert tokens_resp.status_code == 200
+    assert "--bg-obsidian" in tokens_resp.text
 
     js_resp = client.get("/static/js/app.js")
     assert js_resp.status_code == 200
